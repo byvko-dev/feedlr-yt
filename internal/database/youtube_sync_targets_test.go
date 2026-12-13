@@ -25,7 +25,7 @@ func TestYouTubeSyncTargetsPersistenceAndDisconnect(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		state := &models.YoutubeSyncTarget{AccountID: account.ID, SourceID: "feed", PlaylistID: "remote-" + id, LastAttemptAt: time.Now().UTC()}
+		state := &models.YoutubeSyncTarget{AccountID: account.ID, SourceID: "feed", PlaylistID: "remote-" + id, LastAttemptAt: time.Now().UTC().Truncate(time.Microsecond)}
 		if err := c.UpsertYouTubeSyncTarget(ctx, state); err != nil {
 			t.Fatal(err)
 		}

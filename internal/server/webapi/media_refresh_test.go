@@ -27,7 +27,7 @@ func cacheRefreshVideo(t *testing.T, f *fixture, id, kind string, age time.Durat
 	t.Helper()
 	v := &models.Video{
 		ID: id, ChannelID: "show", Type: kind, Title: "Cached title", Description: "Cached description", Duration: duration,
-		CreatedAt: time.Now().Add(-48 * time.Hour), UpdatedAt: time.Now().Add(-age), PublishedAt: time.Now().Add(-24 * time.Hour),
+		CreatedAt: time.Now().Add(-48 * time.Hour).Truncate(time.Microsecond), UpdatedAt: time.Now().Add(-age).Truncate(time.Microsecond), PublishedAt: time.Now().Add(-24 * time.Hour).Truncate(time.Microsecond), // Postgres keeps microseconds
 	}
 	if kind == "podcast_episode" {
 		v.MediaURL = null.StringFrom("https://example.test/audio.mp3")
