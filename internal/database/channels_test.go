@@ -2,7 +2,6 @@ package database
 
 import (
 	"context"
-	"os"
 	"testing"
 
 	"github.com/cufee/feedlr-yt/internal/database/models"
@@ -12,20 +11,14 @@ import (
 func TestInsertAndGetChannels(t *testing.T) {
 	is := is.New(t)
 
-	dbPath := os.Getenv("DATABASE_PATH")
-	if dbPath == "" {
-		t.Skip("DATABASE_PATH not set")
-	}
-
-	c, err := NewSQLiteClient(dbPath)
-	is.NoErr(err)
+	c := newTestClient(t)
 
 	c1 := models.Channel{
 		ID:          "channel-1",
 		Title:       "Channel 1 Title",
 		Description: "Channel 1 Description",
 	}
-	err = c.UpsertChannel(context.Background(), &c1)
+	err := c.UpsertChannel(context.Background(), &c1)
 	is.NoErr(err)
 
 	rc1, err := c.GetChannel(context.Background(), "channel-1")

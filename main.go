@@ -7,7 +7,9 @@ import (
 	"embed"
 	"fmt"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/cufee/feedlr-yt/internal/api/openrouter"
@@ -19,6 +21,7 @@ import (
 	"github.com/cufee/feedlr-yt/internal/logic/background"
 	"github.com/cufee/feedlr-yt/internal/server"
 	"github.com/cufee/feedlr-yt/internal/sessions"
+	"github.com/cufee/feedlr-yt/internal/utils"
 	"github.com/go-webauthn/webauthn/webauthn"
 	"github.com/rs/zerolog/log"
 )
@@ -29,12 +32,17 @@ import (
 var assetsFs embed.FS
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "migrate-sqlite" {
+		migrateSQLite(os.Args[2:])
+		return
+	}
 	// Environment loading has completed before provider setup and recovery.
 	openrouter.DefaultClient = openrouter.NewFromEnvironment()
-	db, err := database.NewSQLiteClient(os.Getenv("DATABASE_PATH"))
+	db, err := database.NewPostgresClient(utils.MustGetEnv("DATABASE_URL"))
 	if err != nil {
 		panic(err)
 	}
+	log.Info().Str("replica", logic.ReplicaID).Msg("connected to database")
 
 	youtubeSync, err := logic.NewYouTubeSyncService(db)
 	if err != nil {
@@ -94,6 +102,14 @@ func main() {
 			log.Warn().Err(err).Msg("initial tv sync connection tick failed")
 		}
 		bootCancel()
+		// Hand TV connections to another replica right away on shutdown.
+		go func() {
+			stop := make(chan os.Signal, 1)
+			signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+			<-stop
+			youtubeTVSync.Shutdown()
+			os.Exit(0)
+		}()
 	}
 
 	ses, err := sessions.New(db)

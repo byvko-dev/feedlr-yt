@@ -406,7 +406,7 @@ func FindPodcastTranscriptionSlot(ctx context.Context, exec boil.ContextExecutor
 		sel = strings.Join(strmangle.IdentQuoteSlice(dialect.LQ, dialect.RQ, selectCols), ",")
 	}
 	query := fmt.Sprintf(
-		"select %s from \"podcast_transcription_slots\" where \"token\"=?", sel,
+		"select %s from \"podcast_transcription_slots\" where \"token\"=$1", sel,
 	)
 
 	q := queries.Raw(query, token)
@@ -532,8 +532,8 @@ func (o *PodcastTranscriptionSlot) Update(ctx context.Context, exec boil.Context
 		}
 
 		cache.query = fmt.Sprintf("UPDATE \"podcast_transcription_slots\" SET %s WHERE %s",
-			strmangle.SetParamNames("\"", "\"", 0, wl),
-			strmangle.WhereClause("\"", "\"", 0, podcastTranscriptionSlotPrimaryKeyColumns),
+			strmangle.SetParamNames("\"", "\"", 1, wl),
+			strmangle.WhereClause("\"", "\"", len(wl)+1, podcastTranscriptionSlotPrimaryKeyColumns),
 		)
 		cache.valueMapping, err = queries.BindMapping(podcastTranscriptionSlotType, podcastTranscriptionSlotMapping, append(wl, podcastTranscriptionSlotPrimaryKeyColumns...))
 		if err != nil {
@@ -613,8 +613,8 @@ func (o PodcastTranscriptionSlotSlice) UpdateAll(ctx context.Context, exec boil.
 	}
 
 	sql := fmt.Sprintf("UPDATE \"podcast_transcription_slots\" SET %s WHERE %s",
-		strmangle.SetParamNames("\"", "\"", 0, colNames),
-		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 0, podcastTranscriptionSlotPrimaryKeyColumns, len(o)))
+		strmangle.SetParamNames("\"", "\"", 1, colNames),
+		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), len(colNames)+1, podcastTranscriptionSlotPrimaryKeyColumns, len(o)))
 
 	if boil.IsDebug(ctx) {
 		writer := boil.DebugWriterFrom(ctx)
@@ -633,6 +633,128 @@ func (o PodcastTranscriptionSlotSlice) UpdateAll(ctx context.Context, exec boil.
 	return rowsAff, nil
 }
 
+// Upsert attempts an insert using an executor, and does an update or ignore on conflict.
+// See boil.Columns documentation for how to properly use updateColumns and insertColumns.
+func (o *PodcastTranscriptionSlot) Upsert(ctx context.Context, exec boil.ContextExecutor, updateOnConflict bool, conflictColumns []string, updateColumns, insertColumns boil.Columns, opts ...UpsertOptionFunc) error {
+	if o == nil {
+		return errors.New("models: no podcast_transcription_slots provided for upsert")
+	}
+
+	if err := o.doBeforeUpsertHooks(ctx, exec); err != nil {
+		return err
+	}
+
+	nzDefaults := queries.NonZeroDefaultSet(podcastTranscriptionSlotColumnsWithDefault, o)
+
+	// Build cache key in-line uglily - mysql vs psql problems
+	buf := strmangle.GetBuffer()
+	if updateOnConflict {
+		buf.WriteByte('t')
+	} else {
+		buf.WriteByte('f')
+	}
+	buf.WriteByte('.')
+	for _, c := range conflictColumns {
+		buf.WriteString(c)
+	}
+	buf.WriteByte('.')
+	buf.WriteString(strconv.Itoa(updateColumns.Kind))
+	for _, c := range updateColumns.Cols {
+		buf.WriteString(c)
+	}
+	buf.WriteByte('.')
+	buf.WriteString(strconv.Itoa(insertColumns.Kind))
+	for _, c := range insertColumns.Cols {
+		buf.WriteString(c)
+	}
+	buf.WriteByte('.')
+	for _, c := range nzDefaults {
+		buf.WriteString(c)
+	}
+	key := buf.String()
+	strmangle.PutBuffer(buf)
+
+	podcastTranscriptionSlotUpsertCacheMut.RLock()
+	cache, cached := podcastTranscriptionSlotUpsertCache[key]
+	podcastTranscriptionSlotUpsertCacheMut.RUnlock()
+
+	var err error
+
+	if !cached {
+		insert, _ := insertColumns.InsertColumnSet(
+			podcastTranscriptionSlotAllColumns,
+			podcastTranscriptionSlotColumnsWithDefault,
+			podcastTranscriptionSlotColumnsWithoutDefault,
+			nzDefaults,
+		)
+
+		update := updateColumns.UpdateColumnSet(
+			podcastTranscriptionSlotAllColumns,
+			podcastTranscriptionSlotPrimaryKeyColumns,
+		)
+
+		if updateOnConflict && len(update) == 0 {
+			return errors.New("models: unable to upsert podcast_transcription_slots, could not build update column list")
+		}
+
+		ret := strmangle.SetComplement(podcastTranscriptionSlotAllColumns, strmangle.SetIntersect(insert, update))
+
+		conflict := conflictColumns
+		if len(conflict) == 0 && updateOnConflict && len(update) != 0 {
+			if len(podcastTranscriptionSlotPrimaryKeyColumns) == 0 {
+				return errors.New("models: unable to upsert podcast_transcription_slots, could not build conflict column list")
+			}
+
+			conflict = make([]string, len(podcastTranscriptionSlotPrimaryKeyColumns))
+			copy(conflict, podcastTranscriptionSlotPrimaryKeyColumns)
+		}
+		cache.query = buildUpsertQueryPostgres(dialect, "\"podcast_transcription_slots\"", updateOnConflict, ret, update, conflict, insert, opts...)
+
+		cache.valueMapping, err = queries.BindMapping(podcastTranscriptionSlotType, podcastTranscriptionSlotMapping, insert)
+		if err != nil {
+			return err
+		}
+		if len(ret) != 0 {
+			cache.retMapping, err = queries.BindMapping(podcastTranscriptionSlotType, podcastTranscriptionSlotMapping, ret)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	value := reflect.Indirect(reflect.ValueOf(o))
+	vals := queries.ValuesFromMapping(value, cache.valueMapping)
+	var returns []any
+	if len(cache.retMapping) != 0 {
+		returns = queries.PtrsFromMapping(value, cache.retMapping)
+	}
+
+	if boil.IsDebug(ctx) {
+		writer := boil.DebugWriterFrom(ctx)
+		fmt.Fprintln(writer, cache.query)
+		fmt.Fprintln(writer, vals)
+	}
+	if len(cache.retMapping) != 0 {
+		err = exec.QueryRowContext(ctx, cache.query, vals...).Scan(returns...)
+		if errors.Is(err, sql.ErrNoRows) {
+			err = nil // Postgres doesn't return anything when there's no update
+		}
+	} else {
+		_, err = exec.ExecContext(ctx, cache.query, vals...)
+	}
+	if err != nil {
+		return errors.Wrap(err, "models: unable to upsert podcast_transcription_slots")
+	}
+
+	if !cached {
+		podcastTranscriptionSlotUpsertCacheMut.Lock()
+		podcastTranscriptionSlotUpsertCache[key] = cache
+		podcastTranscriptionSlotUpsertCacheMut.Unlock()
+	}
+
+	return o.doAfterUpsertHooks(ctx, exec)
+}
+
 // Delete deletes a single PodcastTranscriptionSlot record with an executor.
 // Delete will match against the primary key column to find the record to delete.
 func (o *PodcastTranscriptionSlot) Delete(ctx context.Context, exec boil.ContextExecutor) (int64, error) {
@@ -645,7 +767,7 @@ func (o *PodcastTranscriptionSlot) Delete(ctx context.Context, exec boil.Context
 	}
 
 	args := queries.ValuesFromMapping(reflect.Indirect(reflect.ValueOf(o)), podcastTranscriptionSlotPrimaryKeyMapping)
-	sql := "DELETE FROM \"podcast_transcription_slots\" WHERE \"token\"=?"
+	sql := "DELETE FROM \"podcast_transcription_slots\" WHERE \"token\"=$1"
 
 	if boil.IsDebug(ctx) {
 		writer := boil.DebugWriterFrom(ctx)
@@ -711,7 +833,7 @@ func (o PodcastTranscriptionSlotSlice) DeleteAll(ctx context.Context, exec boil.
 	}
 
 	sql := "DELETE FROM \"podcast_transcription_slots\" WHERE " +
-		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 0, podcastTranscriptionSlotPrimaryKeyColumns, len(o))
+		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 1, podcastTranscriptionSlotPrimaryKeyColumns, len(o))
 
 	if boil.IsDebug(ctx) {
 		writer := boil.DebugWriterFrom(ctx)
@@ -766,7 +888,7 @@ func (o *PodcastTranscriptionSlotSlice) ReloadAll(ctx context.Context, exec boil
 	}
 
 	sql := "SELECT \"podcast_transcription_slots\".* FROM \"podcast_transcription_slots\" WHERE " +
-		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 0, podcastTranscriptionSlotPrimaryKeyColumns, len(*o))
+		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 1, podcastTranscriptionSlotPrimaryKeyColumns, len(*o))
 
 	q := queries.Raw(sql, args...)
 
@@ -783,7 +905,7 @@ func (o *PodcastTranscriptionSlotSlice) ReloadAll(ctx context.Context, exec boil
 // PodcastTranscriptionSlotExists checks if the PodcastTranscriptionSlot row exists.
 func PodcastTranscriptionSlotExists(ctx context.Context, exec boil.ContextExecutor, token string) (bool, error) {
 	var exists bool
-	sql := "select exists(select 1 from \"podcast_transcription_slots\" where \"token\"=? limit 1)"
+	sql := "select exists(select 1 from \"podcast_transcription_slots\" where \"token\"=$1 limit 1)"
 
 	if boil.IsDebug(ctx) {
 		writer := boil.DebugWriterFrom(ctx)
@@ -803,119 +925,4 @@ func PodcastTranscriptionSlotExists(ctx context.Context, exec boil.ContextExecut
 // Exists checks if the PodcastTranscriptionSlot row exists.
 func (o *PodcastTranscriptionSlot) Exists(ctx context.Context, exec boil.ContextExecutor) (bool, error) {
 	return PodcastTranscriptionSlotExists(ctx, exec, o.Token)
-}
-
-// Upsert attempts an insert using an executor, and does an update or ignore on conflict.
-// See boil.Columns documentation for how to properly use updateColumns and insertColumns.
-func (o *PodcastTranscriptionSlot) Upsert(ctx context.Context, exec boil.ContextExecutor, updateOnConflict bool, conflictColumns []string, updateColumns, insertColumns boil.Columns) error {
-	if o == nil {
-		return errors.New("models: no podcast_transcription_slots provided for upsert")
-	}
-
-	if err := o.doBeforeUpsertHooks(ctx, exec); err != nil {
-		return err
-	}
-
-	nzDefaults := queries.NonZeroDefaultSet(podcastTranscriptionSlotColumnsWithDefault, o)
-
-	// Build cache key in-line uglily - mysql vs psql problems
-	buf := strmangle.GetBuffer()
-	if updateOnConflict {
-		buf.WriteByte('t')
-	} else {
-		buf.WriteByte('f')
-	}
-	buf.WriteByte('.')
-	for _, c := range conflictColumns {
-		buf.WriteString(c)
-	}
-	buf.WriteByte('.')
-	buf.WriteString(strconv.Itoa(updateColumns.Kind))
-	for _, c := range updateColumns.Cols {
-		buf.WriteString(c)
-	}
-	buf.WriteByte('.')
-	buf.WriteString(strconv.Itoa(insertColumns.Kind))
-	for _, c := range insertColumns.Cols {
-		buf.WriteString(c)
-	}
-	buf.WriteByte('.')
-	for _, c := range nzDefaults {
-		buf.WriteString(c)
-	}
-	key := buf.String()
-	strmangle.PutBuffer(buf)
-
-	podcastTranscriptionSlotUpsertCacheMut.RLock()
-	cache, cached := podcastTranscriptionSlotUpsertCache[key]
-	podcastTranscriptionSlotUpsertCacheMut.RUnlock()
-
-	var err error
-
-	if !cached {
-		insert, ret := insertColumns.InsertColumnSet(
-			podcastTranscriptionSlotAllColumns,
-			podcastTranscriptionSlotColumnsWithDefault,
-			podcastTranscriptionSlotColumnsWithoutDefault,
-			nzDefaults,
-		)
-		update := updateColumns.UpdateColumnSet(
-			podcastTranscriptionSlotAllColumns,
-			podcastTranscriptionSlotPrimaryKeyColumns,
-		)
-
-		if updateOnConflict && len(update) == 0 {
-			return errors.New("models: unable to upsert podcast_transcription_slots, could not build update column list")
-		}
-
-		conflict := conflictColumns
-		if len(conflict) == 0 {
-			conflict = make([]string, len(podcastTranscriptionSlotPrimaryKeyColumns))
-			copy(conflict, podcastTranscriptionSlotPrimaryKeyColumns)
-		}
-		cache.query = buildUpsertQuerySQLite(dialect, "\"podcast_transcription_slots\"", updateOnConflict, ret, update, conflict, insert)
-
-		cache.valueMapping, err = queries.BindMapping(podcastTranscriptionSlotType, podcastTranscriptionSlotMapping, insert)
-		if err != nil {
-			return err
-		}
-		if len(ret) != 0 {
-			cache.retMapping, err = queries.BindMapping(podcastTranscriptionSlotType, podcastTranscriptionSlotMapping, ret)
-			if err != nil {
-				return err
-			}
-		}
-	}
-
-	value := reflect.Indirect(reflect.ValueOf(o))
-	vals := queries.ValuesFromMapping(value, cache.valueMapping)
-	var returns []interface{}
-	if len(cache.retMapping) != 0 {
-		returns = queries.PtrsFromMapping(value, cache.retMapping)
-	}
-
-	if boil.IsDebug(ctx) {
-		writer := boil.DebugWriterFrom(ctx)
-		fmt.Fprintln(writer, cache.query)
-		fmt.Fprintln(writer, vals)
-	}
-	if len(cache.retMapping) != 0 {
-		err = exec.QueryRowContext(ctx, cache.query, vals...).Scan(returns...)
-		if err == sql.ErrNoRows {
-			err = nil // Postgres doesn't return anything when there's no update
-		}
-	} else {
-		_, err = exec.ExecContext(ctx, cache.query, vals...)
-	}
-	if err != nil {
-		return errors.Wrap(err, "models: unable to upsert podcast_transcription_slots")
-	}
-
-	if !cached {
-		podcastTranscriptionSlotUpsertCacheMut.Lock()
-		podcastTranscriptionSlotUpsertCache[key] = cache
-		podcastTranscriptionSlotUpsertCacheMut.Unlock()
-	}
-
-	return o.doAfterUpsertHooks(ctx, exec)
 }

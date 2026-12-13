@@ -2,9 +2,6 @@ package database
 
 import (
 	"context"
-	"database/sql"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -13,29 +10,8 @@ import (
 )
 
 func TestYouTubeSyncTargetsPersistenceAndDisconnect(t *testing.T) {
-	db, err := sql.Open("sqlite3", ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	db.SetMaxOpenConns(1)
-	migrations, err := filepath.Glob("migrations/*.sql")
-	if err != nil || len(migrations) == 0 {
-		t.Fatalf("find migrations: %v", err)
-	}
-	for _, path := range migrations {
-		migration, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := db.Exec(string(migration)); err != nil {
-			t.Fatalf("%s: %v", path, err)
-		}
-	}
-	if _, err := db.Exec("PRAGMA foreign_keys = ON"); err != nil {
-		t.Fatal(err)
-	}
-	c := &sqliteClient{db: db}
+	c := newTestClient(t)
+	db := c.db
 	ctx := context.Background()
 	for _, id := range []string{"one", "two"} {
 		user := &models.User{ID: id, Username: id}
@@ -49,7 +25,7 @@ func TestYouTubeSyncTargetsPersistenceAndDisconnect(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		state := &models.YoutubeSyncTarget{AccountID: account.ID, SourceID: "feed", PlaylistID: "remote-" + id, LastAttemptAt: time.Now().UTC()}
+		state := &models.YoutubeSyncTarget{AccountID: account.ID, SourceID: "feed", PlaylistID: "remote-" + id, LastAttemptAt: time.Now().UTC().Truncate(time.Microsecond)}
 		if err := c.UpsertYouTubeSyncTarget(ctx, state); err != nil {
 			t.Fatal(err)
 		}

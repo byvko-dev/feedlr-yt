@@ -2,7 +2,6 @@ package webapi
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +17,7 @@ import (
 	"github.com/cufee/feedlr-yt/internal/api/sponsorblock"
 	"github.com/cufee/feedlr-yt/internal/api/youtube"
 	"github.com/cufee/feedlr-yt/internal/database"
+	"github.com/cufee/feedlr-yt/internal/database/dbtest"
 	"github.com/cufee/feedlr-yt/internal/database/models"
 	"github.com/cufee/feedlr-yt/internal/sessions"
 	"github.com/go-webauthn/webauthn/webauthn"
@@ -40,28 +39,7 @@ func newFixture(t *testing.T) *fixture {
 	youtube.DefaultClient = nil
 	t.Cleanup(func() { sponsorblock.C = previousSponsor; youtube.DefaultClient = previousYouTube })
 	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "api.db")
-	raw, err := sql.Open("sqlite3", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	migrations, err := filepath.Glob("../../database/migrations/*.sql")
-	if err != nil || len(migrations) == 0 {
-		t.Fatalf("migrations: %v", err)
-	}
-	for _, p := range migrations {
-		b, err := os.ReadFile(p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err = raw.Exec(string(b)); err != nil {
-			t.Fatalf("migration %s: %v", p, err)
-		}
-	}
-	if err = raw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	db, err := database.NewSQLiteClient(path)
+	db, err := database.NewPostgresClient(dbtest.URL(t))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -25,11 +25,11 @@ type YouTubeSyncClient interface {
 	UpdateYouTubeSyncRunResult(ctx context.Context, userID string, result YouTubeSyncRunResult) error
 }
 
-func (c *sqliteClient) ListYouTubeSyncTargets(ctx context.Context, accountID string) ([]*models.YoutubeSyncTarget, error) {
+func (c *postgresClient) ListYouTubeSyncTargets(ctx context.Context, accountID string) ([]*models.YoutubeSyncTarget, error) {
 	return models.YoutubeSyncTargets(models.YoutubeSyncTargetWhere.AccountID.EQ(accountID)).All(ctx, c.db)
 }
 
-func (c *sqliteClient) UpsertYouTubeSyncTarget(ctx context.Context, target *models.YoutubeSyncTarget) error {
+func (c *postgresClient) UpsertYouTubeSyncTarget(ctx context.Context, target *models.YoutubeSyncTarget) error {
 	return target.Upsert(ctx, c.db, true,
 		[]string{models.YoutubeSyncTargetColumns.AccountID, models.YoutubeSyncTargetColumns.SourceID},
 		boil.Infer(), boil.Infer())
@@ -42,7 +42,7 @@ type YouTubeSyncRunResult struct {
 	LastError                string
 }
 
-func (c *sqliteClient) GetYouTubeSyncAccountByUserID(ctx context.Context, userID string) (*models.YoutubeSyncAccount, error) {
+func (c *postgresClient) GetYouTubeSyncAccountByUserID(ctx context.Context, userID string) (*models.YoutubeSyncAccount, error) {
 	account, err := models.YoutubeSyncAccounts(
 		models.YoutubeSyncAccountWhere.UserID.EQ(userID),
 	).One(ctx, c.db)
@@ -52,7 +52,7 @@ func (c *sqliteClient) GetYouTubeSyncAccountByUserID(ctx context.Context, userID
 	return account, nil
 }
 
-func (c *sqliteClient) UpsertYouTubeSyncCredentials(ctx context.Context, userID string, encryptedRefreshToken []byte, secretHash string) error {
+func (c *postgresClient) UpsertYouTubeSyncCredentials(ctx context.Context, userID string, encryptedRefreshToken []byte, secretHash string) error {
 	account := &models.YoutubeSyncAccount{
 		UserID:          userID,
 		RefreshTokenEnc: encryptedRefreshToken,
@@ -77,7 +77,7 @@ func (c *sqliteClient) UpsertYouTubeSyncCredentials(ctx context.Context, userID 
 	)
 }
 
-func (c *sqliteClient) SetYouTubeSyncAccountEnabled(ctx context.Context, userID string, enabled bool) error {
+func (c *postgresClient) SetYouTubeSyncAccountEnabled(ctx context.Context, userID string, enabled bool) error {
 	updated, err := models.YoutubeSyncAccounts(
 		models.YoutubeSyncAccountWhere.UserID.EQ(userID),
 	).UpdateAll(ctx, c.db, models.M{
@@ -92,7 +92,7 @@ func (c *sqliteClient) SetYouTubeSyncAccountEnabled(ctx context.Context, userID 
 	return nil
 }
 
-func (c *sqliteClient) UpdateYouTubeSyncRefreshToken(ctx context.Context, userID string, encryptedRefreshToken []byte, secretHash string) error {
+func (c *postgresClient) UpdateYouTubeSyncRefreshToken(ctx context.Context, userID string, encryptedRefreshToken []byte, secretHash string) error {
 	updated, err := models.YoutubeSyncAccounts(
 		models.YoutubeSyncAccountWhere.UserID.EQ(userID),
 	).UpdateAll(ctx, c.db, models.M{
@@ -109,7 +109,7 @@ func (c *sqliteClient) UpdateYouTubeSyncRefreshToken(ctx context.Context, userID
 	return nil
 }
 
-func (c *sqliteClient) DeleteYouTubeSyncAccount(ctx context.Context, userID string) error {
+func (c *postgresClient) DeleteYouTubeSyncAccount(ctx context.Context, userID string) error {
 	deleted, err := models.YoutubeSyncAccounts(
 		models.YoutubeSyncAccountWhere.UserID.EQ(userID),
 	).DeleteAll(ctx, c.db)
@@ -122,7 +122,7 @@ func (c *sqliteClient) DeleteYouTubeSyncAccount(ctx context.Context, userID stri
 	return nil
 }
 
-func (c *sqliteClient) ListEnabledYouTubeSyncAccounts(ctx context.Context, limit int) ([]*models.YoutubeSyncAccount, error) {
+func (c *postgresClient) ListEnabledYouTubeSyncAccounts(ctx context.Context, limit int) ([]*models.YoutubeSyncAccount, error) {
 	if limit <= 0 {
 		limit = 100
 	}
@@ -139,7 +139,7 @@ func (c *sqliteClient) ListEnabledYouTubeSyncAccounts(ctx context.Context, limit
 	return accounts, nil
 }
 
-func (c *sqliteClient) UpdateYouTubeSyncPlaylistID(ctx context.Context, userID, playlistID string) error {
+func (c *postgresClient) UpdateYouTubeSyncPlaylistID(ctx context.Context, userID, playlistID string) error {
 	updated, err := models.YoutubeSyncAccounts(
 		models.YoutubeSyncAccountWhere.UserID.EQ(userID),
 	).UpdateAll(ctx, c.db, models.M{
@@ -154,7 +154,7 @@ func (c *sqliteClient) UpdateYouTubeSyncPlaylistID(ctx context.Context, userID, 
 	return nil
 }
 
-func (c *sqliteClient) UpdateYouTubeSyncRunResult(ctx context.Context, userID string, result YouTubeSyncRunResult) error {
+func (c *postgresClient) UpdateYouTubeSyncRunResult(ctx context.Context, userID string, result YouTubeSyncRunResult) error {
 	if result.LastSyncAttemptAt.IsZero() {
 		return errors.New("last sync attempt timestamp is required")
 	}

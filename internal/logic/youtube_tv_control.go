@@ -11,6 +11,7 @@ import (
 
 	"github.com/cufee/feedlr-yt/internal/api/youtube/lounge"
 	"github.com/cufee/feedlr-yt/internal/database"
+	"github.com/rs/zerolog/log"
 )
 
 var (
@@ -103,7 +104,19 @@ func (s *YouTubeTVSyncService) tvConnection(ctx context.Context, userID string) 
 
 func (s *YouTubeTVSyncService) PlayerStatus(ctx context.Context, userID string) (TVPlayerStatus, error) {
 	connection, name, err := s.tvConnection(ctx, userID)
-	return TVPlayerStatus{Online: connection != nil, ScreenName: name}, err
+	if err != nil || connection != nil || s.replicas == nil {
+		return TVPlayerStatus{Online: connection != nil, ScreenName: name}, err
+	}
+	// Another replica may hold this account's connection.
+	online, err := s.replicas.YouTubeTVReceiverOnline(ctx, userID, tvSyncPresenceFreshness)
+	if err != nil || !online {
+		return TVPlayerStatus{}, err
+	}
+	account, err := s.db.GetYouTubeTVSyncAccountByUserID(ctx, userID)
+	if err != nil {
+		return TVPlayerStatus{}, err
+	}
+	return TVPlayerStatus{Online: true, ScreenName: account.ScreenName}, nil
 }
 
 // SendVideo sends a single video to this user's live receiver. Pairing or
@@ -118,9 +131,16 @@ func (s *YouTubeTVSyncService) SendVideo(ctx context.Context, userID, videoID st
 		return err
 	}
 	if connection == nil {
+		if s.replicas != nil {
+			return s.sendVideoRemote(ctx, userID, videoID, position)
+		}
 		return ErrTVOffline
 	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	return s.sendVideoLocal(ctx, userID, connection, videoID, position)
+}
+
+func (s *YouTubeTVSyncService) sendVideoLocal(ctx context.Context, userID string, connection *tvSyncConnection, videoID string, position float64) error {
+	ctx, cancel := context.WithTimeout(ctx, tvSyncCommandWait)
 	defer cancel()
 	stop := context.AfterFunc(connection.ctx, cancel)
 	defer stop()
@@ -140,4 +160,108 @@ func (s *YouTubeTVSyncService) SendVideo(ctx context.Context, userID, videoID st
 	}
 	connection.runtime.handoff = &tvSyncHandoff{videoID: strings.Clone(videoID), position: int(position), at: time.Now()}
 	return nil
+}
+
+// sendVideoRemote asks the replica holding the account's connection to send
+// the video, and waits for its answer.
+func (s *YouTubeTVSyncService) sendVideoRemote(ctx context.Context, userID, videoID string, position float64) error {
+	online, err := s.replicas.YouTubeTVReceiverOnline(ctx, userID, tvSyncPresenceFreshness)
+	if err != nil {
+		return err
+	}
+	if !online {
+		return ErrTVOffline
+	}
+	id, err := s.replicas.CreateYouTubeTVCommand(ctx, userID, videoID, position)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, tvSyncCommandWait+5*time.Second)
+	defer cancel()
+	deadline := time.Now().Add(tvSyncCommandWait)
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+		status, failure, err := s.replicas.GetYouTubeTVCommand(ctx, id)
+		if err != nil {
+			return err
+		}
+		switch status {
+		case database.YouTubeTVCommandDone:
+			return nil
+		case database.YouTubeTVCommandOffline:
+			return ErrTVOffline
+		case database.YouTubeTVCommandFailed:
+			return errors.New(failure)
+		case database.YouTubeTVCommandPending:
+			if time.Now().After(deadline) {
+				// Nobody picked it up; withdraw it so it cannot play later.
+				if withdrawn, err := s.replicas.ExpireYouTubeTVCommand(ctx, id); err != nil || withdrawn {
+					return ErrTVOffline
+				}
+			}
+		}
+	}
+}
+
+// RunCommandLoop sends videos requested on other replicas to the TVs whose
+// connections this replica holds, until ctx ends.
+func (s *YouTubeTVSyncService) RunCommandLoop(ctx context.Context) {
+	if s.replicas == nil {
+		return
+	}
+	ticker := time.NewTicker(tvSyncCommandPoll)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		s.connectionsMu.Lock()
+		owned := make([]string, 0, len(s.connections))
+		for userID := range s.connections {
+			owned = append(owned, userID)
+		}
+		s.connectionsMu.Unlock()
+		if len(owned) == 0 {
+			continue
+		}
+		commands, err := s.replicas.ClaimYouTubeTVCommands(ctx, owned, tvSyncCommandWait)
+		if err != nil {
+			log.Warn().Err(err).Msg("tv command claim failed")
+			continue
+		}
+		for _, command := range commands {
+			go s.runCommand(ctx, command)
+		}
+	}
+}
+
+func (s *YouTubeTVSyncService) runCommand(ctx context.Context, command database.YouTubeTVCommand) {
+	status, failure := database.YouTubeTVCommandDone, ""
+	connection, _, err := s.tvConnection(ctx, command.UserID)
+	switch {
+	case err != nil:
+		status, failure = database.YouTubeTVCommandFailed, "TV status unavailable"
+	case connection == nil:
+		status = database.YouTubeTVCommandOffline
+	default:
+		err = s.sendVideoLocal(ctx, command.UserID, connection, command.VideoID, command.Position)
+		if errors.Is(err, ErrTVOffline) {
+			status = database.YouTubeTVCommandOffline
+		} else if err != nil {
+			status, failure = database.YouTubeTVCommandFailed, sanitizeError(err)
+		}
+	}
+	finishCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.replicas.FinishYouTubeTVCommand(finishCtx, command.ID, status, failure); err != nil {
+		log.Warn().Err(err).Msg("tv command completion failed")
+	}
 }

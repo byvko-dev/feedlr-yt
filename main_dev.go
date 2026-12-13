@@ -23,7 +23,7 @@ func main() {
 	openrouter.DefaultClient = openrouter.NewFromEnvironment()
 	log.Info().Msg("Starting in DEVELOPMENT mode with mock auth")
 
-	db, err := database.NewSQLiteClient(os.Getenv("DATABASE_PATH"))
+	db, err := database.NewPostgresClient(os.Getenv("DATABASE_URL"))
 	if err != nil {
 		panic(err)
 	}

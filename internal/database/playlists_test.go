@@ -2,7 +2,6 @@ package database
 
 import (
 	"context"
-	"os"
 	"testing"
 	"time"
 
@@ -14,24 +13,16 @@ import (
 func TestPlaylistsCRUD(t *testing.T) {
 	is := is.New(t)
 
-	dbPath := os.Getenv("DATABASE_PATH")
-	if dbPath == "" {
-		t.Skip("DATABASE_PATH not set")
-	}
-
-	c, err := NewSQLiteClient(dbPath)
-	is.NoErr(err)
-	defer c.Close()
-
+	c := newTestClient(t)
 	ctx := context.Background()
-	db := c.(*sqliteClient).db
+	db := c.db
 
 	// Create a test user first
 	user := &models.User{
 		ID:       "test-user-playlists",
 		Username: "test-user-playlists",
 	}
-	err = user.Insert(ctx, db, boil.Infer())
+	err := user.Insert(ctx, db, boil.Infer())
 	is.NoErr(err)
 
 	// Clean up at the end
@@ -68,7 +59,7 @@ func TestPlaylistsCRUD(t *testing.T) {
 	err = c.CreatePlaylist(ctx, playlist)
 	is.NoErr(err)
 	defer func() {
-		playlist.Delete(ctx, c.(*sqliteClient).db)
+		playlist.Delete(ctx, c.db)
 	}()
 
 	// Test: Get playlist by slug

@@ -2,7 +2,6 @@ package database
 
 import (
 	"context"
-	"database/sql"
 	"testing"
 	"time"
 
@@ -39,43 +38,16 @@ func TestGetChannelWithVideosOrdersByPublishedAtFirst(t *testing.T) {
 	is.Equal(channel.R.Videos[3].ID, "video-z-old-backfill")
 }
 
-func setupVideoOrderFixture(t *testing.T) *sqliteClient {
+func setupVideoOrderFixture(t *testing.T) *postgresClient {
 	t.Helper()
 	is := is.New(t)
 
-	db, err := sql.Open("sqlite3", "file:video-order-fixture?mode=memory&_fk=1")
-	is.NoErr(err)
-	t.Cleanup(func() { _ = db.Close() })
-
-	_, err = db.Exec(`
-		CREATE TABLE channels (
-			id TEXT PRIMARY KEY,
-			created_at DATE NOT NULL,
-			updated_at DATE NOT NULL,
-			title TEXT NOT NULL,
-			description TEXT NOT NULL,
-			thumbnail TEXT NOT NULL,
-			feed_updated_at DATE,
-			uploads_playlist_id TEXT
-		);
-		CREATE TABLE videos (
-			id TEXT PRIMARY KEY,
-			created_at DATE NOT NULL,
-			updated_at DATE NOT NULL,
-			title TEXT NOT NULL,
-			description TEXT NOT NULL,
-			duration INTEGER NOT NULL,
-			published_at DATE NOT NULL,
-			private BOOLEAN NOT NULL DEFAULT FALSE,
-			type TEXT NOT NULL DEFAULT 'video',
-			channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE
-		);
-	`)
-	is.NoErr(err)
+	client := newTestClient(t)
+	db := client.db
 
 	now := time.Date(2026, 2, 8, 12, 0, 0, 0, time.UTC)
-	_, err = db.Exec(
-		`INSERT INTO channels (id, created_at, updated_at, title, description, thumbnail, feed_updated_at, uploads_playlist_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+	_, err := db.Exec(
+		`INSERT INTO channels (id, created_at, updated_at, title, description, thumbnail, feed_updated_at, uploads_playlist_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
 		"channel-1",
 		now,
 		now,
@@ -117,7 +89,7 @@ func setupVideoOrderFixture(t *testing.T) *sqliteClient {
 
 	for _, v := range rows {
 		_, err = db.Exec(
-			`INSERT INTO videos (id, created_at, updated_at, title, description, duration, published_at, private, type, channel_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			`INSERT INTO videos (id, created_at, updated_at, title, description, duration, published_at, private, type, channel_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
 			v.id,
 			v.createdAt,
 			now,
@@ -132,5 +104,5 @@ func setupVideoOrderFixture(t *testing.T) *sqliteClient {
 		is.NoErr(err)
 	}
 
-	return &sqliteClient{db: db}
+	return client
 }

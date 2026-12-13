@@ -12,7 +12,7 @@ type SettingsClient interface {
 	UpsertSettings(ctx context.Context, settings *models.Setting) error
 }
 
-func (c *sqliteClient) GetUserSettings(ctx context.Context, userID string) (*models.Setting, error) {
+func (c *postgresClient) GetUserSettings(ctx context.Context, userID string) (*models.Setting, error) {
 	settings, err := models.Settings(models.SettingWhere.UserID.EQ(userID)).One(ctx, c.db)
 	if err != nil {
 		return nil, err
@@ -20,7 +20,7 @@ func (c *sqliteClient) GetUserSettings(ctx context.Context, userID string) (*mod
 	return settings, nil
 }
 
-func (c *sqliteClient) UpsertSettings(ctx context.Context, settings *models.Setting) error {
+func (c *postgresClient) UpsertSettings(ctx context.Context, settings *models.Setting) error {
 	err := settings.Upsert(ctx, c.db, true, []string{models.SettingColumns.ID, models.SettingColumns.UserID}, boil.Infer(), boil.Infer())
 	if err != nil {
 		return err

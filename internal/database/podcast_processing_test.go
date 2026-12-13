@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -15,36 +13,11 @@ import (
 	"github.com/cufee/feedlr-yt/internal/database/models"
 )
 
-// Separate connections to a real file exercise the same SQLite coordination
-// used by separate application processes, rather than a shared Go mutex.
-func podcastProcessingFixture(t *testing.T, count int, beforeMigration ...string) [2]*sqliteClient {
+// Separate clients stand in for replicas sharing one database.
+func podcastProcessingFixture(t *testing.T, count int) [2]*postgresClient {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "podcasts.db")
-	var clients [2]*sqliteClient
-	for i := range clients {
-		client, err := NewSQLiteClient(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		clients[i] = client.(*sqliteClient)
-		t.Cleanup(func() { _ = client.Close() })
-	}
-	migrations, err := filepath.Glob("migrations/*.sql")
-	if err != nil || len(migrations) == 0 {
-		t.Fatalf("find migrations: %v", err)
-	}
-	for _, path := range migrations {
-		if len(beforeMigration) > 0 && filepath.Base(path) == beforeMigration[0] {
-			break
-		}
-		migration, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := clients[0].db.Exec(string(migration)); err != nil {
-			t.Fatalf("%s: %v", path, err)
-		}
-	}
+	all := newTestClients(t, 2)
+	clients := [2]*postgresClient{all[0], all[1]}
 	ctx := context.Background()
 	channel := &models.Channel{ID: "podcast"}
 	if err := channel.Insert(ctx, clients[0].db, boil.Infer()); err != nil {
@@ -90,7 +63,7 @@ func TestPodcastTranscriptContentCacheSeparatesMetadataVersions(t *testing.T) {
 	if err != nil || stored.ContentHash != "content-v1" {
 		t.Fatalf("new source overwrote old cache entry: %+v, %v", stored, err)
 	}
-	if _, err := clients[0].db.ExecContext(ctx, "DELETE FROM videos WHERE id = ?", v.VideoID); err != nil {
+	if _, err := clients[0].db.ExecContext(ctx, "DELETE FROM videos WHERE id = $1", v.VideoID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := clients[1].GetPodcastTranscriptContent(ctx, v.VideoID, v.SourceKey); !IsErrNotFound(err) {
@@ -104,7 +77,7 @@ func TestPodcastSourceValidationPersistsNewestInputsByMetadataVersion(t *testing
 	initial := PodcastSourceValidation{
 		VideoID: "episode-0", MetadataKey: "metadata-v1", Fingerprint: "audio-v1",
 		InputJSON:   []byte(`{"etag":"v1","content_length":123456,"resolved_path":"/episode.mp3"}`),
-		ValidatedAt: time.Date(2026, 10, 10, 10, 10, 10, 123456789, time.FixedZone("offset", -3*60*60)),
+		ValidatedAt: time.Date(2026, 10, 10, 10, 10, 10, 123456000, time.FixedZone("offset", -3*60*60)),
 	}
 	if err := clients[0].SavePodcastSourceValidation(ctx, initial); err != nil {
 		t.Fatal(err)
@@ -139,7 +112,7 @@ func TestPodcastSourceValidationPersistsNewestInputsByMetadataVersion(t *testing
 	if err != nil || stored.Fingerprint != "other-audio" || !bytes.Equal(stored.InputJSON, []byte("{}")) {
 		t.Fatalf("new metadata version was not stored independently: %+v, %v", stored, err)
 	}
-	if _, err := clients[0].db.ExecContext(ctx, "DELETE FROM videos WHERE id = ?", initial.VideoID); err != nil {
+	if _, err := clients[0].db.ExecContext(ctx, "DELETE FROM videos WHERE id = $1", initial.VideoID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := clients[1].GetPodcastSourceValidation(ctx, initial.VideoID, initial.MetadataKey); !IsErrNotFound(err) {
@@ -175,42 +148,6 @@ func TestPodcastSegmentAnalysisInputsRemainBoundToCompletedSegments(t *testing.T
 	}
 	if _, err := clients[1].GetPodcastSegmentAnalysisInputs(ctx, "missing-analysis"); !IsErrNotFound(err) {
 		t.Fatalf("missing analysis returned provenance: %v", err)
-	}
-}
-
-func TestPodcastProvenanceMigrationPreservesExistingCachedRows(t *testing.T) {
-	paths, err := filepath.Glob("migrations/*_add_podcast_source_provenance.sql")
-	if err != nil || len(paths) != 1 {
-		t.Fatalf("find provenance migration: %v, %v", paths, err)
-	}
-	clients := podcastProcessingFixture(t, 1, filepath.Base(paths[0]))
-	ctx := context.Background()
-	_, err = clients[0].db.ExecContext(ctx, `INSERT INTO podcast_transcript_contents
-		(video_id, source_key, source, source_url, content_hash, model, duration_ms, cues_json, usage_json, updated_at_ms)
-		VALUES ('episode-0', 'legacy-source', 'generated', 'https://example.com/episode.mp3', 'legacy-hash', 'whisper', 90000, ?, ?, ?)`, []byte(`[{"text":"Cached episode"}]`), []byte(`{"seconds":90}`), time.Now().UnixMilli())
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = clients[0].db.ExecContext(ctx, `INSERT INTO podcast_segment_analyses
-		(id, video_id, transcript_hash, transcript_url, model, prompt_version, status, created_at, updated_at)
-		VALUES ('legacy-analysis', 'episode-0', 'legacy-hash', 'https://example.com/episode.mp3', 'model', 'prompt', 'ready', ?, ?)`, time.Now(), time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
-	migration, err := os.ReadFile(paths[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := clients[0].db.ExecContext(ctx, string(migration)); err != nil {
-		t.Fatal(err)
-	}
-	content, err := clients[1].GetPodcastTranscriptContent(ctx, "episode-0", "legacy-source")
-	if err != nil || content.ContentHash != "legacy-hash" || content.DurationMS != 90000 || !bytes.Equal(content.InputJSON, []byte("{}")) || !bytes.Equal(content.UsageJSON, []byte(`{"seconds":90}`)) {
-		t.Fatalf("migration changed existing transcript contents: %+v, %v", content, err)
-	}
-	inputs, err := clients[1].GetPodcastSegmentAnalysisInputs(ctx, "legacy-analysis")
-	if err != nil || !bytes.Equal(inputs, []byte("{}")) {
-		t.Fatalf("migration did not supply compatible existing analysis inputs: %s, %v", inputs, err)
 	}
 }
 
@@ -319,7 +256,7 @@ func TestPodcastProcessingExpiredLeaseRecoversAndFencesOldOwner(t *testing.T) {
 	if ok, err := clients[0].UpdatePodcastProcessingJob(ctx, job.ID, job.Token, "analyzing", "transcript", "analysis", 12345); !ok || err != nil {
 		t.Fatalf("set progress: %v, %v", ok, err)
 	}
-	if _, err := clients[1].db.ExecContext(ctx, "UPDATE podcast_processing_jobs SET lease_until_ms = 0 WHERE id = ?", job.ID); err != nil {
+	if _, err := clients[1].db.ExecContext(ctx, "UPDATE podcast_processing_jobs SET lease_until_ms = 0 WHERE id = $1", job.ID); err != nil {
 		t.Fatal(err)
 	}
 	if ok, err := clients[0].RenewPodcastProcessingJob(ctx, job.ID, job.Token, time.Minute); ok || err != nil {
@@ -440,7 +377,7 @@ func TestPodcastTranscriptionSlotsEnforceGlobalLimitAndRecover(t *testing.T) {
 	if ok, err := clients[0].AcquirePodcastTranscriptionSlot(ctx, "replacement", time.Minute); !ok || err != nil {
 		t.Fatalf("released slot unavailable: %v, %v", ok, err)
 	}
-	if _, err := clients[0].db.ExecContext(ctx, "UPDATE podcast_transcription_slots SET lease_until_ms = 0 WHERE token = ?", active[1]); err != nil {
+	if _, err := clients[0].db.ExecContext(ctx, "UPDATE podcast_transcription_slots SET lease_until_ms = 0 WHERE token = $1", active[1]); err != nil {
 		t.Fatal(err)
 	}
 	if ok, err := clients[1].AcquirePodcastTranscriptionSlot(ctx, "recovered", time.Minute); !ok || err != nil {

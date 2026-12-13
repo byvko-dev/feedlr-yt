@@ -24,13 +24,13 @@ func TestCollectionOrderingKeepsNewestFirstAndStablePages(t *testing.T) {
 		if _, err := c.PatchViewState(ctx, "viewer", fixture.id, ViewStatePatch{Progress: &position}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := c.db.ExecContext(ctx, "UPDATE views SET id=?,updated_at=? WHERE user_id='viewer' AND video_id=?", "view-"+fixture.sortID, fixture.stamp, fixture.id); err != nil {
+		if _, err := c.db.ExecContext(ctx, "UPDATE views SET id=$1,updated_at=$2 WHERE user_id='viewer' AND video_id=$3", "view-"+fixture.sortID, fixture.stamp, fixture.id); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := c.SetWatchLaterMembership(ctx, "viewer", fixture.id, true); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := c.db.ExecContext(ctx, "UPDATE playlist_items SET id=?,created_at=? WHERE video_id=?", "item-"+fixture.sortID, fixture.stamp, fixture.id); err != nil {
+		if _, err := c.db.ExecContext(ctx, "UPDATE playlist_items SET id=$1,created_at=$2 WHERE video_id=$3", "item-"+fixture.sortID, fixture.stamp, fixture.id); err != nil {
 			t.Fatal(err)
 		}
 	}

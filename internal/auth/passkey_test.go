@@ -2,37 +2,16 @@ package auth
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/cufee/feedlr-yt/internal/database"
+	"github.com/cufee/feedlr-yt/internal/database/dbtest"
 	"github.com/cufee/feedlr-yt/internal/database/models"
 )
 
 func TestLegacyPasskeyLoginUpdatesPersist(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "passkeys.db")
-	raw, err := sql.Open("sqlite3", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = raw.Close() })
-	migrations, err := filepath.Glob("../database/migrations/*.sql")
-	if err != nil || len(migrations) == 0 {
-		t.Fatalf("find migrations: %v", err)
-	}
-	for _, path := range migrations {
-		migration, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := raw.Exec(string(migration)); err != nil {
-			t.Fatalf("apply %s: %v", path, err)
-		}
-	}
-	db, err := database.NewSQLiteClient(path)
+	db, err := database.NewPostgresClient(dbtest.URL(t))
 	if err != nil {
 		t.Fatal(err)
 	}

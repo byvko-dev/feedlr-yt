@@ -167,6 +167,18 @@ func (w whereHelpernull_String) LIKE(x null.String) qm.QueryMod {
 func (w whereHelpernull_String) NLIKE(x null.String) qm.QueryMod {
 	return qm.Where(w.field+" NOT LIKE ?", x)
 }
+func (w whereHelpernull_String) ILIKE(x null.String) qm.QueryMod {
+	return qm.Where(w.field+" ILIKE ?", x)
+}
+func (w whereHelpernull_String) NILIKE(x null.String) qm.QueryMod {
+	return qm.Where(w.field+" NOT ILIKE ?", x)
+}
+func (w whereHelpernull_String) SIMILAR(x null.String) qm.QueryMod {
+	return qm.Where(w.field+" SIMILAR TO ?", x)
+}
+func (w whereHelpernull_String) NSIMILAR(x null.String) qm.QueryMod {
+	return qm.Where(w.field+" NOT SIMILAR TO ?", x)
+}
 func (w whereHelpernull_String) IN(slice []string) qm.QueryMod {
 	values := make([]any, 0, len(slice))
 	for _, value := range slice {
@@ -268,8 +280,8 @@ type playlistL struct{}
 
 var (
 	playlistAllColumns            = []string{"id", "created_at", "updated_at", "user_id", "slug", "name", "system", "ttl_days", "max_size", "description", "youtube_playlist_id"}
-	playlistColumnsWithoutDefault = []string{"id", "created_at", "updated_at", "user_id", "slug", "name", "ttl_days", "max_size", "youtube_playlist_id"}
-	playlistColumnsWithDefault    = []string{"system", "description"}
+	playlistColumnsWithoutDefault = []string{"id", "created_at", "updated_at", "user_id", "slug", "name"}
+	playlistColumnsWithDefault    = []string{"system", "ttl_days", "max_size", "description", "youtube_playlist_id"}
 	playlistPrimaryKeyColumns     = []string{"id"}
 	playlistGeneratedColumns      = []string{}
 )
@@ -850,8 +862,8 @@ func (o *Playlist) SetUser(ctx context.Context, exec boil.ContextExecutor, inser
 
 	updateQuery := fmt.Sprintf(
 		"UPDATE \"playlists\" SET %s WHERE %s",
-		strmangle.SetParamNames("\"", "\"", 0, []string{"user_id"}),
-		strmangle.WhereClause("\"", "\"", 0, playlistPrimaryKeyColumns),
+		strmangle.SetParamNames("\"", "\"", 1, []string{"user_id"}),
+		strmangle.WhereClause("\"", "\"", 2, playlistPrimaryKeyColumns),
 	)
 	values := []any{related.ID, o.ID}
 
@@ -899,8 +911,8 @@ func (o *Playlist) AddPlaylistItems(ctx context.Context, exec boil.ContextExecut
 		} else {
 			updateQuery := fmt.Sprintf(
 				"UPDATE \"playlist_items\" SET %s WHERE %s",
-				strmangle.SetParamNames("\"", "\"", 0, []string{"playlist_id"}),
-				strmangle.WhereClause("\"", "\"", 0, playlistItemPrimaryKeyColumns),
+				strmangle.SetParamNames("\"", "\"", 1, []string{"playlist_id"}),
+				strmangle.WhereClause("\"", "\"", 2, playlistItemPrimaryKeyColumns),
 			)
 			values := []any{o.ID, rel.ID}
 
@@ -958,7 +970,7 @@ func FindPlaylist(ctx context.Context, exec boil.ContextExecutor, iD string, sel
 		sel = strings.Join(strmangle.IdentQuoteSlice(dialect.LQ, dialect.RQ, selectCols), ",")
 	}
 	query := fmt.Sprintf(
-		"select %s from \"playlists\" where \"id\"=?", sel,
+		"select %s from \"playlists\" where \"id\"=$1", sel,
 	)
 
 	q := queries.Raw(query, iD)
@@ -1100,8 +1112,8 @@ func (o *Playlist) Update(ctx context.Context, exec boil.ContextExecutor, column
 		}
 
 		cache.query = fmt.Sprintf("UPDATE \"playlists\" SET %s WHERE %s",
-			strmangle.SetParamNames("\"", "\"", 0, wl),
-			strmangle.WhereClause("\"", "\"", 0, playlistPrimaryKeyColumns),
+			strmangle.SetParamNames("\"", "\"", 1, wl),
+			strmangle.WhereClause("\"", "\"", len(wl)+1, playlistPrimaryKeyColumns),
 		)
 		cache.valueMapping, err = queries.BindMapping(playlistType, playlistMapping, append(wl, playlistPrimaryKeyColumns...))
 		if err != nil {
@@ -1181,8 +1193,8 @@ func (o PlaylistSlice) UpdateAll(ctx context.Context, exec boil.ContextExecutor,
 	}
 
 	sql := fmt.Sprintf("UPDATE \"playlists\" SET %s WHERE %s",
-		strmangle.SetParamNames("\"", "\"", 0, colNames),
-		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 0, playlistPrimaryKeyColumns, len(o)))
+		strmangle.SetParamNames("\"", "\"", 1, colNames),
+		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), len(colNames)+1, playlistPrimaryKeyColumns, len(o)))
 
 	if boil.IsDebug(ctx) {
 		writer := boil.DebugWriterFrom(ctx)
@@ -1201,6 +1213,136 @@ func (o PlaylistSlice) UpdateAll(ctx context.Context, exec boil.ContextExecutor,
 	return rowsAff, nil
 }
 
+// Upsert attempts an insert using an executor, and does an update or ignore on conflict.
+// See boil.Columns documentation for how to properly use updateColumns and insertColumns.
+func (o *Playlist) Upsert(ctx context.Context, exec boil.ContextExecutor, updateOnConflict bool, conflictColumns []string, updateColumns, insertColumns boil.Columns, opts ...UpsertOptionFunc) error {
+	if o == nil {
+		return errors.New("models: no playlists provided for upsert")
+	}
+	if !boil.TimestampsAreSkipped(ctx) {
+		currTime := time.Now().In(boil.GetLocation())
+
+		if o.CreatedAt.IsZero() {
+			o.CreatedAt = currTime
+		}
+		o.UpdatedAt = currTime
+	}
+
+	if err := o.doBeforeUpsertHooks(ctx, exec); err != nil {
+		return err
+	}
+
+	nzDefaults := queries.NonZeroDefaultSet(playlistColumnsWithDefault, o)
+
+	// Build cache key in-line uglily - mysql vs psql problems
+	buf := strmangle.GetBuffer()
+	if updateOnConflict {
+		buf.WriteByte('t')
+	} else {
+		buf.WriteByte('f')
+	}
+	buf.WriteByte('.')
+	for _, c := range conflictColumns {
+		buf.WriteString(c)
+	}
+	buf.WriteByte('.')
+	buf.WriteString(strconv.Itoa(updateColumns.Kind))
+	for _, c := range updateColumns.Cols {
+		buf.WriteString(c)
+	}
+	buf.WriteByte('.')
+	buf.WriteString(strconv.Itoa(insertColumns.Kind))
+	for _, c := range insertColumns.Cols {
+		buf.WriteString(c)
+	}
+	buf.WriteByte('.')
+	for _, c := range nzDefaults {
+		buf.WriteString(c)
+	}
+	key := buf.String()
+	strmangle.PutBuffer(buf)
+
+	playlistUpsertCacheMut.RLock()
+	cache, cached := playlistUpsertCache[key]
+	playlistUpsertCacheMut.RUnlock()
+
+	var err error
+
+	if !cached {
+		insert, _ := insertColumns.InsertColumnSet(
+			playlistAllColumns,
+			playlistColumnsWithDefault,
+			playlistColumnsWithoutDefault,
+			nzDefaults,
+		)
+
+		update := updateColumns.UpdateColumnSet(
+			playlistAllColumns,
+			playlistPrimaryKeyColumns,
+		)
+
+		if updateOnConflict && len(update) == 0 {
+			return errors.New("models: unable to upsert playlists, could not build update column list")
+		}
+
+		ret := strmangle.SetComplement(playlistAllColumns, strmangle.SetIntersect(insert, update))
+
+		conflict := conflictColumns
+		if len(conflict) == 0 && updateOnConflict && len(update) != 0 {
+			if len(playlistPrimaryKeyColumns) == 0 {
+				return errors.New("models: unable to upsert playlists, could not build conflict column list")
+			}
+
+			conflict = make([]string, len(playlistPrimaryKeyColumns))
+			copy(conflict, playlistPrimaryKeyColumns)
+		}
+		cache.query = buildUpsertQueryPostgres(dialect, "\"playlists\"", updateOnConflict, ret, update, conflict, insert, opts...)
+
+		cache.valueMapping, err = queries.BindMapping(playlistType, playlistMapping, insert)
+		if err != nil {
+			return err
+		}
+		if len(ret) != 0 {
+			cache.retMapping, err = queries.BindMapping(playlistType, playlistMapping, ret)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	value := reflect.Indirect(reflect.ValueOf(o))
+	vals := queries.ValuesFromMapping(value, cache.valueMapping)
+	var returns []any
+	if len(cache.retMapping) != 0 {
+		returns = queries.PtrsFromMapping(value, cache.retMapping)
+	}
+
+	if boil.IsDebug(ctx) {
+		writer := boil.DebugWriterFrom(ctx)
+		fmt.Fprintln(writer, cache.query)
+		fmt.Fprintln(writer, vals)
+	}
+	if len(cache.retMapping) != 0 {
+		err = exec.QueryRowContext(ctx, cache.query, vals...).Scan(returns...)
+		if errors.Is(err, sql.ErrNoRows) {
+			err = nil // Postgres doesn't return anything when there's no update
+		}
+	} else {
+		_, err = exec.ExecContext(ctx, cache.query, vals...)
+	}
+	if err != nil {
+		return errors.Wrap(err, "models: unable to upsert playlists")
+	}
+
+	if !cached {
+		playlistUpsertCacheMut.Lock()
+		playlistUpsertCache[key] = cache
+		playlistUpsertCacheMut.Unlock()
+	}
+
+	return o.doAfterUpsertHooks(ctx, exec)
+}
+
 // Delete deletes a single Playlist record with an executor.
 // Delete will match against the primary key column to find the record to delete.
 func (o *Playlist) Delete(ctx context.Context, exec boil.ContextExecutor) (int64, error) {
@@ -1213,7 +1355,7 @@ func (o *Playlist) Delete(ctx context.Context, exec boil.ContextExecutor) (int64
 	}
 
 	args := queries.ValuesFromMapping(reflect.Indirect(reflect.ValueOf(o)), playlistPrimaryKeyMapping)
-	sql := "DELETE FROM \"playlists\" WHERE \"id\"=?"
+	sql := "DELETE FROM \"playlists\" WHERE \"id\"=$1"
 
 	if boil.IsDebug(ctx) {
 		writer := boil.DebugWriterFrom(ctx)
@@ -1279,7 +1421,7 @@ func (o PlaylistSlice) DeleteAll(ctx context.Context, exec boil.ContextExecutor)
 	}
 
 	sql := "DELETE FROM \"playlists\" WHERE " +
-		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 0, playlistPrimaryKeyColumns, len(o))
+		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 1, playlistPrimaryKeyColumns, len(o))
 
 	if boil.IsDebug(ctx) {
 		writer := boil.DebugWriterFrom(ctx)
@@ -1334,7 +1476,7 @@ func (o *PlaylistSlice) ReloadAll(ctx context.Context, exec boil.ContextExecutor
 	}
 
 	sql := "SELECT \"playlists\".* FROM \"playlists\" WHERE " +
-		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 0, playlistPrimaryKeyColumns, len(*o))
+		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 1, playlistPrimaryKeyColumns, len(*o))
 
 	q := queries.Raw(sql, args...)
 
@@ -1351,7 +1493,7 @@ func (o *PlaylistSlice) ReloadAll(ctx context.Context, exec boil.ContextExecutor
 // PlaylistExists checks if the Playlist row exists.
 func PlaylistExists(ctx context.Context, exec boil.ContextExecutor, iD string) (bool, error) {
 	var exists bool
-	sql := "select exists(select 1 from \"playlists\" where \"id\"=? limit 1)"
+	sql := "select exists(select 1 from \"playlists\" where \"id\"=$1 limit 1)"
 
 	if boil.IsDebug(ctx) {
 		writer := boil.DebugWriterFrom(ctx)
@@ -1371,127 +1513,4 @@ func PlaylistExists(ctx context.Context, exec boil.ContextExecutor, iD string) (
 // Exists checks if the Playlist row exists.
 func (o *Playlist) Exists(ctx context.Context, exec boil.ContextExecutor) (bool, error) {
 	return PlaylistExists(ctx, exec, o.ID)
-}
-
-// Upsert attempts an insert using an executor, and does an update or ignore on conflict.
-// See boil.Columns documentation for how to properly use updateColumns and insertColumns.
-func (o *Playlist) Upsert(ctx context.Context, exec boil.ContextExecutor, updateOnConflict bool, conflictColumns []string, updateColumns, insertColumns boil.Columns) error {
-	if o == nil {
-		return errors.New("models: no playlists provided for upsert")
-	}
-	if !boil.TimestampsAreSkipped(ctx) {
-		currTime := time.Now().In(boil.GetLocation())
-
-		if o.CreatedAt.IsZero() {
-			o.CreatedAt = currTime
-		}
-		o.UpdatedAt = currTime
-	}
-
-	if err := o.doBeforeUpsertHooks(ctx, exec); err != nil {
-		return err
-	}
-
-	nzDefaults := queries.NonZeroDefaultSet(playlistColumnsWithDefault, o)
-
-	// Build cache key in-line uglily - mysql vs psql problems
-	buf := strmangle.GetBuffer()
-	if updateOnConflict {
-		buf.WriteByte('t')
-	} else {
-		buf.WriteByte('f')
-	}
-	buf.WriteByte('.')
-	for _, c := range conflictColumns {
-		buf.WriteString(c)
-	}
-	buf.WriteByte('.')
-	buf.WriteString(strconv.Itoa(updateColumns.Kind))
-	for _, c := range updateColumns.Cols {
-		buf.WriteString(c)
-	}
-	buf.WriteByte('.')
-	buf.WriteString(strconv.Itoa(insertColumns.Kind))
-	for _, c := range insertColumns.Cols {
-		buf.WriteString(c)
-	}
-	buf.WriteByte('.')
-	for _, c := range nzDefaults {
-		buf.WriteString(c)
-	}
-	key := buf.String()
-	strmangle.PutBuffer(buf)
-
-	playlistUpsertCacheMut.RLock()
-	cache, cached := playlistUpsertCache[key]
-	playlistUpsertCacheMut.RUnlock()
-
-	var err error
-
-	if !cached {
-		insert, ret := insertColumns.InsertColumnSet(
-			playlistAllColumns,
-			playlistColumnsWithDefault,
-			playlistColumnsWithoutDefault,
-			nzDefaults,
-		)
-		update := updateColumns.UpdateColumnSet(
-			playlistAllColumns,
-			playlistPrimaryKeyColumns,
-		)
-
-		if updateOnConflict && len(update) == 0 {
-			return errors.New("models: unable to upsert playlists, could not build update column list")
-		}
-
-		conflict := conflictColumns
-		if len(conflict) == 0 {
-			conflict = make([]string, len(playlistPrimaryKeyColumns))
-			copy(conflict, playlistPrimaryKeyColumns)
-		}
-		cache.query = buildUpsertQuerySQLite(dialect, "\"playlists\"", updateOnConflict, ret, update, conflict, insert)
-
-		cache.valueMapping, err = queries.BindMapping(playlistType, playlistMapping, insert)
-		if err != nil {
-			return err
-		}
-		if len(ret) != 0 {
-			cache.retMapping, err = queries.BindMapping(playlistType, playlistMapping, ret)
-			if err != nil {
-				return err
-			}
-		}
-	}
-
-	value := reflect.Indirect(reflect.ValueOf(o))
-	vals := queries.ValuesFromMapping(value, cache.valueMapping)
-	var returns []interface{}
-	if len(cache.retMapping) != 0 {
-		returns = queries.PtrsFromMapping(value, cache.retMapping)
-	}
-
-	if boil.IsDebug(ctx) {
-		writer := boil.DebugWriterFrom(ctx)
-		fmt.Fprintln(writer, cache.query)
-		fmt.Fprintln(writer, vals)
-	}
-	if len(cache.retMapping) != 0 {
-		err = exec.QueryRowContext(ctx, cache.query, vals...).Scan(returns...)
-		if err == sql.ErrNoRows {
-			err = nil // Postgres doesn't return anything when there's no update
-		}
-	} else {
-		_, err = exec.ExecContext(ctx, cache.query, vals...)
-	}
-	if err != nil {
-		return errors.Wrap(err, "models: unable to upsert playlists")
-	}
-
-	if !cached {
-		playlistUpsertCacheMut.Lock()
-		playlistUpsertCache[key] = cache
-		playlistUpsertCacheMut.Unlock()
-	}
-
-	return o.doAfterUpsertHooks(ctx, exec)
 }

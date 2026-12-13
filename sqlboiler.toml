@@ -3,8 +3,9 @@ wipe = true
 no-tests = true
 add-enum-types = true
 
-[sqlite3]
-blacklist = ["atlas_schema_revisions"]
+[psql]
+schema = "public"
+blacklist = ["atlas_schema_revisions", "background_job_runs", "youtube_tv_commands", "playback_sessions"]
 
 [aliases.tables.user_subscriptions.relationships.user_subscriptions_user_id_fkey]
 foreign = "Subscriptions"

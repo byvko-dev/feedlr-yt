@@ -14,7 +14,7 @@ type ConfigurationClient interface {
 	UpsertConfiguration(ctx context.Context, config *models.AppConfiguration) (*models.AppConfiguration, error)
 }
 
-func (c *sqliteClient) GetConfiguration(ctx context.Context, key string) (*models.AppConfiguration, error) {
+func (c *postgresClient) GetConfiguration(ctx context.Context, key string) (*models.AppConfiguration, error) {
 	config, err := models.AppConfigurations(models.AppConfigurationWhere.ID.EQ(key)).One(ctx, c.db)
 	if err != nil {
 		return nil, err
@@ -22,7 +22,7 @@ func (c *sqliteClient) GetConfiguration(ctx context.Context, key string) (*model
 	return config, nil
 }
 
-func (c *sqliteClient) UpdateConfiguration(ctx context.Context, config *models.AppConfiguration) error {
+func (c *postgresClient) UpdateConfiguration(ctx context.Context, config *models.AppConfiguration) error {
 	_, err := config.Update(ctx, c.db, boil.Whitelist(models.AppConfigurationColumns.Data, models.AppConfigurationColumns.Version))
 	if err != nil {
 		return err
@@ -30,7 +30,7 @@ func (c *sqliteClient) UpdateConfiguration(ctx context.Context, config *models.A
 	return nil
 }
 
-func (c *sqliteClient) UpsertConfiguration(ctx context.Context, config *models.AppConfiguration) (*models.AppConfiguration, error) {
+func (c *postgresClient) UpsertConfiguration(ctx context.Context, config *models.AppConfiguration) (*models.AppConfiguration, error) {
 	err := config.Upsert(ctx, c.db, true, []string{models.AppConfigurationColumns.ID}, boil.Whitelist(models.AppConfigurationColumns.Data, models.AppConfigurationColumns.Version), boil.Infer())
 	if err != nil {
 		return nil, err
@@ -38,7 +38,7 @@ func (c *sqliteClient) UpsertConfiguration(ctx context.Context, config *models.A
 	return config, nil
 }
 
-func (c *sqliteClient) CreateConfiguration(ctx context.Context, key string, value []byte) (*models.AppConfiguration, error) {
+func (c *postgresClient) CreateConfiguration(ctx context.Context, key string, value []byte) (*models.AppConfiguration, error) {
 	data := &models.AppConfiguration{
 		ID:      key,
 		Data:    value,

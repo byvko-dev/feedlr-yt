@@ -15,17 +15,17 @@ type PodcastShowsClient interface {
 	UpsertPodcastShow(ctx context.Context, show *models.PodcastShow) error
 }
 
-func (c *sqliteClient) GetPodcastShow(ctx context.Context, channelID string) (*models.PodcastShow, error) {
+func (c *postgresClient) GetPodcastShow(ctx context.Context, channelID string) (*models.PodcastShow, error) {
 	return models.FindPodcastShow(ctx, c.db, channelID)
 }
 
-func (c *sqliteClient) GetPodcastShowByFeedURL(ctx context.Context, feedURL string) (*models.PodcastShow, error) {
+func (c *postgresClient) GetPodcastShowByFeedURL(ctx context.Context, feedURL string) (*models.PodcastShow, error) {
 	return models.PodcastShows(models.PodcastShowWhere.FeedURL.EQ(feedURL)).One(ctx, c.db)
 }
 
 // SubscribedPodcastShowChannelIDs returns channel IDs of podcast shows that
 // have at least one subscription.
-func (c *sqliteClient) SubscribedPodcastShowChannelIDs(ctx context.Context) ([]string, error) {
+func (c *postgresClient) SubscribedPodcastShowChannelIDs(ctx context.Context) ([]string, error) {
 	shows, err := models.PodcastShows(
 		qm.Select(models.PodcastShowColumns.ChannelID),
 		qm.Where("EXISTS (SELECT 1 FROM subscriptions s WHERE s.channel_id = "+models.TableNames.PodcastShows+".channel_id)"),
@@ -41,6 +41,6 @@ func (c *sqliteClient) SubscribedPodcastShowChannelIDs(ctx context.Context) ([]s
 	return ids, nil
 }
 
-func (c *sqliteClient) UpsertPodcastShow(ctx context.Context, show *models.PodcastShow) error {
+func (c *postgresClient) UpsertPodcastShow(ctx context.Context, show *models.PodcastShow) error {
 	return show.Upsert(ctx, c.db, true, []string{models.PodcastShowColumns.ChannelID}, boil.Blacklist(models.PodcastShowColumns.CreatedAt), boil.Infer())
 }

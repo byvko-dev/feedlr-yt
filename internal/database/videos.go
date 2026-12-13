@@ -80,7 +80,7 @@ func (video) Select(columns ...string) VideoQuery {
 	}
 }
 
-func (c *sqliteClient) GetVideoByID(ctx context.Context, id string, o ...VideoQuery) (*models.Video, error) {
+func (c *postgresClient) GetVideoByID(ctx context.Context, id string, o ...VideoQuery) (*models.Video, error) {
 	opts := videoQuerySlice(o).opts()
 
 	video, err := models.FindVideo(ctx, c.db, id)
@@ -98,7 +98,7 @@ func (c *sqliteClient) GetVideoByID(ctx context.Context, id string, o ...VideoQu
 	return video, nil
 }
 
-func (c *sqliteClient) FindVideos(ctx context.Context, o ...VideoQuery) ([]*models.Video, error) {
+func (c *postgresClient) FindVideos(ctx context.Context, o ...VideoQuery) ([]*models.Video, error) {
 	opts := videoQuerySlice(o).opts()
 
 	columns := []any{goqu.Star()}
@@ -151,7 +151,7 @@ func (c *sqliteClient) FindVideos(ctx context.Context, o ...VideoQuery) ([]*mode
 	return videos, nil
 }
 
-func (c *sqliteClient) UpsertVideos(ctx context.Context, videos ...*models.Video) error {
+func (c *postgresClient) UpsertVideos(ctx context.Context, videos ...*models.Video) error {
 	for _, v := range videos {
 		err := v.Upsert(ctx, c.db, true, []string{models.VideoColumns.ID}, boil.Blacklist(models.VideoColumns.CreatedAt), boil.Infer())
 		if err != nil {
@@ -161,7 +161,7 @@ func (c *sqliteClient) UpsertVideos(ctx context.Context, videos ...*models.Video
 	return nil
 }
 
-func (c *sqliteClient) TouchVideoUpdatedAt(ctx context.Context, id string) error {
+func (c *postgresClient) TouchVideoUpdatedAt(ctx context.Context, id string) error {
 	video, err := models.FindVideo(ctx, c.db, id)
 	if err != nil {
 		return err
@@ -177,7 +177,7 @@ type ViewsClient interface {
 	UpsertView(ctx context.Context, view *models.View) error
 }
 
-func (c *sqliteClient) GetUserViews(ctx context.Context, userID string, videoID ...string) ([]*models.View, error) {
+func (c *postgresClient) GetUserViews(ctx context.Context, userID string, videoID ...string) ([]*models.View, error) {
 	sql := sqlbuilder.
 		Select("*").
 		From(models.TableNames.Views)
@@ -198,7 +198,7 @@ func (c *sqliteClient) GetUserViews(ctx context.Context, userID string, videoID 
 	return views, nil
 }
 
-func (c *sqliteClient) GetRecentUserViews(ctx context.Context, userID string, limit int) ([]*models.View, error) {
+func (c *postgresClient) GetRecentUserViews(ctx context.Context, userID string, limit int) ([]*models.View, error) {
 	sql := sqlbuilder.
 		Select("*").
 		From(models.TableNames.Views)
@@ -220,7 +220,7 @@ func (c *sqliteClient) GetRecentUserViews(ctx context.Context, userID string, li
 
 // GetRecentUserViewsForVideoType filters views through their videos before
 // applying the limit, so each source-specific recent feed is complete.
-func (c *sqliteClient) GetRecentUserViewsForVideoType(ctx context.Context, userID, videoType string, exclude bool, limit int) ([]*models.View, error) {
+func (c *postgresClient) GetRecentUserViewsForVideoType(ctx context.Context, userID, videoType string, exclude bool, limit int) ([]*models.View, error) {
 	viewsTable := goqu.T(models.TableNames.Views)
 	videosTable := goqu.T(models.TableNames.Videos)
 	videoTypeCondition := videosTable.Col(models.VideoColumns.Type).Eq(videoType)
@@ -252,23 +252,11 @@ func (c *sqliteClient) GetRecentUserViewsForVideoType(ctx context.Context, userI
 	return views, nil
 }
 
-func (c *sqliteClient) UpsertView(ctx context.Context, view *models.View) error {
-	views, err := c.GetUserViews(ctx, view.UserID, view.VideoID)
-	if IsErrNotFound(err) || len(views) == 0 {
-		return view.Insert(ctx, c.db, boil.Infer())
-	}
-	if err != nil {
-		return err
-	}
-
-	for _, v := range views {
-		v.Hidden = view.Hidden
-		v.Progress = view.Progress
-		_, err := v.Update(ctx, c.db, boil.Whitelist(models.ViewColumns.Progress, models.ViewColumns.UpdatedAt, models.ViewColumns.Hidden))
-		if err != nil {
-			return err
-		}
-	}
-
-	return nil
+// UpsertView is one statement, so concurrent first views of a video from
+// different replicas update the same row instead of failing on its unique index.
+func (c *postgresClient) UpsertView(ctx context.Context, view *models.View) error {
+	return view.Upsert(ctx, c.db, true,
+		[]string{models.ViewColumns.VideoID, models.ViewColumns.UserID},
+		boil.Whitelist(models.ViewColumns.Progress, models.ViewColumns.UpdatedAt, models.ViewColumns.Hidden),
+		boil.Infer())
 }

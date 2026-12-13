@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -39,6 +40,15 @@ type Config struct {
 	APIClient  *http.Client
 	// Observe must be safe for concurrent calls; events and reasons are bounded.
 	Observe func(event, reason string)
+	// Store shares sessions with other replicas, so a player's manifest and
+	// media requests may reach any of them. Without it sessions stay local.
+	Store Store
+}
+
+// Store persists sessions until they expire. Records hold signed media URLs.
+type Store interface {
+	SavePlaybackSession(ctx context.Context, id, userID string, manifest, resources []byte, expiresAt time.Time) error
+	GetPlaybackSession(ctx context.Context, id string) (userID string, manifest, resources []byte, expiresAt time.Time, err error)
 }
 type Result struct {
 	Mode        string    `json:"mode"`
@@ -216,6 +226,19 @@ func (s *Service) resolve(ctx context.Context, userID, videoID string, audioOnly
 	}
 	s.sessions[id] = &session{userID, manifest, r.Resources, r.ExpiresAt, s.now()}
 	s.mu.Unlock()
+	if s.config.Store != nil {
+		resources, err := json.Marshal(r.Resources)
+		if err == nil {
+			err = s.config.Store.SavePlaybackSession(ctx, id, userID, manifest, resources, r.ExpiresAt)
+		}
+		if err != nil {
+			// Other replicas could not serve this session's requests.
+			s.mu.Lock()
+			delete(s.sessions, id)
+			s.mu.Unlock()
+			return s.fallback("session_store")
+		}
+	}
 	s.observe("resolution", "native")
 	return Result{Mode: "native", Reason: "ready", ManifestURL: "/api/playback/" + id + "/manifest.mpd", ExpiresAt: r.ExpiresAt, Qualities: qualities, AudioOnly: audioOnly}
 }
@@ -298,7 +321,37 @@ func (s *Service) lookup(userID, id string) (*session, error) {
 	}
 	return v, nil
 }
+
+// load copies a session another replica created into this one.
+func (s *Service) load(id string) {
+	if s.config.Store == nil {
+		return
+	}
+	s.mu.Lock()
+	_, ok := s.sessions[id]
+	s.mu.Unlock()
+	if ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, 3*time.Second)
+	defer cancel()
+	userID, manifest, raw, expiresAt, err := s.config.Store.GetPlaybackSession(ctx, id)
+	if err != nil {
+		return
+	}
+	var resources []resource
+	if err := json.Unmarshal(raw, &resources); err != nil {
+		return
+	}
+	s.mu.Lock()
+	if _, ok := s.sessions[id]; !ok && len(s.sessions) < 2048 {
+		s.sessions[id] = &session{userID, manifest, resources, expiresAt, s.now()}
+	}
+	s.mu.Unlock()
+}
+
 func (s *Service) Manifest(userID, id string) ([]byte, error) {
+	s.load(id)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	v, err := s.lookup(userID, id)
@@ -317,6 +370,7 @@ func (s *Service) OpenMedia(ctx context.Context, userID, id, resourceID, method,
 	if byteRange != "" && (!rangePattern.MatchString(byteRange) || len(byteRange) > 80) {
 		return nil, ErrInvalidRange
 	}
+	s.load(id)
 	s.mu.Lock()
 	v, err := s.lookup(userID, id)
 	if err != nil {

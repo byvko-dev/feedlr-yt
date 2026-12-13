@@ -87,14 +87,17 @@ var PodcastShowWhere = struct {
 
 // PodcastShowRels is where relationship names are stored.
 var PodcastShowRels = struct {
-	Channel string
+	Channel                   string
+	ChannelPodcastFeedAliases string
 }{
-	Channel: "Channel",
+	Channel:                   "Channel",
+	ChannelPodcastFeedAliases: "ChannelPodcastFeedAliases",
 }
 
 // podcastShowR is where relationships are stored.
 type podcastShowR struct {
-	Channel *Channel `boil:"Channel" json:"Channel" toml:"Channel" yaml:"Channel"`
+	Channel                   *Channel              `boil:"Channel" json:"Channel" toml:"Channel" yaml:"Channel"`
+	ChannelPodcastFeedAliases PodcastFeedAliasSlice `boil:"ChannelPodcastFeedAliases" json:"ChannelPodcastFeedAliases" toml:"ChannelPodcastFeedAliases" yaml:"ChannelPodcastFeedAliases"`
 }
 
 // NewStruct creates a new relationship struct
@@ -118,13 +121,29 @@ func (r *podcastShowR) GetChannel() *Channel {
 	return r.Channel
 }
 
+func (o *PodcastShow) GetChannelPodcastFeedAliases() PodcastFeedAliasSlice {
+	if o == nil {
+		return nil
+	}
+
+	return o.R.GetChannelPodcastFeedAliases()
+}
+
+func (r *podcastShowR) GetChannelPodcastFeedAliases() PodcastFeedAliasSlice {
+	if r == nil {
+		return nil
+	}
+
+	return r.ChannelPodcastFeedAliases
+}
+
 // podcastShowL is where Load methods for each relationship are stored.
 type podcastShowL struct{}
 
 var (
 	podcastShowAllColumns            = []string{"channel_id", "created_at", "updated_at", "feed_url", "etag", "last_modified"}
-	podcastShowColumnsWithoutDefault = []string{"channel_id", "created_at", "updated_at", "feed_url", "etag", "last_modified"}
-	podcastShowColumnsWithDefault    = []string{}
+	podcastShowColumnsWithoutDefault = []string{"channel_id", "created_at", "updated_at", "feed_url"}
+	podcastShowColumnsWithDefault    = []string{"etag", "last_modified"}
 	podcastShowPrimaryKeyColumns     = []string{"channel_id"}
 	podcastShowGeneratedColumns      = []string{}
 )
@@ -445,6 +464,20 @@ func (o *PodcastShow) Channel(mods ...qm.QueryMod) channelQuery {
 	return Channels(queryMods...)
 }
 
+// ChannelPodcastFeedAliases retrieves all the podcast_feed_alias's PodcastFeedAliases with an executor via channel_id column.
+func (o *PodcastShow) ChannelPodcastFeedAliases(mods ...qm.QueryMod) podcastFeedAliasQuery {
+	var queryMods []qm.QueryMod
+	if len(mods) != 0 {
+		queryMods = append(queryMods, mods...)
+	}
+
+	queryMods = append(queryMods,
+		qm.Where("\"podcast_feed_aliases\".\"channel_id\"=?", o.ChannelID),
+	)
+
+	return PodcastFeedAliases(queryMods...)
+}
+
 // LoadChannel allows an eager lookup of values, cached into the
 // loaded structs of the objects. This is for an N-1 relationship.
 func (podcastShowL) LoadChannel(ctx context.Context, e boil.ContextExecutor, singular bool, maybePodcastShow any, mods queries.Applicator) error {
@@ -565,6 +598,119 @@ func (podcastShowL) LoadChannel(ctx context.Context, e boil.ContextExecutor, sin
 	return nil
 }
 
+// LoadChannelPodcastFeedAliases allows an eager lookup of values, cached into the
+// loaded structs of the objects. This is for a 1-M or N-M relationship.
+func (podcastShowL) LoadChannelPodcastFeedAliases(ctx context.Context, e boil.ContextExecutor, singular bool, maybePodcastShow any, mods queries.Applicator) error {
+	var slice []*PodcastShow
+	var object *PodcastShow
+
+	if singular {
+		var ok bool
+		object, ok = maybePodcastShow.(*PodcastShow)
+		if !ok {
+			object = new(PodcastShow)
+			ok = queries.SetFromEmbeddedStruct(&object, &maybePodcastShow)
+			if !ok {
+				return errors.New(fmt.Sprintf("failed to set %T from embedded struct %T", object, maybePodcastShow))
+			}
+		}
+	} else {
+		s, ok := maybePodcastShow.(*[]*PodcastShow)
+		if ok {
+			slice = *s
+		} else {
+			ok = queries.SetFromEmbeddedStruct(&slice, maybePodcastShow)
+			if !ok {
+				return errors.New(fmt.Sprintf("failed to set %T from embedded struct %T", slice, maybePodcastShow))
+			}
+		}
+	}
+
+	args := make(map[any]struct{})
+	if singular {
+		if object.R == nil {
+			object.R = &podcastShowR{}
+		}
+		args[object.ChannelID] = struct{}{}
+	} else {
+		for _, obj := range slice {
+			if obj.R == nil {
+				obj.R = &podcastShowR{}
+			}
+			args[obj.ChannelID] = struct{}{}
+		}
+	}
+
+	if len(args) == 0 {
+		return nil
+	}
+
+	argsSlice := make([]any, len(args))
+	i := 0
+	for arg := range args {
+		argsSlice[i] = arg
+		i++
+	}
+
+	query := NewQuery(
+		qm.From(`podcast_feed_aliases`),
+		qm.WhereIn(`podcast_feed_aliases.channel_id in ?`, argsSlice...),
+	)
+	if mods != nil {
+		mods.Apply(query)
+	}
+
+	results, err := query.QueryContext(ctx, e)
+	if err != nil {
+		return errors.Wrap(err, "failed to eager load podcast_feed_aliases")
+	}
+
+	var resultSlice []*PodcastFeedAlias
+	if err = queries.Bind(results, &resultSlice); err != nil {
+		return errors.Wrap(err, "failed to bind eager loaded slice podcast_feed_aliases")
+	}
+
+	if err = results.Close(); err != nil {
+		return errors.Wrap(err, "failed to close results in eager load on podcast_feed_aliases")
+	}
+	if err = results.Err(); err != nil {
+		return errors.Wrap(err, "error occurred during iteration of eager loaded relations for podcast_feed_aliases")
+	}
+
+	if len(podcastFeedAliasAfterSelectHooks) != 0 {
+		for _, obj := range resultSlice {
+			if err := obj.doAfterSelectHooks(ctx, e); err != nil {
+				return err
+			}
+		}
+	}
+	if singular {
+		object.R.ChannelPodcastFeedAliases = resultSlice
+		for _, foreign := range resultSlice {
+			if foreign.R == nil {
+				foreign.R = &podcastFeedAliasR{}
+			}
+			foreign.R.Channel = object
+		}
+		return nil
+	}
+
+	for _, foreign := range resultSlice {
+		for _, local := range slice {
+			if local.ChannelID == foreign.ChannelID {
+				local.R.ChannelPodcastFeedAliases = append(local.R.ChannelPodcastFeedAliases, foreign)
+				if foreign.R == nil {
+					foreign.R = &podcastFeedAliasR{}
+				}
+				foreign.R.Channel = local
+				break
+			}
+		}
+	}
+
+	return nil
+}
+
 // SetChannel of the podcastShow to the related item.
 // Sets o.R.Channel to related.
 // Adds o to related.R.PodcastShow.
@@ -578,8 +724,8 @@ func (o *PodcastShow) SetChannel(ctx context.Context, exec boil.ContextExecutor,
 
 	updateQuery := fmt.Sprintf(
 		"UPDATE \"podcast_shows\" SET %s WHERE %s",
-		strmangle.SetParamNames("\"", "\"", 0, []string{"channel_id"}),
-		strmangle.WhereClause("\"", "\"", 0, podcastShowPrimaryKeyColumns),
+		strmangle.SetParamNames("\"", "\"", 1, []string{"channel_id"}),
+		strmangle.WhereClause("\"", "\"", 2, podcastShowPrimaryKeyColumns),
 	)
 	values := []any{related.ID, o.ChannelID}
 
@@ -612,6 +758,59 @@ func (o *PodcastShow) SetChannel(ctx context.Context, exec boil.ContextExecutor,
 	return nil
 }
 
+// AddChannelPodcastFeedAliases adds the given related objects to the existing relationships
+// of the podcast_show, optionally inserting them as new records.
+// Appends related to o.R.ChannelPodcastFeedAliases.
+// Sets related.R.Channel appropriately.
+func (o *PodcastShow) AddChannelPodcastFeedAliases(ctx context.Context, exec boil.ContextExecutor, insert bool, related ...*PodcastFeedAlias) error {
+	var err error
+	for _, rel := range related {
+		if insert {
+			rel.ChannelID = o.ChannelID
+			if err = rel.Insert(ctx, exec, boil.Infer()); err != nil {
+				return errors.Wrap(err, "failed to insert into foreign table")
+			}
+		} else {
+			updateQuery := fmt.Sprintf(
+				"UPDATE \"podcast_feed_aliases\" SET %s WHERE %s",
+				strmangle.SetParamNames("\"", "\"", 1, []string{"channel_id"}),
+				strmangle.WhereClause("\"", "\"", 2, podcastFeedAliasPrimaryKeyColumns),
+			)
+			values := []any{o.ChannelID, rel.FeedURL}
+
+			if boil.IsDebug(ctx) {
+				writer := boil.DebugWriterFrom(ctx)
+				fmt.Fprintln(writer, updateQuery)
+				fmt.Fprintln(writer, values)
+			}
+			if _, err = exec.ExecContext(ctx, updateQuery, values...); err != nil {
+				return errors.Wrap(err, "failed to update foreign table")
+			}
+
+			rel.ChannelID = o.ChannelID
+		}
+	}
+
+	if o.R == nil {
+		o.R = &podcastShowR{
+			ChannelPodcastFeedAliases: related,
+		}
+	} else {
+		o.R.ChannelPodcastFeedAliases = append(o.R.ChannelPodcastFeedAliases, related...)
+	}
+
+	for _, rel := range related {
+		if rel.R == nil {
+			rel.R = &podcastFeedAliasR{
+				Channel: o,
+			}
+		} else {
+			rel.R.Channel = o
+		}
+	}
+	return nil
+}
+
 // PodcastShows retrieves all the records using an executor.
 func PodcastShows(mods ...qm.QueryMod) podcastShowQuery {
 	mods = append(mods, qm.From("\"podcast_shows\""))
@@ -633,7 +832,7 @@ func FindPodcastShow(ctx context.Context, exec boil.ContextExecutor, channelID s
 		sel = strings.Join(strmangle.IdentQuoteSlice(dialect.LQ, dialect.RQ, selectCols), ",")
 	}
 	query := fmt.Sprintf(
-		"select %s from \"podcast_shows\" where \"channel_id\"=?", sel,
+		"select %s from \"podcast_shows\" where \"channel_id\"=$1", sel,
 	)
 
 	q := queries.Raw(query, channelID)
@@ -775,8 +974,8 @@ func (o *PodcastShow) Update(ctx context.Context, exec boil.ContextExecutor, col
 		}
 
 		cache.query = fmt.Sprintf("UPDATE \"podcast_shows\" SET %s WHERE %s",
-			strmangle.SetParamNames("\"", "\"", 0, wl),
-			strmangle.WhereClause("\"", "\"", 0, podcastShowPrimaryKeyColumns),
+			strmangle.SetParamNames("\"", "\"", 1, wl),
+			strmangle.WhereClause("\"", "\"", len(wl)+1, podcastShowPrimaryKeyColumns),
 		)
 		cache.valueMapping, err = queries.BindMapping(podcastShowType, podcastShowMapping, append(wl, podcastShowPrimaryKeyColumns...))
 		if err != nil {
@@ -856,8 +1055,8 @@ func (o PodcastShowSlice) UpdateAll(ctx context.Context, exec boil.ContextExecut
 	}
 
 	sql := fmt.Sprintf("UPDATE \"podcast_shows\" SET %s WHERE %s",
-		strmangle.SetParamNames("\"", "\"", 0, colNames),
-		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 0, podcastShowPrimaryKeyColumns, len(o)))
+		strmangle.SetParamNames("\"", "\"", 1, colNames),
+		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), len(colNames)+1, podcastShowPrimaryKeyColumns, len(o)))
 
 	if boil.IsDebug(ctx) {
 		writer := boil.DebugWriterFrom(ctx)
@@ -876,6 +1075,136 @@ func (o PodcastShowSlice) UpdateAll(ctx context.Context, exec boil.ContextExecut
 	return rowsAff, nil
 }
 
+// Upsert attempts an insert using an executor, and does an update or ignore on conflict.
+// See boil.Columns documentation for how to properly use updateColumns and insertColumns.
+func (o *PodcastShow) Upsert(ctx context.Context, exec boil.ContextExecutor, updateOnConflict bool, conflictColumns []string, updateColumns, insertColumns boil.Columns, opts ...UpsertOptionFunc) error {
+	if o == nil {
+		return errors.New("models: no podcast_shows provided for upsert")
+	}
+	if !boil.TimestampsAreSkipped(ctx) {
+		currTime := time.Now().In(boil.GetLocation())
+
+		if o.CreatedAt.IsZero() {
+			o.CreatedAt = currTime
+		}
+		o.UpdatedAt = currTime
+	}
+
+	if err := o.doBeforeUpsertHooks(ctx, exec); err != nil {
+		return err
+	}
+
+	nzDefaults := queries.NonZeroDefaultSet(podcastShowColumnsWithDefault, o)
+
+	// Build cache key in-line uglily - mysql vs psql problems
+	buf := strmangle.GetBuffer()
+	if updateOnConflict {
+		buf.WriteByte('t')
+	} else {
+		buf.WriteByte('f')
+	}
+	buf.WriteByte('.')
+	for _, c := range conflictColumns {
+		buf.WriteString(c)
+	}
+	buf.WriteByte('.')
+	buf.WriteString(strconv.Itoa(updateColumns.Kind))
+	for _, c := range updateColumns.Cols {
+		buf.WriteString(c)
+	}
+	buf.WriteByte('.')
+	buf.WriteString(strconv.Itoa(insertColumns.Kind))
+	for _, c := range insertColumns.Cols {
+		buf.WriteString(c)
+	}
+	buf.WriteByte('.')
+	for _, c := range nzDefaults {
+		buf.WriteString(c)
+	}
+	key := buf.String()
+	strmangle.PutBuffer(buf)
+
+	podcastShowUpsertCacheMut.RLock()
+	cache, cached := podcastShowUpsertCache[key]
+	podcastShowUpsertCacheMut.RUnlock()
+
+	var err error
+
+	if !cached {
+		insert, _ := insertColumns.InsertColumnSet(
+			podcastShowAllColumns,
+			podcastShowColumnsWithDefault,
+			podcastShowColumnsWithoutDefault,
+			nzDefaults,
+		)
+
+		update := updateColumns.UpdateColumnSet(
+			podcastShowAllColumns,
+			podcastShowPrimaryKeyColumns,
+		)
+
+		if updateOnConflict && len(update) == 0 {
+			return errors.New("models: unable to upsert podcast_shows, could not build update column list")
+		}
+
+		ret := strmangle.SetComplement(podcastShowAllColumns, strmangle.SetIntersect(insert, update))
+
+		conflict := conflictColumns
+		if len(conflict) == 0 && updateOnConflict && len(update) != 0 {
+			if len(podcastShowPrimaryKeyColumns) == 0 {
+				return errors.New("models: unable to upsert podcast_shows, could not build conflict column list")
+			}
+
+			conflict = make([]string, len(podcastShowPrimaryKeyColumns))
+			copy(conflict, podcastShowPrimaryKeyColumns)
+		}
+		cache.query = buildUpsertQueryPostgres(dialect, "\"podcast_shows\"", updateOnConflict, ret, update, conflict, insert, opts...)
+
+		cache.valueMapping, err = queries.BindMapping(podcastShowType, podcastShowMapping, insert)
+		if err != nil {
+			return err
+		}
+		if len(ret) != 0 {
+			cache.retMapping, err = queries.BindMapping(podcastShowType, podcastShowMapping, ret)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	value := reflect.Indirect(reflect.ValueOf(o))
+	vals := queries.ValuesFromMapping(value, cache.valueMapping)
+	var returns []any
+	if len(cache.retMapping) != 0 {
+		returns = queries.PtrsFromMapping(value, cache.retMapping)
+	}
+
+	if boil.IsDebug(ctx) {
+		writer := boil.DebugWriterFrom(ctx)
+		fmt.Fprintln(writer, cache.query)
+		fmt.Fprintln(writer, vals)
+	}
+	if len(cache.retMapping) != 0 {
+		err = exec.QueryRowContext(ctx, cache.query, vals...).Scan(returns...)
+		if errors.Is(err, sql.ErrNoRows) {
+			err = nil // Postgres doesn't return anything when there's no update
+		}
+	} else {
+		_, err = exec.ExecContext(ctx, cache.query, vals...)
+	}
+	if err != nil {
+		return errors.Wrap(err, "models: unable to upsert podcast_shows")
+	}
+
+	if !cached {
+		podcastShowUpsertCacheMut.Lock()
+		podcastShowUpsertCache[key] = cache
+		podcastShowUpsertCacheMut.Unlock()
+	}
+
+	return o.doAfterUpsertHooks(ctx, exec)
+}
+
 // Delete deletes a single PodcastShow record with an executor.
 // Delete will match against the primary key column to find the record to delete.
 func (o *PodcastShow) Delete(ctx context.Context, exec boil.ContextExecutor) (int64, error) {
@@ -888,7 +1217,7 @@ func (o *PodcastShow) Delete(ctx context.Context, exec boil.ContextExecutor) (in
 	}
 
 	args := queries.ValuesFromMapping(reflect.Indirect(reflect.ValueOf(o)), podcastShowPrimaryKeyMapping)
-	sql := "DELETE FROM \"podcast_shows\" WHERE \"channel_id\"=?"
+	sql := "DELETE FROM \"podcast_shows\" WHERE \"channel_id\"=$1"
 
 	if boil.IsDebug(ctx) {
 		writer := boil.DebugWriterFrom(ctx)
@@ -954,7 +1283,7 @@ func (o PodcastShowSlice) DeleteAll(ctx context.Context, exec boil.ContextExecut
 	}
 
 	sql := "DELETE FROM \"podcast_shows\" WHERE " +
-		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 0, podcastShowPrimaryKeyColumns, len(o))
+		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 1, podcastShowPrimaryKeyColumns, len(o))
 
 	if boil.IsDebug(ctx) {
 		writer := boil.DebugWriterFrom(ctx)
@@ -1009,7 +1338,7 @@ func (o *PodcastShowSlice) ReloadAll(ctx context.Context, exec boil.ContextExecu
 	}
 
 	sql := "SELECT \"podcast_shows\".* FROM \"podcast_shows\" WHERE " +
-		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 0, podcastShowPrimaryKeyColumns, len(*o))
+		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 1, podcastShowPrimaryKeyColumns, len(*o))
 
 	q := queries.Raw(sql, args...)
 
@@ -1026,7 +1355,7 @@ func (o *PodcastShowSlice) ReloadAll(ctx context.Context, exec boil.ContextExecu
 // PodcastShowExists checks if the PodcastShow row exists.
 func PodcastShowExists(ctx context.Context, exec boil.ContextExecutor, channelID string) (bool, error) {
 	var exists bool
-	sql := "select exists(select 1 from \"podcast_shows\" where \"channel_id\"=? limit 1)"
+	sql := "select exists(select 1 from \"podcast_shows\" where \"channel_id\"=$1 limit 1)"
 
 	if boil.IsDebug(ctx) {
 		writer := boil.DebugWriterFrom(ctx)
@@ -1046,127 +1375,4 @@ func PodcastShowExists(ctx context.Context, exec boil.ContextExecutor, channelID
 // Exists checks if the PodcastShow row exists.
 func (o *PodcastShow) Exists(ctx context.Context, exec boil.ContextExecutor) (bool, error) {
 	return PodcastShowExists(ctx, exec, o.ChannelID)
-}
-
-// Upsert attempts an insert using an executor, and does an update or ignore on conflict.
-// See boil.Columns documentation for how to properly use updateColumns and insertColumns.
-func (o *PodcastShow) Upsert(ctx context.Context, exec boil.ContextExecutor, updateOnConflict bool, conflictColumns []string, updateColumns, insertColumns boil.Columns) error {
-	if o == nil {
-		return errors.New("models: no podcast_shows provided for upsert")
-	}
-	if !boil.TimestampsAreSkipped(ctx) {
-		currTime := time.Now().In(boil.GetLocation())
-
-		if o.CreatedAt.IsZero() {
-			o.CreatedAt = currTime
-		}
-		o.UpdatedAt = currTime
-	}
-
-	if err := o.doBeforeUpsertHooks(ctx, exec); err != nil {
-		return err
-	}
-
-	nzDefaults := queries.NonZeroDefaultSet(podcastShowColumnsWithDefault, o)
-
-	// Build cache key in-line uglily - mysql vs psql problems
-	buf := strmangle.GetBuffer()
-	if updateOnConflict {
-		buf.WriteByte('t')
-	} else {
-		buf.WriteByte('f')
-	}
-	buf.WriteByte('.')
-	for _, c := range conflictColumns {
-		buf.WriteString(c)
-	}
-	buf.WriteByte('.')
-	buf.WriteString(strconv.Itoa(updateColumns.Kind))
-	for _, c := range updateColumns.Cols {
-		buf.WriteString(c)
-	}
-	buf.WriteByte('.')
-	buf.WriteString(strconv.Itoa(insertColumns.Kind))
-	for _, c := range insertColumns.Cols {
-		buf.WriteString(c)
-	}
-	buf.WriteByte('.')
-	for _, c := range nzDefaults {
-		buf.WriteString(c)
-	}
-	key := buf.String()
-	strmangle.PutBuffer(buf)
-
-	podcastShowUpsertCacheMut.RLock()
-	cache, cached := podcastShowUpsertCache[key]
-	podcastShowUpsertCacheMut.RUnlock()
-
-	var err error
-
-	if !cached {
-		insert, ret := insertColumns.InsertColumnSet(
-			podcastShowAllColumns,
-			podcastShowColumnsWithDefault,
-			podcastShowColumnsWithoutDefault,
-			nzDefaults,
-		)
-		update := updateColumns.UpdateColumnSet(
-			podcastShowAllColumns,
-			podcastShowPrimaryKeyColumns,
-		)
-
-		if updateOnConflict && len(update) == 0 {
-			return errors.New("models: unable to upsert podcast_shows, could not build update column list")
-		}
-
-		conflict := conflictColumns
-		if len(conflict) == 0 {
-			conflict = make([]string, len(podcastShowPrimaryKeyColumns))
-			copy(conflict, podcastShowPrimaryKeyColumns)
-		}
-		cache.query = buildUpsertQuerySQLite(dialect, "\"podcast_shows\"", updateOnConflict, ret, update, conflict, insert)
-
-		cache.valueMapping, err = queries.BindMapping(podcastShowType, podcastShowMapping, insert)
-		if err != nil {
-			return err
-		}
-		if len(ret) != 0 {
-			cache.retMapping, err = queries.BindMapping(podcastShowType, podcastShowMapping, ret)
-			if err != nil {
-				return err
-			}
-		}
-	}
-
-	value := reflect.Indirect(reflect.ValueOf(o))
-	vals := queries.ValuesFromMapping(value, cache.valueMapping)
-	var returns []interface{}
-	if len(cache.retMapping) != 0 {
-		returns = queries.PtrsFromMapping(value, cache.retMapping)
-	}
-
-	if boil.IsDebug(ctx) {
-		writer := boil.DebugWriterFrom(ctx)
-		fmt.Fprintln(writer, cache.query)
-		fmt.Fprintln(writer, vals)
-	}
-	if len(cache.retMapping) != 0 {
-		err = exec.QueryRowContext(ctx, cache.query, vals...).Scan(returns...)
-		if err == sql.ErrNoRows {
-			err = nil // Postgres doesn't return anything when there's no update
-		}
-	} else {
-		_, err = exec.ExecContext(ctx, cache.query, vals...)
-	}
-	if err != nil {
-		return errors.Wrap(err, "models: unable to upsert podcast_shows")
-	}
-
-	if !cached {
-		podcastShowUpsertCacheMut.Lock()
-		podcastShowUpsertCache[key] = cache
-		podcastShowUpsertCacheMut.Unlock()
-	}
-
-	return o.doAfterUpsertHooks(ctx, exec)
 }

@@ -5,14 +5,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"time"
 
 	"github.com/aarondl/sqlboiler/v4/boil"
 	"github.com/cufee/feedlr-yt/internal/database/models"
 	"github.com/cufee/feedlr-yt/internal/watchstate"
 )
 
-type stateConn struct{ *sql.Conn }
+type stateConn struct{ *sql.Tx }
 
 func (c *stateConn) Exec(q string, args ...any) (sql.Result, error) {
 	return c.ExecContext(context.Background(), q, args...)
@@ -58,8 +57,8 @@ type SettingsPatch struct {
 
 // GetOrCreateUserSettings resolves simultaneous first visits without replacing
 // a record another request has already initialized or edited.
-func (c *sqliteClient) GetOrCreateUserSettings(ctx context.Context, userID string, defaults []byte) (record *models.Setting, err error) {
-	err = c.immediate(ctx, func(conn *stateConn) error {
+func (c *postgresClient) GetOrCreateUserSettings(ctx context.Context, userID string, defaults []byte) (record *models.Setting, err error) {
+	err = c.immediate(ctx, "user:"+userID, func(conn *stateConn) error {
 		var findErr error
 		record, findErr = models.Settings(models.SettingWhere.UserID.EQ(userID)).One(ctx, conn)
 		if findErr == nil {
@@ -76,8 +75,8 @@ func (c *sqliteClient) GetOrCreateUserSettings(ctx context.Context, userID strin
 
 // PatchUserSettings updates only submitted preferences under the database lock.
 // In particular, a concurrent volume save cannot replace a category edit.
-func (c *sqliteClient) PatchUserSettings(ctx context.Context, userID string, patch SettingsPatch) error {
-	return c.immediate(ctx, func(conn *stateConn) error {
+func (c *postgresClient) PatchUserSettings(ctx context.Context, userID string, patch SettingsPatch) error {
+	return c.immediate(ctx, "user:"+userID, func(conn *stateConn) error {
 		record, err := models.Settings(models.SettingWhere.UserID.EQ(userID)).One(ctx, conn)
 		if err != nil {
 			return err
@@ -203,34 +202,27 @@ func (c *sqliteClient) PatchUserSettings(ctx context.Context, userID string, pat
 	})
 }
 
-// immediate serializes read/modify/write transactions across SQLite connections
-// and processes. A deferred transaction could fail when upgraded after a read.
-func (c *sqliteClient) immediate(ctx context.Context, change func(*stateConn) error) error {
-	conn, err := c.db.Conn(ctx)
+// immediate runs change in one transaction that holds a transaction-scoped
+// advisory lock on lock. Changes that read and then write the same state take
+// the same lock, so they serialize across replicas as they did when SQLite
+// allowed a single writer.
+func (c *postgresClient) immediate(ctx context.Context, lock string, change func(*stateConn) error) error {
+	tx, err := c.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
-	if _, err = conn.ExecContext(ctx, "PRAGMA busy_timeout=5000"); err != nil {
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", lock); err != nil {
 		return err
 	}
-	if _, err = conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+	if err = change(&stateConn{tx}); err != nil {
 		return err
 	}
-	defer func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_, _ = conn.ExecContext(cleanup, "ROLLBACK")
-	}()
-	if err = change(&stateConn{conn}); err != nil {
-		return err
-	}
-	_, err = conn.ExecContext(ctx, "COMMIT")
-	return err
+	return tx.Commit()
 }
 
-func (c *sqliteClient) SetWatchLaterMembership(ctx context.Context, userID, mediaID string, present bool) (affected []string, err error) {
-	err = c.immediate(ctx, func(conn *stateConn) error {
+func (c *postgresClient) SetWatchLaterMembership(ctx context.Context, userID, mediaID string, present bool) (affected []string, err error) {
+	err = c.immediate(ctx, "user:"+userID, func(conn *stateConn) error {
 		p, findErr := models.Playlists(models.PlaylistWhere.UserID.EQ(userID), models.PlaylistWhere.Slug.EQ("watch-later")).One(ctx, conn)
 		if errors.Is(findErr, sql.ErrNoRows) {
 			if !present {
@@ -250,8 +242,8 @@ func (c *sqliteClient) SetWatchLaterMembership(ctx context.Context, userID, medi
 	return
 }
 
-func (c *sqliteClient) SetPlaylistMembership(ctx context.Context, userID, playlistID, mediaID string, present bool) (affected []string, err error) {
-	err = c.immediate(ctx, func(conn *stateConn) error {
+func (c *postgresClient) SetPlaylistMembership(ctx context.Context, userID, playlistID, mediaID string, present bool) (affected []string, err error) {
+	err = c.immediate(ctx, "user:"+userID, func(conn *stateConn) error {
 		p, findErr := models.FindPlaylist(ctx, conn, playlistID)
 		if findErr != nil {
 			return findErr
@@ -267,20 +259,23 @@ func (c *sqliteClient) SetPlaylistMembership(ctx context.Context, userID, playli
 
 func setMembership(ctx context.Context, conn *stateConn, p *models.Playlist, mediaID string, present bool) ([]string, error) {
 	affected := []string{mediaID}
+	if err := lockPlaylist(ctx, conn, p.ID); err != nil {
+		return nil, err
+	}
 	var exists bool
-	if err := conn.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM playlist_items WHERE playlist_id=? AND video_id=?)", p.ID, mediaID).Scan(&exists); err != nil {
+	if err := conn.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM playlist_items WHERE playlist_id=$1 AND video_id=$2)", p.ID, mediaID).Scan(&exists); err != nil {
 		return nil, err
 	}
 	if exists == present {
 		return affected, nil
 	}
 	if !present {
-		if _, err := conn.ExecContext(ctx, "DELETE FROM playlist_items WHERE playlist_id=? AND video_id=?", p.ID, mediaID); err != nil {
+		if _, err := conn.ExecContext(ctx, "DELETE FROM playlist_items WHERE playlist_id=$1 AND video_id=$2", p.ID, mediaID); err != nil {
 			return nil, err
 		}
 	} else {
 		var available bool
-		if err := conn.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM videos WHERE id=?)", mediaID).Scan(&available); err != nil {
+		if err := conn.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM videos WHERE id=$1)", mediaID).Scan(&available); err != nil {
 			return nil, err
 		}
 		if !available {
@@ -288,11 +283,11 @@ func setMembership(ctx context.Context, conn *stateConn, p *models.Playlist, med
 		}
 		if p.MaxSize.Valid && p.MaxSize.Int64 > 0 {
 			var count int64
-			if err := conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM playlist_items WHERE playlist_id=?", p.ID).Scan(&count); err != nil {
+			if err := conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM playlist_items WHERE playlist_id=$1", p.ID).Scan(&count); err != nil {
 				return nil, err
 			}
 			if count >= p.MaxSize.Int64 {
-				rows, err := conn.QueryContext(ctx, "SELECT video_id FROM playlist_items WHERE playlist_id=? ORDER BY created_at ASC,id ASC LIMIT ?", p.ID, count-p.MaxSize.Int64+1)
+				rows, err := conn.QueryContext(ctx, "SELECT video_id FROM playlist_items WHERE playlist_id=$1 ORDER BY created_at ASC,id ASC LIMIT $2", p.ID, count-p.MaxSize.Int64+1)
 				if err != nil {
 					return nil, err
 				}
@@ -310,27 +305,27 @@ func setMembership(ctx context.Context, conn *stateConn, p *models.Playlist, med
 					return nil, err
 				}
 				for _, id := range affected[1:] {
-					if _, err = conn.ExecContext(ctx, "DELETE FROM playlist_items WHERE playlist_id=? AND video_id=?", p.ID, id); err != nil {
+					if _, err = conn.ExecContext(ctx, "DELETE FROM playlist_items WHERE playlist_id=$1 AND video_id=$2", p.ID, id); err != nil {
 						return nil, err
 					}
 				}
 			}
 		}
-		if _, err := conn.ExecContext(ctx, "INSERT INTO playlist_items(id,playlist_id,video_id,position,created_at,updated_at) SELECT ?,?,?,COALESCE(MAX(position),-1)+1,datetime('now'),datetime('now') FROM playlist_items WHERE playlist_id=?", ensureID(""), p.ID, mediaID, p.ID); err != nil {
+		if _, err := conn.ExecContext(ctx, "INSERT INTO playlist_items(id,playlist_id,video_id,position,created_at,updated_at) SELECT $1,$2,$3,COALESCE(MAX(position),-1)+1,now(),now() FROM playlist_items WHERE playlist_id=$4", ensureID(""), p.ID, mediaID, p.ID); err != nil {
 			return nil, err
 		}
 	}
-	_, err := conn.ExecContext(ctx, "UPDATE playlists SET updated_at=datetime('now') WHERE id=?", p.ID)
+	_, err := conn.ExecContext(ctx, "UPDATE playlists SET updated_at=now() WHERE id=$1", p.ID)
 	return affected, err
 }
 
-func (c *sqliteClient) PatchViewState(ctx context.Context, userID, mediaID string, patch ViewStatePatch) (state ViewState, err error) {
-	err = c.immediate(ctx, func(conn *stateConn) error {
+func (c *postgresClient) PatchViewState(ctx context.Context, userID, mediaID string, patch ViewStatePatch) (state ViewState, err error) {
+	err = c.immediate(ctx, "user:"+userID, func(conn *stateConn) error {
 		var duration int
-		if err := conn.QueryRowContext(ctx, "SELECT duration FROM videos WHERE id=?", mediaID).Scan(&duration); err != nil {
+		if err := conn.QueryRowContext(ctx, "SELECT duration FROM videos WHERE id=$1", mediaID).Scan(&duration); err != nil {
 			return err
 		}
-		err := conn.QueryRowContext(ctx, "SELECT progress,COALESCE(hidden,0) FROM views WHERE user_id=? AND video_id=?", userID, mediaID).Scan(&state.Progress, &state.Hidden)
+		err := conn.QueryRowContext(ctx, "SELECT progress,COALESCE(hidden,false) FROM views WHERE user_id=$1 AND video_id=$2", userID, mediaID).Scan(&state.Progress, &state.Hidden)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
@@ -340,12 +335,12 @@ func (c *sqliteClient) PatchViewState(ctx context.Context, userID, mediaID strin
 		if patch.Hidden != nil {
 			state.Hidden = *patch.Hidden
 		}
-		_, err = conn.ExecContext(ctx, "INSERT INTO views(id,user_id,video_id,progress,hidden,created_at,updated_at) VALUES(?,?,?,?,?,datetime('now'),datetime('now')) ON CONFLICT(user_id,video_id) DO UPDATE SET progress=excluded.progress,hidden=excluded.hidden,updated_at=excluded.updated_at", ensureID(""), userID, mediaID, state.Progress, state.Hidden)
+		_, err = conn.ExecContext(ctx, "INSERT INTO views(id,user_id,video_id,progress,hidden,created_at,updated_at) VALUES($1,$2,$3,$4,$5,now(),now()) ON CONFLICT(user_id,video_id) DO UPDATE SET progress=excluded.progress,hidden=excluded.hidden,updated_at=excluded.updated_at", ensureID(""), userID, mediaID, state.Progress, state.Hidden)
 		if err != nil {
 			return err
 		}
 		if patch.Progress != nil && watchstate.IsCompleted(state.Progress, duration) {
-			_, err = conn.ExecContext(ctx, "DELETE FROM playlist_items WHERE video_id=? AND playlist_id IN (SELECT id FROM playlists WHERE user_id=? AND slug='watch-later')", mediaID, userID)
+			_, err = conn.ExecContext(ctx, "DELETE FROM playlist_items WHERE video_id=$1 AND playlist_id IN (SELECT id FROM playlists WHERE user_id=$2 AND slug='watch-later')", mediaID, userID)
 		}
 		return err
 	})

@@ -53,7 +53,7 @@ func (Subscription) WithChannelPodcastShow() SubscriptionQuery {
 	}
 }
 
-func (c *sqliteClient) NewSubscription(ctx context.Context, userID, channelID string) (*models.Subscription, error) {
+func (c *postgresClient) NewSubscription(ctx context.Context, userID, channelID string) (*models.Subscription, error) {
 	sub := models.Subscription{
 		UserID:    userID,
 		ChannelID: channelID,
@@ -68,7 +68,7 @@ func (c *sqliteClient) NewSubscription(ctx context.Context, userID, channelID st
 	return &sub, nil
 }
 
-func (c *sqliteClient) UserSubscriptions(ctx context.Context, userID string, o ...SubscriptionQuery) ([]*models.Subscription, error) {
+func (c *postgresClient) UserSubscriptions(ctx context.Context, userID string, o ...SubscriptionQuery) ([]*models.Subscription, error) {
 	opts := subscriptionGetOptionSlice(o).opts()
 
 	var err error
@@ -108,7 +108,7 @@ func (c *sqliteClient) UserSubscriptions(ctx context.Context, userID string, o .
 	return subscriptions, nil
 }
 
-func (c *sqliteClient) FindSubscription(ctx context.Context, userID, channelID string, o ...SubscriptionQuery) (*models.Subscription, error) {
+func (c *postgresClient) FindSubscription(ctx context.Context, userID, channelID string, o ...SubscriptionQuery) (*models.Subscription, error) {
 	opts := subscriptionGetOptionSlice(o).opts()
 
 	subscription, err := models.Subscriptions(models.SubscriptionWhere.UserID.EQ(userID), models.SubscriptionWhere.ChannelID.EQ(channelID)).One(ctx, c.db)
@@ -133,7 +133,7 @@ func (c *sqliteClient) FindSubscription(ctx context.Context, userID, channelID s
 
 }
 
-func (c *sqliteClient) GetSubscription(ctx context.Context, id string, o ...SubscriptionQuery) (*models.Subscription, error) {
+func (c *postgresClient) GetSubscription(ctx context.Context, id string, o ...SubscriptionQuery) (*models.Subscription, error) {
 	opts := subscriptionGetOptionSlice(o).opts()
 
 	subscription, err := models.FindSubscription(ctx, c.db, id)
@@ -157,7 +157,7 @@ func (c *sqliteClient) GetSubscription(ctx context.Context, id string, o ...Subs
 	return subscription, nil
 }
 
-func (c *sqliteClient) DeleteSubscription(ctx context.Context, userID string, channelID string) error {
+func (c *postgresClient) DeleteSubscription(ctx context.Context, userID string, channelID string) error {
 	_, err := models.Subscriptions(models.SubscriptionWhere.UserID.EQ(userID), models.SubscriptionWhere.ChannelID.EQ(channelID)).DeleteAll(ctx, c.db)
 	if err != nil {
 		return err
@@ -165,7 +165,7 @@ func (c *sqliteClient) DeleteSubscription(ctx context.Context, userID string, ch
 	return nil
 }
 
-func (c *sqliteClient) UpdateSubscription(ctx context.Context, sub *models.Subscription) error {
+func (c *postgresClient) UpdateSubscription(ctx context.Context, sub *models.Subscription) error {
 	_, err := sub.Update(ctx, c.db, boil.Infer())
 	if err != nil {
 		return err

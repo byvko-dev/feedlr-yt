@@ -61,7 +61,7 @@ func TestSessionChallengeCanBeConsumedOnlyOnceAcrossConnections(t *testing.T) {
 		if state == "expired" {
 			expiry = time.Now().Add(-time.Hour)
 		}
-		if _, err := clients[0].db.ExecContext(ctx, "UPDATE sessions SET meta=?,expires_at=?,deleted=? WHERE id='ceremony'", encoded, expiry, state == "deleted"); err != nil {
+		if _, err := clients[0].db.ExecContext(ctx, "UPDATE sessions SET meta=$1,expires_at=$2,deleted=$3 WHERE id='ceremony'", encoded, expiry, state == "deleted"); err != nil {
 			t.Fatal(err)
 		}
 		if ok, err := clients[1].ConsumeSessionChallenge(ctx, "ceremony", meta); ok || err != nil {
@@ -73,7 +73,8 @@ func TestSessionChallengeCanBeConsumedOnlyOnceAcrossConnections(t *testing.T) {
 func TestRegistrationRollsBackAccountWhenCredentialCannotBeStored(t *testing.T) {
 	clients := podcastProcessingFixture(t, 0)
 	ctx := context.Background()
-	if _, err := clients[0].db.ExecContext(ctx, "CREATE TRIGGER reject_initial_key BEFORE INSERT ON passkeys BEGIN SELECT RAISE(ABORT,'key storage failure'); END"); err != nil {
+	if _, err := clients[0].db.ExecContext(ctx, `CREATE FUNCTION reject_initial_key() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'key storage failure'; END$$;
+		CREATE TRIGGER reject_initial_key BEFORE INSERT ON passkeys FOR EACH ROW EXECUTE FUNCTION reject_initial_key()`); err != nil {
 		t.Fatal(err)
 	}
 	if err := clients[0].CreateUserWithPasskey(ctx, "failed", "new-user", []byte(`{"id":"a2V5"}`)); err == nil {
@@ -82,7 +83,7 @@ func TestRegistrationRollsBackAccountWhenCredentialCannotBeStored(t *testing.T) 
 	if _, err := clients[1].GetUser(ctx, "failed"); !IsErrNotFound(err) {
 		t.Fatalf("failed credential reserved account: %v", err)
 	}
-	if _, err := clients[0].db.ExecContext(ctx, "DROP TRIGGER reject_initial_key"); err != nil {
+	if _, err := clients[0].db.ExecContext(ctx, "DROP TRIGGER reject_initial_key ON passkeys"); err != nil {
 		t.Fatal(err)
 	}
 	if err := clients[1].CreateUserWithPasskey(ctx, "good", "new-user", []byte(`{"id":"a2V5"}`)); err != nil {
@@ -152,7 +153,7 @@ func TestPasskeyUpdatesPreserveLabelsAndCannotResurrectDeletedKeys(t *testing.T)
 		}
 		return AuthenticationProof{SourceID: id, UserID: "viewer", Claim: SessionChallengeClaim(meta), PasskeyID: key.ID, ExpectedCredential: key.Data, UpdatedCredential: []byte(`{"id":"a2V5","authenticator":{"signCount":1}}`)}
 	}
-	if _, err := clients[1].db.ExecContext(ctx, "UPDATE passkeys SET label='My phone' WHERE id=?", key.ID); err != nil {
+	if _, err := clients[1].db.ExecContext(ctx, "UPDATE passkeys SET label='My phone' WHERE id=$1", key.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := clients[0].AuthenticateSession(ctx, claim("current")); err != nil {

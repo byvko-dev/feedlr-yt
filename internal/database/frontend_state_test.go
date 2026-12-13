@@ -4,9 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"github.com/cufee/feedlr-yt/internal/database/models"
 	"sync"
 	"testing"
+
+	"github.com/cufee/feedlr-yt/internal/database/models"
 )
 
 func TestDesiredMembershipIsAtomicAcrossConnectionsAndDoesNotEvictOnRepeat(t *testing.T) {
@@ -22,7 +23,7 @@ func TestDesiredMembershipIsAtomicAcrossConnectionsAndDoesNotEvictOnRepeat(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = clients[0].db.ExecContext(ctx, "UPDATE playlists SET max_size=2 WHERE id=?", p.ID); err != nil {
+	if _, err = clients[0].db.ExecContext(ctx, "UPDATE playlists SET max_size=2 WHERE id=$1", p.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = clients[0].SetWatchLaterMembership(ctx, "viewer", "episode-1", true); err != nil {
@@ -126,7 +127,7 @@ func TestSettingsPatchPreservesUnrelatedAndConcurrentFields(t *testing.T) {
 	if _, err := clients[0].CreateUser(ctx, "viewer", "viewer"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := clients[0].db.ExecContext(ctx, `INSERT INTO settings(id,user_id,data,created_at,updated_at) VALUES ('preferences','viewer',?,datetime('now'),datetime('now'))`, []byte(`{"PlayerVolume":100,"SponsorBlock":{"SponsorBlockEnabled":true,"SelectedSponsorBlockCategories":["sponsor"]},"PodcastSegments":{"Enabled":true,"SelectedCategories":["intro"]},"FuturePreference":"preserved"}`)); err != nil {
+	if _, err := clients[0].db.ExecContext(ctx, `INSERT INTO settings(id,user_id,data,created_at,updated_at) VALUES ('preferences','viewer',$1,now(),now())`, []byte(`{"PlayerVolume":100,"SponsorBlock":{"SponsorBlockEnabled":true,"SelectedSponsorBlockCategories":["sponsor"]},"PodcastSegments":{"Enabled":true,"SelectedCategories":["intro"]},"FuturePreference":"preserved"}`)); err != nil {
 		t.Fatal(err)
 	}
 	volume := 0
@@ -151,7 +152,7 @@ func TestSettingsPatchPreservesUnrelatedAndConcurrentFields(t *testing.T) {
 	}
 	var gotVolume int
 	var category, future string
-	if err := clients[0].db.QueryRowContext(ctx, `SELECT json_extract(data,'$.PlayerVolume'),json_extract(data,'$.SponsorBlock.SelectedSponsorBlockCategories[0]'),json_extract(data,'$.FuturePreference') FROM settings WHERE user_id='viewer'`).Scan(&gotVolume, &category, &future); err != nil {
+	if err := clients[0].db.QueryRowContext(ctx, `SELECT (j->>'PlayerVolume')::int, j#>>'{SponsorBlock,SelectedSponsorBlockCategories,0}', j->>'FuturePreference' FROM (SELECT convert_from(data, 'UTF8')::jsonb AS j FROM settings WHERE user_id='viewer') s`).Scan(&gotVolume, &category, &future); err != nil {
 		t.Fatal(err)
 	}
 	if gotVolume != 0 || category != "selfpromo" || future != "preserved" {

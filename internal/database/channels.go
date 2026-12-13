@@ -67,7 +67,7 @@ func (channel) WithPodcastShow() ChannelQuery {
 	}
 }
 
-func (c *sqliteClient) GetChannels(ctx context.Context, o ...ChannelQuery) ([]*models.Channel, error) {
+func (c *postgresClient) GetChannels(ctx context.Context, o ...ChannelQuery) ([]*models.Channel, error) {
 	opts := channelQuerySlice(o).opts()
 
 	var err error
@@ -129,7 +129,7 @@ func (c *sqliteClient) GetChannels(ctx context.Context, o ...ChannelQuery) ([]*m
 	return channels, nil
 }
 
-func (c *sqliteClient) GetChannelsForUpdate(ctx context.Context) ([]string, error) {
+func (c *postgresClient) GetChannelsForUpdate(ctx context.Context) ([]string, error) {
 	subscriptions, err := models.Subscriptions(qm.GroupBy(models.SubscriptionColumns.ChannelID), qm.Select(models.SubscriptionColumns.ChannelID)).All(ctx, c.db)
 	if err != nil {
 		return nil, err
@@ -220,7 +220,7 @@ func (c *sqliteClient) GetChannelsForUpdate(ctx context.Context) ([]string, erro
 	return toUpdate, nil
 }
 
-func (c *sqliteClient) GetChannel(ctx context.Context, channelId string, o ...ChannelQuery) (*models.Channel, error) {
+func (c *postgresClient) GetChannel(ctx context.Context, channelId string, o ...ChannelQuery) (*models.Channel, error) {
 	opts := channelQuerySlice(o).opts()
 
 	channel, err := models.FindChannel(ctx, c.db, channelId)
@@ -269,11 +269,11 @@ func (c *sqliteClient) GetChannel(ctx context.Context, channelId string, o ...Ch
 	return channel, nil
 }
 
-func (c *sqliteClient) UpsertChannel(ctx context.Context, data *models.Channel) error {
+func (c *postgresClient) UpsertChannel(ctx context.Context, data *models.Channel) error {
 	return data.Upsert(ctx, c.db, true, []string{models.ChannelColumns.ID}, boil.Infer(), boil.Infer())
 }
 
-func (c *sqliteClient) SetChannelFeedUpdatedAt(ctx context.Context, channelID string, updatedAt time.Time) error {
+func (c *postgresClient) SetChannelFeedUpdatedAt(ctx context.Context, channelID string, updatedAt time.Time) error {
 	_, err := models.Channels(models.ChannelWhere.ID.EQ(channelID)).UpdateAll(ctx, c.db, models.M{models.ChannelColumns.FeedUpdatedAt: updatedAt})
 	return err
 }
