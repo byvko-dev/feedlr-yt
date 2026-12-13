@@ -21,7 +21,7 @@ type SessionsClient interface {
 	DeleteSession(ctx context.Context, id string) error
 }
 
-func (c *sqliteClient) GetSession(ctx context.Context, id string) (*models.Session, error) {
+func (c *postgresClient) GetSession(ctx context.Context, id string) (*models.Session, error) {
 	session, err := c.GetSessionReadOnly(ctx, id)
 	if err != nil {
 		return nil, err
@@ -38,11 +38,11 @@ func (c *sqliteClient) GetSession(ctx context.Context, id string) (*models.Sessi
 
 // GetSessionReadOnly authenticates frequent media requests without a write to
 // last_used or the login expiration on each range request.
-func (c *sqliteClient) GetSessionReadOnly(ctx context.Context, id string) (*models.Session, error) {
+func (c *postgresClient) GetSessionReadOnly(ctx context.Context, id string) (*models.Session, error) {
 	return models.Sessions(models.SessionWhere.ID.EQ(id), models.SessionWhere.ExpiresAt.GT(time.Now()), models.SessionWhere.Deleted.EQ(false)).One(ctx, c.db)
 }
 
-func (c *sqliteClient) CreateSession(ctx context.Context, session *models.Session) (*models.Session, error) {
+func (c *postgresClient) CreateSession(ctx context.Context, session *models.Session) (*models.Session, error) {
 	if session.ExpiresAt.Before(time.Now()) {
 		return nil, errors.New("invalid expiration time")
 	}
@@ -56,7 +56,7 @@ func (c *sqliteClient) CreateSession(ctx context.Context, session *models.Sessio
 	return session, nil
 }
 
-func (c *sqliteClient) UpdateSessionUser(ctx context.Context, id string, userID null.String, connectionID null.String) error {
+func (c *postgresClient) UpdateSessionUser(ctx context.Context, id string, userID null.String, connectionID null.String) error {
 	session, err := c.GetSession(ctx, id)
 	if err != nil {
 		return err
@@ -72,7 +72,7 @@ func (c *sqliteClient) UpdateSessionUser(ctx context.Context, id string, userID 
 	return nil
 }
 
-func (c *sqliteClient) UpdateSessionMeta(ctx context.Context, id string, meta map[string]string) error {
+func (c *postgresClient) UpdateSessionMeta(ctx context.Context, id string, meta map[string]string) error {
 	session, err := c.GetSession(ctx, id)
 	if err != nil {
 		return err
@@ -92,11 +92,11 @@ func (c *sqliteClient) UpdateSessionMeta(ctx context.Context, id string, meta ma
 	return nil
 }
 
-func (c *sqliteClient) SetSessionExpiration(ctx context.Context, id string, expiresAt time.Time) (*models.Session, error) {
+func (c *postgresClient) SetSessionExpiration(ctx context.Context, id string, expiresAt time.Time) (*models.Session, error) {
 	var session *models.Session
-	err := c.immediate(ctx, func(conn *stateConn) error {
+	err := c.immediate(ctx, "session:"+id, func(conn *stateConn) error {
 		now := time.Now()
-		result, err := conn.ExecContext(ctx, "UPDATE sessions SET expires_at=?, last_used=? WHERE id=? AND deleted=0 AND expires_at>?", expiresAt, now, id, now)
+		result, err := conn.ExecContext(ctx, "UPDATE sessions SET expires_at=$1, last_used=$2 WHERE id=$3 AND deleted=false AND expires_at>$4", expiresAt, now, id, now)
 		if err != nil {
 			return err
 		}
@@ -115,7 +115,7 @@ func (c *sqliteClient) SetSessionExpiration(ctx context.Context, id string, expi
 	return session, err
 }
 
-func (c *sqliteClient) DeleteSession(ctx context.Context, id string) error {
+func (c *postgresClient) DeleteSession(ctx context.Context, id string) error {
 	session, err := c.GetSession(ctx, id)
 	if err != nil {
 		return err

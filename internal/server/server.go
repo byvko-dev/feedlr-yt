@@ -73,7 +73,7 @@ func newApp(db database.Client, ses *sessions.SessionClient, assets fs.FS, wa *w
 		server.Use(globalMw)
 	}
 
-	playbackService := newPlaybackService()
+	playbackService := newPlaybackService(db)
 	registerPlaybackRoutes(server, playbackService, db, ses)
 	registerMediaAssets(server, db)
 	webapi.Register(server, db, ses, wa)

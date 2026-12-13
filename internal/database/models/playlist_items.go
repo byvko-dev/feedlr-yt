@@ -86,38 +86,22 @@ var PlaylistItemWhere = struct {
 
 // PlaylistItemRels is where relationship names are stored.
 var PlaylistItemRels = struct {
-	Video    string
 	Playlist string
+	Video    string
 }{
-	Video:    "Video",
 	Playlist: "Playlist",
+	Video:    "Video",
 }
 
 // playlistItemR is where relationships are stored.
 type playlistItemR struct {
-	Video    *Video    `boil:"Video" json:"Video" toml:"Video" yaml:"Video"`
 	Playlist *Playlist `boil:"Playlist" json:"Playlist" toml:"Playlist" yaml:"Playlist"`
+	Video    *Video    `boil:"Video" json:"Video" toml:"Video" yaml:"Video"`
 }
 
 // NewStruct creates a new relationship struct
 func (*playlistItemR) NewStruct() *playlistItemR {
 	return &playlistItemR{}
-}
-
-func (o *PlaylistItem) GetVideo() *Video {
-	if o == nil {
-		return nil
-	}
-
-	return o.R.GetVideo()
-}
-
-func (r *playlistItemR) GetVideo() *Video {
-	if r == nil {
-		return nil
-	}
-
-	return r.Video
 }
 
 func (o *PlaylistItem) GetPlaylist() *Playlist {
@@ -134,6 +118,22 @@ func (r *playlistItemR) GetPlaylist() *Playlist {
 	}
 
 	return r.Playlist
+}
+
+func (o *PlaylistItem) GetVideo() *Video {
+	if o == nil {
+		return nil
+	}
+
+	return o.R.GetVideo()
+}
+
+func (r *playlistItemR) GetVideo() *Video {
+	if r == nil {
+		return nil
+	}
+
+	return r.Video
 }
 
 // playlistItemL is where Load methods for each relationship are stored.
@@ -452,17 +452,6 @@ func (q playlistItemQuery) Exists(ctx context.Context, exec boil.ContextExecutor
 	return count > 0, nil
 }
 
-// Video pointed to by the foreign key.
-func (o *PlaylistItem) Video(mods ...qm.QueryMod) videoQuery {
-	queryMods := []qm.QueryMod{
-		qm.Where("\"id\" = ?", o.VideoID),
-	}
-
-	queryMods = append(queryMods, mods...)
-
-	return Videos(queryMods...)
-}
-
 // Playlist pointed to by the foreign key.
 func (o *PlaylistItem) Playlist(mods ...qm.QueryMod) playlistQuery {
 	queryMods := []qm.QueryMod{
@@ -474,124 +463,15 @@ func (o *PlaylistItem) Playlist(mods ...qm.QueryMod) playlistQuery {
 	return Playlists(queryMods...)
 }
 
-// LoadVideo allows an eager lookup of values, cached into the
-// loaded structs of the objects. This is for an N-1 relationship.
-func (playlistItemL) LoadVideo(ctx context.Context, e boil.ContextExecutor, singular bool, maybePlaylistItem any, mods queries.Applicator) error {
-	var slice []*PlaylistItem
-	var object *PlaylistItem
-
-	if singular {
-		var ok bool
-		object, ok = maybePlaylistItem.(*PlaylistItem)
-		if !ok {
-			object = new(PlaylistItem)
-			ok = queries.SetFromEmbeddedStruct(&object, &maybePlaylistItem)
-			if !ok {
-				return errors.New(fmt.Sprintf("failed to set %T from embedded struct %T", object, maybePlaylistItem))
-			}
-		}
-	} else {
-		s, ok := maybePlaylistItem.(*[]*PlaylistItem)
-		if ok {
-			slice = *s
-		} else {
-			ok = queries.SetFromEmbeddedStruct(&slice, maybePlaylistItem)
-			if !ok {
-				return errors.New(fmt.Sprintf("failed to set %T from embedded struct %T", slice, maybePlaylistItem))
-			}
-		}
+// Video pointed to by the foreign key.
+func (o *PlaylistItem) Video(mods ...qm.QueryMod) videoQuery {
+	queryMods := []qm.QueryMod{
+		qm.Where("\"id\" = ?", o.VideoID),
 	}
 
-	args := make(map[any]struct{})
-	if singular {
-		if object.R == nil {
-			object.R = &playlistItemR{}
-		}
-		args[object.VideoID] = struct{}{}
+	queryMods = append(queryMods, mods...)
 
-	} else {
-		for _, obj := range slice {
-			if obj.R == nil {
-				obj.R = &playlistItemR{}
-			}
-
-			args[obj.VideoID] = struct{}{}
-
-		}
-	}
-
-	if len(args) == 0 {
-		return nil
-	}
-
-	argsSlice := make([]any, len(args))
-	i := 0
-	for arg := range args {
-		argsSlice[i] = arg
-		i++
-	}
-
-	query := NewQuery(
-		qm.From(`videos`),
-		qm.WhereIn(`videos.id in ?`, argsSlice...),
-	)
-	if mods != nil {
-		mods.Apply(query)
-	}
-
-	results, err := query.QueryContext(ctx, e)
-	if err != nil {
-		return errors.Wrap(err, "failed to eager load Video")
-	}
-
-	var resultSlice []*Video
-	if err = queries.Bind(results, &resultSlice); err != nil {
-		return errors.Wrap(err, "failed to bind eager loaded slice Video")
-	}
-
-	if err = results.Close(); err != nil {
-		return errors.Wrap(err, "failed to close results of eager load for videos")
-	}
-	if err = results.Err(); err != nil {
-		return errors.Wrap(err, "error occurred during iteration of eager loaded relations for videos")
-	}
-
-	if len(videoAfterSelectHooks) != 0 {
-		for _, obj := range resultSlice {
-			if err := obj.doAfterSelectHooks(ctx, e); err != nil {
-				return err
-			}
-		}
-	}
-
-	if len(resultSlice) == 0 {
-		return nil
-	}
-
-	if singular {
-		foreign := resultSlice[0]
-		object.R.Video = foreign
-		if foreign.R == nil {
-			foreign.R = &videoR{}
-		}
-		foreign.R.PlaylistItems = append(foreign.R.PlaylistItems, object)
-		return nil
-	}
-
-	for _, local := range slice {
-		for _, foreign := range resultSlice {
-			if local.VideoID == foreign.ID {
-				local.R.Video = foreign
-				if foreign.R == nil {
-					foreign.R = &videoR{}
-				}
-				foreign.R.PlaylistItems = append(foreign.R.PlaylistItems, local)
-				break
-			}
-		}
-	}
-
-	return nil
+	return Videos(queryMods...)
 }
 
 // LoadPlaylist allows an eager lookup of values, cached into the
@@ -714,48 +594,121 @@ func (playlistItemL) LoadPlaylist(ctx context.Context, e boil.ContextExecutor, s
 	return nil
 }
 
-// SetVideo of the playlistItem to the related item.
-// Sets o.R.Video to related.
-// Adds o to related.R.PlaylistItems.
-func (o *PlaylistItem) SetVideo(ctx context.Context, exec boil.ContextExecutor, insert bool, related *Video) error {
-	var err error
-	if insert {
-		if err = related.Insert(ctx, exec, boil.Infer()); err != nil {
-			return errors.Wrap(err, "failed to insert into foreign table")
+// LoadVideo allows an eager lookup of values, cached into the
+// loaded structs of the objects. This is for an N-1 relationship.
+func (playlistItemL) LoadVideo(ctx context.Context, e boil.ContextExecutor, singular bool, maybePlaylistItem any, mods queries.Applicator) error {
+	var slice []*PlaylistItem
+	var object *PlaylistItem
+
+	if singular {
+		var ok bool
+		object, ok = maybePlaylistItem.(*PlaylistItem)
+		if !ok {
+			object = new(PlaylistItem)
+			ok = queries.SetFromEmbeddedStruct(&object, &maybePlaylistItem)
+			if !ok {
+				return errors.New(fmt.Sprintf("failed to set %T from embedded struct %T", object, maybePlaylistItem))
+			}
+		}
+	} else {
+		s, ok := maybePlaylistItem.(*[]*PlaylistItem)
+		if ok {
+			slice = *s
+		} else {
+			ok = queries.SetFromEmbeddedStruct(&slice, maybePlaylistItem)
+			if !ok {
+				return errors.New(fmt.Sprintf("failed to set %T from embedded struct %T", slice, maybePlaylistItem))
+			}
 		}
 	}
 
-	updateQuery := fmt.Sprintf(
-		"UPDATE \"playlist_items\" SET %s WHERE %s",
-		strmangle.SetParamNames("\"", "\"", 0, []string{"video_id"}),
-		strmangle.WhereClause("\"", "\"", 0, playlistItemPrimaryKeyColumns),
+	args := make(map[any]struct{})
+	if singular {
+		if object.R == nil {
+			object.R = &playlistItemR{}
+		}
+		args[object.VideoID] = struct{}{}
+
+	} else {
+		for _, obj := range slice {
+			if obj.R == nil {
+				obj.R = &playlistItemR{}
+			}
+
+			args[obj.VideoID] = struct{}{}
+
+		}
+	}
+
+	if len(args) == 0 {
+		return nil
+	}
+
+	argsSlice := make([]any, len(args))
+	i := 0
+	for arg := range args {
+		argsSlice[i] = arg
+		i++
+	}
+
+	query := NewQuery(
+		qm.From(`videos`),
+		qm.WhereIn(`videos.id in ?`, argsSlice...),
 	)
-	values := []any{related.ID, o.ID}
-
-	if boil.IsDebug(ctx) {
-		writer := boil.DebugWriterFrom(ctx)
-		fmt.Fprintln(writer, updateQuery)
-		fmt.Fprintln(writer, values)
-	}
-	if _, err = exec.ExecContext(ctx, updateQuery, values...); err != nil {
-		return errors.Wrap(err, "failed to update local table")
+	if mods != nil {
+		mods.Apply(query)
 	}
 
-	o.VideoID = related.ID
-	if o.R == nil {
-		o.R = &playlistItemR{
-			Video: related,
+	results, err := query.QueryContext(ctx, e)
+	if err != nil {
+		return errors.Wrap(err, "failed to eager load Video")
+	}
+
+	var resultSlice []*Video
+	if err = queries.Bind(results, &resultSlice); err != nil {
+		return errors.Wrap(err, "failed to bind eager loaded slice Video")
+	}
+
+	if err = results.Close(); err != nil {
+		return errors.Wrap(err, "failed to close results of eager load for videos")
+	}
+	if err = results.Err(); err != nil {
+		return errors.Wrap(err, "error occurred during iteration of eager loaded relations for videos")
+	}
+
+	if len(videoAfterSelectHooks) != 0 {
+		for _, obj := range resultSlice {
+			if err := obj.doAfterSelectHooks(ctx, e); err != nil {
+				return err
+			}
 		}
-	} else {
-		o.R.Video = related
 	}
 
-	if related.R == nil {
-		related.R = &videoR{
-			PlaylistItems: PlaylistItemSlice{o},
+	if len(resultSlice) == 0 {
+		return nil
+	}
+
+	if singular {
+		foreign := resultSlice[0]
+		object.R.Video = foreign
+		if foreign.R == nil {
+			foreign.R = &videoR{}
 		}
-	} else {
-		related.R.PlaylistItems = append(related.R.PlaylistItems, o)
+		foreign.R.PlaylistItems = append(foreign.R.PlaylistItems, object)
+		return nil
+	}
+
+	for _, local := range slice {
+		for _, foreign := range resultSlice {
+			if local.VideoID == foreign.ID {
+				local.R.Video = foreign
+				if foreign.R == nil {
+					foreign.R = &videoR{}
+				}
+				foreign.R.PlaylistItems = append(foreign.R.PlaylistItems, local)
+				break
+			}
+		}
 	}
 
 	return nil
@@ -774,8 +727,8 @@ func (o *PlaylistItem) SetPlaylist(ctx context.Context, exec boil.ContextExecuto
 
 	updateQuery := fmt.Sprintf(
 		"UPDATE \"playlist_items\" SET %s WHERE %s",
-		strmangle.SetParamNames("\"", "\"", 0, []string{"playlist_id"}),
-		strmangle.WhereClause("\"", "\"", 0, playlistItemPrimaryKeyColumns),
+		strmangle.SetParamNames("\"", "\"", 1, []string{"playlist_id"}),
+		strmangle.WhereClause("\"", "\"", 2, playlistItemPrimaryKeyColumns),
 	)
 	values := []any{related.ID, o.ID}
 
@@ -808,6 +761,53 @@ func (o *PlaylistItem) SetPlaylist(ctx context.Context, exec boil.ContextExecuto
 	return nil
 }
 
+// SetVideo of the playlistItem to the related item.
+// Sets o.R.Video to related.
+// Adds o to related.R.PlaylistItems.
+func (o *PlaylistItem) SetVideo(ctx context.Context, exec boil.ContextExecutor, insert bool, related *Video) error {
+	var err error
+	if insert {
+		if err = related.Insert(ctx, exec, boil.Infer()); err != nil {
+			return errors.Wrap(err, "failed to insert into foreign table")
+		}
+	}
+
+	updateQuery := fmt.Sprintf(
+		"UPDATE \"playlist_items\" SET %s WHERE %s",
+		strmangle.SetParamNames("\"", "\"", 1, []string{"video_id"}),
+		strmangle.WhereClause("\"", "\"", 2, playlistItemPrimaryKeyColumns),
+	)
+	values := []any{related.ID, o.ID}
+
+	if boil.IsDebug(ctx) {
+		writer := boil.DebugWriterFrom(ctx)
+		fmt.Fprintln(writer, updateQuery)
+		fmt.Fprintln(writer, values)
+	}
+	if _, err = exec.ExecContext(ctx, updateQuery, values...); err != nil {
+		return errors.Wrap(err, "failed to update local table")
+	}
+
+	o.VideoID = related.ID
+	if o.R == nil {
+		o.R = &playlistItemR{
+			Video: related,
+		}
+	} else {
+		o.R.Video = related
+	}
+
+	if related.R == nil {
+		related.R = &videoR{
+			PlaylistItems: PlaylistItemSlice{o},
+		}
+	} else {
+		related.R.PlaylistItems = append(related.R.PlaylistItems, o)
+	}
+
+	return nil
+}
+
 // PlaylistItems retrieves all the records using an executor.
 func PlaylistItems(mods ...qm.QueryMod) playlistItemQuery {
 	mods = append(mods, qm.From("\"playlist_items\""))
@@ -829,7 +829,7 @@ func FindPlaylistItem(ctx context.Context, exec boil.ContextExecutor, iD string,
 		sel = strings.Join(strmangle.IdentQuoteSlice(dialect.LQ, dialect.RQ, selectCols), ",")
 	}
 	query := fmt.Sprintf(
-		"select %s from \"playlist_items\" where \"id\"=?", sel,
+		"select %s from \"playlist_items\" where \"id\"=$1", sel,
 	)
 
 	q := queries.Raw(query, iD)
@@ -971,8 +971,8 @@ func (o *PlaylistItem) Update(ctx context.Context, exec boil.ContextExecutor, co
 		}
 
 		cache.query = fmt.Sprintf("UPDATE \"playlist_items\" SET %s WHERE %s",
-			strmangle.SetParamNames("\"", "\"", 0, wl),
-			strmangle.WhereClause("\"", "\"", 0, playlistItemPrimaryKeyColumns),
+			strmangle.SetParamNames("\"", "\"", 1, wl),
+			strmangle.WhereClause("\"", "\"", len(wl)+1, playlistItemPrimaryKeyColumns),
 		)
 		cache.valueMapping, err = queries.BindMapping(playlistItemType, playlistItemMapping, append(wl, playlistItemPrimaryKeyColumns...))
 		if err != nil {
@@ -1052,8 +1052,8 @@ func (o PlaylistItemSlice) UpdateAll(ctx context.Context, exec boil.ContextExecu
 	}
 
 	sql := fmt.Sprintf("UPDATE \"playlist_items\" SET %s WHERE %s",
-		strmangle.SetParamNames("\"", "\"", 0, colNames),
-		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 0, playlistItemPrimaryKeyColumns, len(o)))
+		strmangle.SetParamNames("\"", "\"", 1, colNames),
+		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), len(colNames)+1, playlistItemPrimaryKeyColumns, len(o)))
 
 	if boil.IsDebug(ctx) {
 		writer := boil.DebugWriterFrom(ctx)
@@ -1072,6 +1072,136 @@ func (o PlaylistItemSlice) UpdateAll(ctx context.Context, exec boil.ContextExecu
 	return rowsAff, nil
 }
 
+// Upsert attempts an insert using an executor, and does an update or ignore on conflict.
+// See boil.Columns documentation for how to properly use updateColumns and insertColumns.
+func (o *PlaylistItem) Upsert(ctx context.Context, exec boil.ContextExecutor, updateOnConflict bool, conflictColumns []string, updateColumns, insertColumns boil.Columns, opts ...UpsertOptionFunc) error {
+	if o == nil {
+		return errors.New("models: no playlist_items provided for upsert")
+	}
+	if !boil.TimestampsAreSkipped(ctx) {
+		currTime := time.Now().In(boil.GetLocation())
+
+		if o.CreatedAt.IsZero() {
+			o.CreatedAt = currTime
+		}
+		o.UpdatedAt = currTime
+	}
+
+	if err := o.doBeforeUpsertHooks(ctx, exec); err != nil {
+		return err
+	}
+
+	nzDefaults := queries.NonZeroDefaultSet(playlistItemColumnsWithDefault, o)
+
+	// Build cache key in-line uglily - mysql vs psql problems
+	buf := strmangle.GetBuffer()
+	if updateOnConflict {
+		buf.WriteByte('t')
+	} else {
+		buf.WriteByte('f')
+	}
+	buf.WriteByte('.')
+	for _, c := range conflictColumns {
+		buf.WriteString(c)
+	}
+	buf.WriteByte('.')
+	buf.WriteString(strconv.Itoa(updateColumns.Kind))
+	for _, c := range updateColumns.Cols {
+		buf.WriteString(c)
+	}
+	buf.WriteByte('.')
+	buf.WriteString(strconv.Itoa(insertColumns.Kind))
+	for _, c := range insertColumns.Cols {
+		buf.WriteString(c)
+	}
+	buf.WriteByte('.')
+	for _, c := range nzDefaults {
+		buf.WriteString(c)
+	}
+	key := buf.String()
+	strmangle.PutBuffer(buf)
+
+	playlistItemUpsertCacheMut.RLock()
+	cache, cached := playlistItemUpsertCache[key]
+	playlistItemUpsertCacheMut.RUnlock()
+
+	var err error
+
+	if !cached {
+		insert, _ := insertColumns.InsertColumnSet(
+			playlistItemAllColumns,
+			playlistItemColumnsWithDefault,
+			playlistItemColumnsWithoutDefault,
+			nzDefaults,
+		)
+
+		update := updateColumns.UpdateColumnSet(
+			playlistItemAllColumns,
+			playlistItemPrimaryKeyColumns,
+		)
+
+		if updateOnConflict && len(update) == 0 {
+			return errors.New("models: unable to upsert playlist_items, could not build update column list")
+		}
+
+		ret := strmangle.SetComplement(playlistItemAllColumns, strmangle.SetIntersect(insert, update))
+
+		conflict := conflictColumns
+		if len(conflict) == 0 && updateOnConflict && len(update) != 0 {
+			if len(playlistItemPrimaryKeyColumns) == 0 {
+				return errors.New("models: unable to upsert playlist_items, could not build conflict column list")
+			}
+
+			conflict = make([]string, len(playlistItemPrimaryKeyColumns))
+			copy(conflict, playlistItemPrimaryKeyColumns)
+		}
+		cache.query = buildUpsertQueryPostgres(dialect, "\"playlist_items\"", updateOnConflict, ret, update, conflict, insert, opts...)
+
+		cache.valueMapping, err = queries.BindMapping(playlistItemType, playlistItemMapping, insert)
+		if err != nil {
+			return err
+		}
+		if len(ret) != 0 {
+			cache.retMapping, err = queries.BindMapping(playlistItemType, playlistItemMapping, ret)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	value := reflect.Indirect(reflect.ValueOf(o))
+	vals := queries.ValuesFromMapping(value, cache.valueMapping)
+	var returns []any
+	if len(cache.retMapping) != 0 {
+		returns = queries.PtrsFromMapping(value, cache.retMapping)
+	}
+
+	if boil.IsDebug(ctx) {
+		writer := boil.DebugWriterFrom(ctx)
+		fmt.Fprintln(writer, cache.query)
+		fmt.Fprintln(writer, vals)
+	}
+	if len(cache.retMapping) != 0 {
+		err = exec.QueryRowContext(ctx, cache.query, vals...).Scan(returns...)
+		if errors.Is(err, sql.ErrNoRows) {
+			err = nil // Postgres doesn't return anything when there's no update
+		}
+	} else {
+		_, err = exec.ExecContext(ctx, cache.query, vals...)
+	}
+	if err != nil {
+		return errors.Wrap(err, "models: unable to upsert playlist_items")
+	}
+
+	if !cached {
+		playlistItemUpsertCacheMut.Lock()
+		playlistItemUpsertCache[key] = cache
+		playlistItemUpsertCacheMut.Unlock()
+	}
+
+	return o.doAfterUpsertHooks(ctx, exec)
+}
+
 // Delete deletes a single PlaylistItem record with an executor.
 // Delete will match against the primary key column to find the record to delete.
 func (o *PlaylistItem) Delete(ctx context.Context, exec boil.ContextExecutor) (int64, error) {
@@ -1084,7 +1214,7 @@ func (o *PlaylistItem) Delete(ctx context.Context, exec boil.ContextExecutor) (i
 	}
 
 	args := queries.ValuesFromMapping(reflect.Indirect(reflect.ValueOf(o)), playlistItemPrimaryKeyMapping)
-	sql := "DELETE FROM \"playlist_items\" WHERE \"id\"=?"
+	sql := "DELETE FROM \"playlist_items\" WHERE \"id\"=$1"
 
 	if boil.IsDebug(ctx) {
 		writer := boil.DebugWriterFrom(ctx)
@@ -1150,7 +1280,7 @@ func (o PlaylistItemSlice) DeleteAll(ctx context.Context, exec boil.ContextExecu
 	}
 
 	sql := "DELETE FROM \"playlist_items\" WHERE " +
-		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 0, playlistItemPrimaryKeyColumns, len(o))
+		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 1, playlistItemPrimaryKeyColumns, len(o))
 
 	if boil.IsDebug(ctx) {
 		writer := boil.DebugWriterFrom(ctx)
@@ -1205,7 +1335,7 @@ func (o *PlaylistItemSlice) ReloadAll(ctx context.Context, exec boil.ContextExec
 	}
 
 	sql := "SELECT \"playlist_items\".* FROM \"playlist_items\" WHERE " +
-		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 0, playlistItemPrimaryKeyColumns, len(*o))
+		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 1, playlistItemPrimaryKeyColumns, len(*o))
 
 	q := queries.Raw(sql, args...)
 
@@ -1222,7 +1352,7 @@ func (o *PlaylistItemSlice) ReloadAll(ctx context.Context, exec boil.ContextExec
 // PlaylistItemExists checks if the PlaylistItem row exists.
 func PlaylistItemExists(ctx context.Context, exec boil.ContextExecutor, iD string) (bool, error) {
 	var exists bool
-	sql := "select exists(select 1 from \"playlist_items\" where \"id\"=? limit 1)"
+	sql := "select exists(select 1 from \"playlist_items\" where \"id\"=$1 limit 1)"
 
 	if boil.IsDebug(ctx) {
 		writer := boil.DebugWriterFrom(ctx)
@@ -1242,127 +1372,4 @@ func PlaylistItemExists(ctx context.Context, exec boil.ContextExecutor, iD strin
 // Exists checks if the PlaylistItem row exists.
 func (o *PlaylistItem) Exists(ctx context.Context, exec boil.ContextExecutor) (bool, error) {
 	return PlaylistItemExists(ctx, exec, o.ID)
-}
-
-// Upsert attempts an insert using an executor, and does an update or ignore on conflict.
-// See boil.Columns documentation for how to properly use updateColumns and insertColumns.
-func (o *PlaylistItem) Upsert(ctx context.Context, exec boil.ContextExecutor, updateOnConflict bool, conflictColumns []string, updateColumns, insertColumns boil.Columns) error {
-	if o == nil {
-		return errors.New("models: no playlist_items provided for upsert")
-	}
-	if !boil.TimestampsAreSkipped(ctx) {
-		currTime := time.Now().In(boil.GetLocation())
-
-		if o.CreatedAt.IsZero() {
-			o.CreatedAt = currTime
-		}
-		o.UpdatedAt = currTime
-	}
-
-	if err := o.doBeforeUpsertHooks(ctx, exec); err != nil {
-		return err
-	}
-
-	nzDefaults := queries.NonZeroDefaultSet(playlistItemColumnsWithDefault, o)
-
-	// Build cache key in-line uglily - mysql vs psql problems
-	buf := strmangle.GetBuffer()
-	if updateOnConflict {
-		buf.WriteByte('t')
-	} else {
-		buf.WriteByte('f')
-	}
-	buf.WriteByte('.')
-	for _, c := range conflictColumns {
-		buf.WriteString(c)
-	}
-	buf.WriteByte('.')
-	buf.WriteString(strconv.Itoa(updateColumns.Kind))
-	for _, c := range updateColumns.Cols {
-		buf.WriteString(c)
-	}
-	buf.WriteByte('.')
-	buf.WriteString(strconv.Itoa(insertColumns.Kind))
-	for _, c := range insertColumns.Cols {
-		buf.WriteString(c)
-	}
-	buf.WriteByte('.')
-	for _, c := range nzDefaults {
-		buf.WriteString(c)
-	}
-	key := buf.String()
-	strmangle.PutBuffer(buf)
-
-	playlistItemUpsertCacheMut.RLock()
-	cache, cached := playlistItemUpsertCache[key]
-	playlistItemUpsertCacheMut.RUnlock()
-
-	var err error
-
-	if !cached {
-		insert, ret := insertColumns.InsertColumnSet(
-			playlistItemAllColumns,
-			playlistItemColumnsWithDefault,
-			playlistItemColumnsWithoutDefault,
-			nzDefaults,
-		)
-		update := updateColumns.UpdateColumnSet(
-			playlistItemAllColumns,
-			playlistItemPrimaryKeyColumns,
-		)
-
-		if updateOnConflict && len(update) == 0 {
-			return errors.New("models: unable to upsert playlist_items, could not build update column list")
-		}
-
-		conflict := conflictColumns
-		if len(conflict) == 0 {
-			conflict = make([]string, len(playlistItemPrimaryKeyColumns))
-			copy(conflict, playlistItemPrimaryKeyColumns)
-		}
-		cache.query = buildUpsertQuerySQLite(dialect, "\"playlist_items\"", updateOnConflict, ret, update, conflict, insert)
-
-		cache.valueMapping, err = queries.BindMapping(playlistItemType, playlistItemMapping, insert)
-		if err != nil {
-			return err
-		}
-		if len(ret) != 0 {
-			cache.retMapping, err = queries.BindMapping(playlistItemType, playlistItemMapping, ret)
-			if err != nil {
-				return err
-			}
-		}
-	}
-
-	value := reflect.Indirect(reflect.ValueOf(o))
-	vals := queries.ValuesFromMapping(value, cache.valueMapping)
-	var returns []interface{}
-	if len(cache.retMapping) != 0 {
-		returns = queries.PtrsFromMapping(value, cache.retMapping)
-	}
-
-	if boil.IsDebug(ctx) {
-		writer := boil.DebugWriterFrom(ctx)
-		fmt.Fprintln(writer, cache.query)
-		fmt.Fprintln(writer, vals)
-	}
-	if len(cache.retMapping) != 0 {
-		err = exec.QueryRowContext(ctx, cache.query, vals...).Scan(returns...)
-		if err == sql.ErrNoRows {
-			err = nil // Postgres doesn't return anything when there's no update
-		}
-	} else {
-		_, err = exec.ExecContext(ctx, cache.query, vals...)
-	}
-	if err != nil {
-		return errors.Wrap(err, "models: unable to upsert playlist_items")
-	}
-
-	if !cached {
-		playlistItemUpsertCacheMut.Lock()
-		playlistItemUpsertCache[key] = cache
-		playlistItemUpsertCacheMut.Unlock()
-	}
-
-	return o.doAfterUpsertHooks(ctx, exec)
 }

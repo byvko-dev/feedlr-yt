@@ -26,7 +26,7 @@ type UsersClient interface {
 	DeleteUserPasskey(ctx context.Context, userID string, id string) error
 }
 
-func (c *sqliteClient) GetUser(ctx context.Context, id string) (*models.User, error) {
+func (c *postgresClient) GetUser(ctx context.Context, id string) (*models.User, error) {
 	user, err := models.FindUser(ctx, c.db, id)
 	if err != nil {
 		return nil, err
@@ -34,7 +34,7 @@ func (c *sqliteClient) GetUser(ctx context.Context, id string) (*models.User, er
 	return user, nil
 }
 
-func (c *sqliteClient) FindUser(ctx context.Context, username string) (*models.User, error) {
+func (c *postgresClient) FindUser(ctx context.Context, username string) (*models.User, error) {
 	users, err := models.Users(qm.Where(fmt.Sprintf("LOWER(%s) = ?", models.UserColumns.Username), strings.ToLower(username))).All(ctx, c.db)
 	if err != nil {
 		return nil, err
@@ -48,7 +48,7 @@ func (c *sqliteClient) FindUser(ctx context.Context, username string) (*models.U
 	return users[0], nil
 }
 
-func (c *sqliteClient) CreateUser(ctx context.Context, userID string, username string) (*models.User, error) {
+func (c *postgresClient) CreateUser(ctx context.Context, userID string, username string) (*models.User, error) {
 	_, err := c.FindUser(ctx, username)
 	if !IsErrNotFound(err) {
 		return nil, ErrUsernameNotAvailable
@@ -62,12 +62,12 @@ func (c *sqliteClient) CreateUser(ctx context.Context, userID string, username s
 	return &user, nil
 }
 
-func (c *sqliteClient) UpdateUser(ctx context.Context, user *models.User) error {
+func (c *postgresClient) UpdateUser(ctx context.Context, user *models.User) error {
 	_, err := user.Update(ctx, c.db, boil.Blacklist(models.UserColumns.ID))
 	return err
 }
 
-func (c *sqliteClient) GetUserPasskeys(ctx context.Context, userID string) ([]*models.Passkey, error) {
+func (c *postgresClient) GetUserPasskeys(ctx context.Context, userID string) ([]*models.Passkey, error) {
 	passkeys, err := models.Passkeys(models.PasskeyWhere.UserID.EQ(userID)).All(ctx, c.db)
 	if err != nil {
 		return nil, err
@@ -75,7 +75,7 @@ func (c *sqliteClient) GetUserPasskeys(ctx context.Context, userID string) ([]*m
 	return passkeys, nil
 }
 
-func (c *sqliteClient) SaveUserPasskey(ctx context.Context, key *models.Passkey) error {
+func (c *postgresClient) SaveUserPasskey(ctx context.Context, key *models.Passkey) error {
 	if key.ID != "" {
 		updated, err := key.Update(ctx, c.db, boil.Whitelist(models.PasskeyColumns.Data, models.PasskeyColumns.Label, models.PasskeyColumns.UpdatedAt))
 		if err != nil {
@@ -93,7 +93,7 @@ func (c *sqliteClient) SaveUserPasskey(ctx context.Context, key *models.Passkey)
 	return nil
 }
 
-func (c *sqliteClient) DeleteUserPasskey(ctx context.Context, userID, id string) error {
+func (c *postgresClient) DeleteUserPasskey(ctx context.Context, userID, id string) error {
 	query := sqlbuilder.
 		DeleteFrom(models.TableNames.Passkeys)
 	query = query.Where(query.EQ(models.PasskeyColumns.ID, id), query.EQ(models.PasskeyColumns.UserID, userID))

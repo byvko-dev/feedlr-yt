@@ -310,8 +310,8 @@ type videoL struct{}
 
 var (
 	videoAllColumns            = []string{"id", "created_at", "updated_at", "title", "description", "duration", "published_at", "private", "type", "media_url", "channel_id"}
-	videoColumnsWithoutDefault = []string{"id", "created_at", "updated_at", "title", "description", "duration", "published_at", "private", "type", "media_url", "channel_id"}
-	videoColumnsWithDefault    = []string{}
+	videoColumnsWithoutDefault = []string{"id", "created_at", "updated_at", "title", "description", "duration", "published_at", "private", "type", "channel_id"}
+	videoColumnsWithDefault    = []string{"media_url"}
 	videoPrimaryKeyColumns     = []string{"id"}
 	videoGeneratedColumns      = []string{}
 )
@@ -1782,8 +1782,8 @@ func (o *Video) SetChannel(ctx context.Context, exec boil.ContextExecutor, inser
 
 	updateQuery := fmt.Sprintf(
 		"UPDATE \"videos\" SET %s WHERE %s",
-		strmangle.SetParamNames("\"", "\"", 0, []string{"channel_id"}),
-		strmangle.WhereClause("\"", "\"", 0, videoPrimaryKeyColumns),
+		strmangle.SetParamNames("\"", "\"", 1, []string{"channel_id"}),
+		strmangle.WhereClause("\"", "\"", 2, videoPrimaryKeyColumns),
 	)
 	values := []any{related.ID, o.ID}
 
@@ -1831,8 +1831,8 @@ func (o *Video) SetPodcastEpisodeTranscript(ctx context.Context, exec boil.Conte
 	} else {
 		updateQuery := fmt.Sprintf(
 			"UPDATE \"podcast_episode_transcripts\" SET %s WHERE %s",
-			strmangle.SetParamNames("\"", "\"", 0, []string{"video_id"}),
-			strmangle.WhereClause("\"", "\"", 0, podcastEpisodeTranscriptPrimaryKeyColumns),
+			strmangle.SetParamNames("\"", "\"", 1, []string{"video_id"}),
+			strmangle.WhereClause("\"", "\"", 2, podcastEpisodeTranscriptPrimaryKeyColumns),
 		)
 		values := []any{o.ID, related.VideoID}
 
@@ -1881,8 +1881,8 @@ func (o *Video) AddPlaylistItems(ctx context.Context, exec boil.ContextExecutor,
 		} else {
 			updateQuery := fmt.Sprintf(
 				"UPDATE \"playlist_items\" SET %s WHERE %s",
-				strmangle.SetParamNames("\"", "\"", 0, []string{"video_id"}),
-				strmangle.WhereClause("\"", "\"", 0, playlistItemPrimaryKeyColumns),
+				strmangle.SetParamNames("\"", "\"", 1, []string{"video_id"}),
+				strmangle.WhereClause("\"", "\"", 2, playlistItemPrimaryKeyColumns),
 			)
 			values := []any{o.ID, rel.ID}
 
@@ -1934,8 +1934,8 @@ func (o *Video) AddPodcastEpisodeSegments(ctx context.Context, exec boil.Context
 		} else {
 			updateQuery := fmt.Sprintf(
 				"UPDATE \"podcast_episode_segments\" SET %s WHERE %s",
-				strmangle.SetParamNames("\"", "\"", 0, []string{"video_id"}),
-				strmangle.WhereClause("\"", "\"", 0, podcastEpisodeSegmentPrimaryKeyColumns),
+				strmangle.SetParamNames("\"", "\"", 1, []string{"video_id"}),
+				strmangle.WhereClause("\"", "\"", 2, podcastEpisodeSegmentPrimaryKeyColumns),
 			)
 			values := []any{o.ID, rel.ID}
 
@@ -1987,8 +1987,8 @@ func (o *Video) AddPodcastProcessingJobs(ctx context.Context, exec boil.ContextE
 		} else {
 			updateQuery := fmt.Sprintf(
 				"UPDATE \"podcast_processing_jobs\" SET %s WHERE %s",
-				strmangle.SetParamNames("\"", "\"", 0, []string{"video_id"}),
-				strmangle.WhereClause("\"", "\"", 0, podcastProcessingJobPrimaryKeyColumns),
+				strmangle.SetParamNames("\"", "\"", 1, []string{"video_id"}),
+				strmangle.WhereClause("\"", "\"", 2, podcastProcessingJobPrimaryKeyColumns),
 			)
 			values := []any{o.ID, rel.ID}
 
@@ -2040,8 +2040,8 @@ func (o *Video) AddPodcastSegmentAnalyses(ctx context.Context, exec boil.Context
 		} else {
 			updateQuery := fmt.Sprintf(
 				"UPDATE \"podcast_segment_analyses\" SET %s WHERE %s",
-				strmangle.SetParamNames("\"", "\"", 0, []string{"video_id"}),
-				strmangle.WhereClause("\"", "\"", 0, podcastSegmentAnalysisPrimaryKeyColumns),
+				strmangle.SetParamNames("\"", "\"", 1, []string{"video_id"}),
+				strmangle.WhereClause("\"", "\"", 2, podcastSegmentAnalysisPrimaryKeyColumns),
 			)
 			values := []any{o.ID, rel.ID}
 
@@ -2093,8 +2093,8 @@ func (o *Video) AddPodcastSourceValidations(ctx context.Context, exec boil.Conte
 		} else {
 			updateQuery := fmt.Sprintf(
 				"UPDATE \"podcast_source_validations\" SET %s WHERE %s",
-				strmangle.SetParamNames("\"", "\"", 0, []string{"video_id"}),
-				strmangle.WhereClause("\"", "\"", 0, podcastSourceValidationPrimaryKeyColumns),
+				strmangle.SetParamNames("\"", "\"", 1, []string{"video_id"}),
+				strmangle.WhereClause("\"", "\"", 2, podcastSourceValidationPrimaryKeyColumns),
 			)
 			values := []any{o.ID, rel.VideoID, rel.MetadataKey}
 
@@ -2146,8 +2146,8 @@ func (o *Video) AddPodcastTranscriptContents(ctx context.Context, exec boil.Cont
 		} else {
 			updateQuery := fmt.Sprintf(
 				"UPDATE \"podcast_transcript_contents\" SET %s WHERE %s",
-				strmangle.SetParamNames("\"", "\"", 0, []string{"video_id"}),
-				strmangle.WhereClause("\"", "\"", 0, podcastTranscriptContentPrimaryKeyColumns),
+				strmangle.SetParamNames("\"", "\"", 1, []string{"video_id"}),
+				strmangle.WhereClause("\"", "\"", 2, podcastTranscriptContentPrimaryKeyColumns),
 			)
 			values := []any{o.ID, rel.VideoID, rel.SourceKey}
 
@@ -2199,8 +2199,8 @@ func (o *Video) AddViews(ctx context.Context, exec boil.ContextExecutor, insert 
 		} else {
 			updateQuery := fmt.Sprintf(
 				"UPDATE \"views\" SET %s WHERE %s",
-				strmangle.SetParamNames("\"", "\"", 0, []string{"video_id"}),
-				strmangle.WhereClause("\"", "\"", 0, viewPrimaryKeyColumns),
+				strmangle.SetParamNames("\"", "\"", 1, []string{"video_id"}),
+				strmangle.WhereClause("\"", "\"", 2, viewPrimaryKeyColumns),
 			)
 			values := []any{o.ID, rel.ID}
 
@@ -2258,7 +2258,7 @@ func FindVideo(ctx context.Context, exec boil.ContextExecutor, iD string, select
 		sel = strings.Join(strmangle.IdentQuoteSlice(dialect.LQ, dialect.RQ, selectCols), ",")
 	}
 	query := fmt.Sprintf(
-		"select %s from \"videos\" where \"id\"=?", sel,
+		"select %s from \"videos\" where \"id\"=$1", sel,
 	)
 
 	q := queries.Raw(query, iD)
@@ -2400,8 +2400,8 @@ func (o *Video) Update(ctx context.Context, exec boil.ContextExecutor, columns b
 		}
 
 		cache.query = fmt.Sprintf("UPDATE \"videos\" SET %s WHERE %s",
-			strmangle.SetParamNames("\"", "\"", 0, wl),
-			strmangle.WhereClause("\"", "\"", 0, videoPrimaryKeyColumns),
+			strmangle.SetParamNames("\"", "\"", 1, wl),
+			strmangle.WhereClause("\"", "\"", len(wl)+1, videoPrimaryKeyColumns),
 		)
 		cache.valueMapping, err = queries.BindMapping(videoType, videoMapping, append(wl, videoPrimaryKeyColumns...))
 		if err != nil {
@@ -2481,8 +2481,8 @@ func (o VideoSlice) UpdateAll(ctx context.Context, exec boil.ContextExecutor, co
 	}
 
 	sql := fmt.Sprintf("UPDATE \"videos\" SET %s WHERE %s",
-		strmangle.SetParamNames("\"", "\"", 0, colNames),
-		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 0, videoPrimaryKeyColumns, len(o)))
+		strmangle.SetParamNames("\"", "\"", 1, colNames),
+		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), len(colNames)+1, videoPrimaryKeyColumns, len(o)))
 
 	if boil.IsDebug(ctx) {
 		writer := boil.DebugWriterFrom(ctx)
@@ -2501,6 +2501,136 @@ func (o VideoSlice) UpdateAll(ctx context.Context, exec boil.ContextExecutor, co
 	return rowsAff, nil
 }
 
+// Upsert attempts an insert using an executor, and does an update or ignore on conflict.
+// See boil.Columns documentation for how to properly use updateColumns and insertColumns.
+func (o *Video) Upsert(ctx context.Context, exec boil.ContextExecutor, updateOnConflict bool, conflictColumns []string, updateColumns, insertColumns boil.Columns, opts ...UpsertOptionFunc) error {
+	if o == nil {
+		return errors.New("models: no videos provided for upsert")
+	}
+	if !boil.TimestampsAreSkipped(ctx) {
+		currTime := time.Now().In(boil.GetLocation())
+
+		if o.CreatedAt.IsZero() {
+			o.CreatedAt = currTime
+		}
+		o.UpdatedAt = currTime
+	}
+
+	if err := o.doBeforeUpsertHooks(ctx, exec); err != nil {
+		return err
+	}
+
+	nzDefaults := queries.NonZeroDefaultSet(videoColumnsWithDefault, o)
+
+	// Build cache key in-line uglily - mysql vs psql problems
+	buf := strmangle.GetBuffer()
+	if updateOnConflict {
+		buf.WriteByte('t')
+	} else {
+		buf.WriteByte('f')
+	}
+	buf.WriteByte('.')
+	for _, c := range conflictColumns {
+		buf.WriteString(c)
+	}
+	buf.WriteByte('.')
+	buf.WriteString(strconv.Itoa(updateColumns.Kind))
+	for _, c := range updateColumns.Cols {
+		buf.WriteString(c)
+	}
+	buf.WriteByte('.')
+	buf.WriteString(strconv.Itoa(insertColumns.Kind))
+	for _, c := range insertColumns.Cols {
+		buf.WriteString(c)
+	}
+	buf.WriteByte('.')
+	for _, c := range nzDefaults {
+		buf.WriteString(c)
+	}
+	key := buf.String()
+	strmangle.PutBuffer(buf)
+
+	videoUpsertCacheMut.RLock()
+	cache, cached := videoUpsertCache[key]
+	videoUpsertCacheMut.RUnlock()
+
+	var err error
+
+	if !cached {
+		insert, _ := insertColumns.InsertColumnSet(
+			videoAllColumns,
+			videoColumnsWithDefault,
+			videoColumnsWithoutDefault,
+			nzDefaults,
+		)
+
+		update := updateColumns.UpdateColumnSet(
+			videoAllColumns,
+			videoPrimaryKeyColumns,
+		)
+
+		if updateOnConflict && len(update) == 0 {
+			return errors.New("models: unable to upsert videos, could not build update column list")
+		}
+
+		ret := strmangle.SetComplement(videoAllColumns, strmangle.SetIntersect(insert, update))
+
+		conflict := conflictColumns
+		if len(conflict) == 0 && updateOnConflict && len(update) != 0 {
+			if len(videoPrimaryKeyColumns) == 0 {
+				return errors.New("models: unable to upsert videos, could not build conflict column list")
+			}
+
+			conflict = make([]string, len(videoPrimaryKeyColumns))
+			copy(conflict, videoPrimaryKeyColumns)
+		}
+		cache.query = buildUpsertQueryPostgres(dialect, "\"videos\"", updateOnConflict, ret, update, conflict, insert, opts...)
+
+		cache.valueMapping, err = queries.BindMapping(videoType, videoMapping, insert)
+		if err != nil {
+			return err
+		}
+		if len(ret) != 0 {
+			cache.retMapping, err = queries.BindMapping(videoType, videoMapping, ret)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	value := reflect.Indirect(reflect.ValueOf(o))
+	vals := queries.ValuesFromMapping(value, cache.valueMapping)
+	var returns []any
+	if len(cache.retMapping) != 0 {
+		returns = queries.PtrsFromMapping(value, cache.retMapping)
+	}
+
+	if boil.IsDebug(ctx) {
+		writer := boil.DebugWriterFrom(ctx)
+		fmt.Fprintln(writer, cache.query)
+		fmt.Fprintln(writer, vals)
+	}
+	if len(cache.retMapping) != 0 {
+		err = exec.QueryRowContext(ctx, cache.query, vals...).Scan(returns...)
+		if errors.Is(err, sql.ErrNoRows) {
+			err = nil // Postgres doesn't return anything when there's no update
+		}
+	} else {
+		_, err = exec.ExecContext(ctx, cache.query, vals...)
+	}
+	if err != nil {
+		return errors.Wrap(err, "models: unable to upsert videos")
+	}
+
+	if !cached {
+		videoUpsertCacheMut.Lock()
+		videoUpsertCache[key] = cache
+		videoUpsertCacheMut.Unlock()
+	}
+
+	return o.doAfterUpsertHooks(ctx, exec)
+}
+
 // Delete deletes a single Video record with an executor.
 // Delete will match against the primary key column to find the record to delete.
 func (o *Video) Delete(ctx context.Context, exec boil.ContextExecutor) (int64, error) {
@@ -2513,7 +2643,7 @@ func (o *Video) Delete(ctx context.Context, exec boil.ContextExecutor) (int64, e
 	}
 
 	args := queries.ValuesFromMapping(reflect.Indirect(reflect.ValueOf(o)), videoPrimaryKeyMapping)
-	sql := "DELETE FROM \"videos\" WHERE \"id\"=?"
+	sql := "DELETE FROM \"videos\" WHERE \"id\"=$1"
 
 	if boil.IsDebug(ctx) {
 		writer := boil.DebugWriterFrom(ctx)
@@ -2579,7 +2709,7 @@ func (o VideoSlice) DeleteAll(ctx context.Context, exec boil.ContextExecutor) (i
 	}
 
 	sql := "DELETE FROM \"videos\" WHERE " +
-		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 0, videoPrimaryKeyColumns, len(o))
+		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 1, videoPrimaryKeyColumns, len(o))
 
 	if boil.IsDebug(ctx) {
 		writer := boil.DebugWriterFrom(ctx)
@@ -2634,7 +2764,7 @@ func (o *VideoSlice) ReloadAll(ctx context.Context, exec boil.ContextExecutor) e
 	}
 
 	sql := "SELECT \"videos\".* FROM \"videos\" WHERE " +
-		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 0, videoPrimaryKeyColumns, len(*o))
+		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 1, videoPrimaryKeyColumns, len(*o))
 
 	q := queries.Raw(sql, args...)
 
@@ -2651,7 +2781,7 @@ func (o *VideoSlice) ReloadAll(ctx context.Context, exec boil.ContextExecutor) e
 // VideoExists checks if the Video row exists.
 func VideoExists(ctx context.Context, exec boil.ContextExecutor, iD string) (bool, error) {
 	var exists bool
-	sql := "select exists(select 1 from \"videos\" where \"id\"=? limit 1)"
+	sql := "select exists(select 1 from \"videos\" where \"id\"=$1 limit 1)"
 
 	if boil.IsDebug(ctx) {
 		writer := boil.DebugWriterFrom(ctx)
@@ -2671,127 +2801,4 @@ func VideoExists(ctx context.Context, exec boil.ContextExecutor, iD string) (boo
 // Exists checks if the Video row exists.
 func (o *Video) Exists(ctx context.Context, exec boil.ContextExecutor) (bool, error) {
 	return VideoExists(ctx, exec, o.ID)
-}
-
-// Upsert attempts an insert using an executor, and does an update or ignore on conflict.
-// See boil.Columns documentation for how to properly use updateColumns and insertColumns.
-func (o *Video) Upsert(ctx context.Context, exec boil.ContextExecutor, updateOnConflict bool, conflictColumns []string, updateColumns, insertColumns boil.Columns) error {
-	if o == nil {
-		return errors.New("models: no videos provided for upsert")
-	}
-	if !boil.TimestampsAreSkipped(ctx) {
-		currTime := time.Now().In(boil.GetLocation())
-
-		if o.CreatedAt.IsZero() {
-			o.CreatedAt = currTime
-		}
-		o.UpdatedAt = currTime
-	}
-
-	if err := o.doBeforeUpsertHooks(ctx, exec); err != nil {
-		return err
-	}
-
-	nzDefaults := queries.NonZeroDefaultSet(videoColumnsWithDefault, o)
-
-	// Build cache key in-line uglily - mysql vs psql problems
-	buf := strmangle.GetBuffer()
-	if updateOnConflict {
-		buf.WriteByte('t')
-	} else {
-		buf.WriteByte('f')
-	}
-	buf.WriteByte('.')
-	for _, c := range conflictColumns {
-		buf.WriteString(c)
-	}
-	buf.WriteByte('.')
-	buf.WriteString(strconv.Itoa(updateColumns.Kind))
-	for _, c := range updateColumns.Cols {
-		buf.WriteString(c)
-	}
-	buf.WriteByte('.')
-	buf.WriteString(strconv.Itoa(insertColumns.Kind))
-	for _, c := range insertColumns.Cols {
-		buf.WriteString(c)
-	}
-	buf.WriteByte('.')
-	for _, c := range nzDefaults {
-		buf.WriteString(c)
-	}
-	key := buf.String()
-	strmangle.PutBuffer(buf)
-
-	videoUpsertCacheMut.RLock()
-	cache, cached := videoUpsertCache[key]
-	videoUpsertCacheMut.RUnlock()
-
-	var err error
-
-	if !cached {
-		insert, ret := insertColumns.InsertColumnSet(
-			videoAllColumns,
-			videoColumnsWithDefault,
-			videoColumnsWithoutDefault,
-			nzDefaults,
-		)
-		update := updateColumns.UpdateColumnSet(
-			videoAllColumns,
-			videoPrimaryKeyColumns,
-		)
-
-		if updateOnConflict && len(update) == 0 {
-			return errors.New("models: unable to upsert videos, could not build update column list")
-		}
-
-		conflict := conflictColumns
-		if len(conflict) == 0 {
-			conflict = make([]string, len(videoPrimaryKeyColumns))
-			copy(conflict, videoPrimaryKeyColumns)
-		}
-		cache.query = buildUpsertQuerySQLite(dialect, "\"videos\"", updateOnConflict, ret, update, conflict, insert)
-
-		cache.valueMapping, err = queries.BindMapping(videoType, videoMapping, insert)
-		if err != nil {
-			return err
-		}
-		if len(ret) != 0 {
-			cache.retMapping, err = queries.BindMapping(videoType, videoMapping, ret)
-			if err != nil {
-				return err
-			}
-		}
-	}
-
-	value := reflect.Indirect(reflect.ValueOf(o))
-	vals := queries.ValuesFromMapping(value, cache.valueMapping)
-	var returns []interface{}
-	if len(cache.retMapping) != 0 {
-		returns = queries.PtrsFromMapping(value, cache.retMapping)
-	}
-
-	if boil.IsDebug(ctx) {
-		writer := boil.DebugWriterFrom(ctx)
-		fmt.Fprintln(writer, cache.query)
-		fmt.Fprintln(writer, vals)
-	}
-	if len(cache.retMapping) != 0 {
-		err = exec.QueryRowContext(ctx, cache.query, vals...).Scan(returns...)
-		if err == sql.ErrNoRows {
-			err = nil // Postgres doesn't return anything when there's no update
-		}
-	} else {
-		_, err = exec.ExecContext(ctx, cache.query, vals...)
-	}
-	if err != nil {
-		return errors.Wrap(err, "models: unable to upsert videos")
-	}
-
-	if !cached {
-		videoUpsertCacheMut.Lock()
-		videoUpsertCache[key] = cache
-		videoUpsertCacheMut.Unlock()
-	}
-
-	return o.doAfterUpsertHooks(ctx, exec)
 }

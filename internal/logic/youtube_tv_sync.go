@@ -49,6 +49,15 @@ const (
 	tvSyncConnectionStateConnectMsg = "Establishing TV session"
 	tvSyncNoEventsReason            = "No TV events received"
 	tvSyncDeviceName                = "Feedlr TV Sync"
+
+	// One replica holds each account's lease and runs its Lounge connection.
+	// Renewal also publishes receiver presence and notices disable, unpair,
+	// pause, or takeover; another replica claims an expired lease.
+	tvSyncLeaseDuration      = 30 * time.Second
+	tvSyncLeaseRenewInterval = 5 * time.Second
+	tvSyncPresenceFreshness  = 3 * tvSyncLeaseRenewInterval
+	tvSyncCommandPoll        = 500 * time.Millisecond
+	tvSyncCommandWait        = 15 * time.Second
 )
 
 const (
@@ -266,6 +275,11 @@ type YouTubeTVSyncService struct {
 	workers       map[string]*tvSyncWorker
 	connectionsMu sync.Mutex
 	connections   map[string]*tvSyncConnection
+
+	// replicas coordinates accounts with other replicas. Without it this
+	// process runs every enabled account itself.
+	replicas  database.ReplicaClient
+	replicaID string
 }
 
 type youTubeTVSyncStore interface {
@@ -312,6 +326,8 @@ func NewYouTubeTVSyncService(db database.Client) (*YouTubeTVSyncService, error) 
 		reconnectMax:           tvSyncReconnectMax,
 		metrics:                &tvSyncMetrics{},
 		workers:                map[string]*tvSyncWorker{},
+		replicas:               db,
+		replicaID:              ReplicaID,
 	}
 
 	service.metadata = newTVMetadataImporter(db, service.persistTVProgress)
@@ -490,6 +506,7 @@ func (s *YouTubeTVSyncService) RunConnectionTick(ctx context.Context) error {
 	}
 
 	var toStop []*tvSyncWorker
+	var candidates []string
 	s.workersMu.Lock()
 	for userID, worker := range s.workers {
 		if _, ok := desired[userID]; ok {
@@ -498,8 +515,32 @@ func (s *YouTubeTVSyncService) RunConnectionTick(ctx context.Context) error {
 		toStop = append(toStop, worker)
 		delete(s.workers, userID)
 	}
-
 	for userID := range desired {
+		if _, ok := s.workers[userID]; !ok {
+			candidates = append(candidates, userID)
+		}
+	}
+	s.workersMu.Unlock()
+
+	// Start only the accounts whose lease this replica holds.
+	var claimed []string
+	for _, userID := range candidates {
+		if s.replicas == nil {
+			claimed = append(claimed, userID)
+			continue
+		}
+		ok, err := s.replicas.ClaimYouTubeTVSyncLease(ctx, userID, s.replicaID, tvSyncLeaseDuration)
+		if err != nil {
+			log.Warn().Err(err).Str("userID", userID).Msg("tv sync lease claim failed")
+			continue
+		}
+		if ok {
+			claimed = append(claimed, userID)
+		}
+	}
+
+	s.workersMu.Lock()
+	for _, userID := range claimed {
 		if _, ok := s.workers[userID]; ok {
 			continue
 		}
@@ -564,6 +605,10 @@ func (s *YouTubeTVSyncService) stopWorker(userID string) {
 func (s *YouTubeTVSyncService) runWorker(ctx context.Context, userID string, worker *tvSyncWorker) {
 	defer close(worker.done)
 	defer s.unregisterWorker(userID, worker)
+	if s.replicas != nil {
+		defer s.releaseLease(userID)
+		go s.renewLease(ctx, userID, worker)
+	}
 
 	backoff := s.reconnectMin
 	for {
@@ -613,6 +658,60 @@ func (s *YouTubeTVSyncService) runWorker(ctx context.Context, userID string, wor
 
 		s.sleepWithContext(ctx, backoff)
 	}
+}
+
+// renewLease keeps this replica's claim on userID and publishes receiver
+// presence. A refused renewal stops the worker.
+func (s *YouTubeTVSyncService) renewLease(ctx context.Context, userID string, worker *tvSyncWorker) {
+	ticker := time.NewTicker(tvSyncLeaseRenewInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		s.connectionsMu.Lock()
+		connection := s.connections[userID]
+		s.connectionsMu.Unlock()
+		renewCtx, cancel := context.WithTimeout(ctx, tvSyncLeaseRenewInterval)
+		ok, err := s.replicas.RenewYouTubeTVSyncLease(renewCtx, userID, s.replicaID, tvSyncLeaseDuration, s.tvConnectionOnline(connection))
+		cancel()
+		if err != nil {
+			// The lease outlives a short database outage; a takeover is refused next time.
+			log.Warn().Err(err).Str("userID", userID).Msg("tv sync lease renewal failed")
+			continue
+		}
+		if !ok {
+			log.Info().Str("userID", userID).Msg("tv sync lease lost; stopping worker")
+			worker.cancel()
+			return
+		}
+	}
+}
+
+func (s *YouTubeTVSyncService) releaseLease(userID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.replicas.ReleaseYouTubeTVSyncLease(ctx, userID, s.replicaID); err != nil {
+		log.Warn().Err(err).Str("userID", userID).Msg("tv sync lease release failed")
+	}
+}
+
+// Shutdown stops this replica's workers and releases their leases, so another
+// replica can take over without waiting for them to expire.
+func (s *YouTubeTVSyncService) Shutdown() {
+	s.workersMu.Lock()
+	var userIDs []string
+	for userID := range s.workers {
+		userIDs = append(userIDs, userID)
+	}
+	s.workersMu.Unlock()
+	var wg sync.WaitGroup
+	for _, userID := range userIDs {
+		wg.Go(func() { s.stopWorker(userID) })
+	}
+	wg.Wait()
 }
 
 func (s *YouTubeTVSyncService) unregisterWorker(userID string, worker *tvSyncWorker) {

@@ -42,8 +42,8 @@ type playbackRoutes struct {
 	db      playbackDatabase
 }
 
-func newPlaybackService() *playback.Service {
-	cfg := playback.Config{ForceIframe: strings.EqualFold(os.Getenv("NATIVE_PLAYBACK_ENABLED"), "false"), Observe: metrics.ObservePlayback}
+func newPlaybackService(store playback.Store) *playback.Service {
+	cfg := playback.Config{ForceIframe: strings.EqualFold(os.Getenv("NATIVE_PLAYBACK_ENABLED"), "false"), Observe: metrics.ObservePlayback, Store: store}
 	service, err := playback.New(cfg)
 	if err != nil {
 		// Invalid optional playback configuration must not prevent iframe playback.

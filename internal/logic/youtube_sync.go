@@ -239,10 +239,17 @@ func (s *YouTubeSyncService) RunSyncForUser(ctx context.Context, userID string) 
 }
 
 func (s *YouTubeSyncService) syncUser(ctx context.Context, account *models.YoutubeSyncAccount) error {
-	// OAuth callbacks and scheduled runs can overlap. Serialize exports so they
-	// cannot create duplicate destinations or apply plans to stale positions.
+	// OAuth callbacks and scheduled runs can overlap, also on different
+	// replicas. Serialize exports so they cannot create duplicate destinations
+	// or apply plans to stale positions.
 	s.syncMu.Lock()
 	defer s.syncMu.Unlock()
+	return s.db.WithAdvisoryLock(ctx, "youtube_sync:"+account.UserID, func() error {
+		return s.syncUserLocked(ctx, account)
+	})
+}
+
+func (s *YouTubeSyncService) syncUserLocked(ctx context.Context, account *models.YoutubeSyncAccount) error {
 	account, err := s.db.GetYouTubeSyncAccountByUserID(ctx, account.UserID)
 	if err != nil {
 		return err

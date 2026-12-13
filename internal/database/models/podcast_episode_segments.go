@@ -198,8 +198,8 @@ type podcastEpisodeSegmentL struct{}
 
 var (
 	podcastEpisodeSegmentAllColumns            = []string{"id", "video_id", "analysis_id", "source", "position", "category", "start_ms", "end_ms", "start_cue", "end_cue", "start_text", "end_text", "reason", "brand"}
-	podcastEpisodeSegmentColumnsWithoutDefault = []string{"id", "video_id", "analysis_id", "source", "position", "category", "start_ms", "end_ms", "start_cue", "end_cue", "start_text", "end_text", "reason", "brand"}
-	podcastEpisodeSegmentColumnsWithDefault    = []string{}
+	podcastEpisodeSegmentColumnsWithoutDefault = []string{"id", "video_id", "source", "position", "category", "start_ms", "end_ms", "start_cue", "end_cue", "start_text", "end_text", "reason"}
+	podcastEpisodeSegmentColumnsWithDefault    = []string{"analysis_id", "brand"}
 	podcastEpisodeSegmentPrimaryKeyColumns     = []string{"id"}
 	podcastEpisodeSegmentGeneratedColumns      = []string{}
 )
@@ -788,8 +788,8 @@ func (o *PodcastEpisodeSegment) SetAnalysis(ctx context.Context, exec boil.Conte
 
 	updateQuery := fmt.Sprintf(
 		"UPDATE \"podcast_episode_segments\" SET %s WHERE %s",
-		strmangle.SetParamNames("\"", "\"", 0, []string{"analysis_id"}),
-		strmangle.WhereClause("\"", "\"", 0, podcastEpisodeSegmentPrimaryKeyColumns),
+		strmangle.SetParamNames("\"", "\"", 1, []string{"analysis_id"}),
+		strmangle.WhereClause("\"", "\"", 2, podcastEpisodeSegmentPrimaryKeyColumns),
 	)
 	values := []any{related.ID, o.ID}
 
@@ -868,8 +868,8 @@ func (o *PodcastEpisodeSegment) SetVideo(ctx context.Context, exec boil.ContextE
 
 	updateQuery := fmt.Sprintf(
 		"UPDATE \"podcast_episode_segments\" SET %s WHERE %s",
-		strmangle.SetParamNames("\"", "\"", 0, []string{"video_id"}),
-		strmangle.WhereClause("\"", "\"", 0, podcastEpisodeSegmentPrimaryKeyColumns),
+		strmangle.SetParamNames("\"", "\"", 1, []string{"video_id"}),
+		strmangle.WhereClause("\"", "\"", 2, podcastEpisodeSegmentPrimaryKeyColumns),
 	)
 	values := []any{related.ID, o.ID}
 
@@ -923,7 +923,7 @@ func FindPodcastEpisodeSegment(ctx context.Context, exec boil.ContextExecutor, i
 		sel = strings.Join(strmangle.IdentQuoteSlice(dialect.LQ, dialect.RQ, selectCols), ",")
 	}
 	query := fmt.Sprintf(
-		"select %s from \"podcast_episode_segments\" where \"id\"=?", sel,
+		"select %s from \"podcast_episode_segments\" where \"id\"=$1", sel,
 	)
 
 	q := queries.Raw(query, iD)
@@ -1049,8 +1049,8 @@ func (o *PodcastEpisodeSegment) Update(ctx context.Context, exec boil.ContextExe
 		}
 
 		cache.query = fmt.Sprintf("UPDATE \"podcast_episode_segments\" SET %s WHERE %s",
-			strmangle.SetParamNames("\"", "\"", 0, wl),
-			strmangle.WhereClause("\"", "\"", 0, podcastEpisodeSegmentPrimaryKeyColumns),
+			strmangle.SetParamNames("\"", "\"", 1, wl),
+			strmangle.WhereClause("\"", "\"", len(wl)+1, podcastEpisodeSegmentPrimaryKeyColumns),
 		)
 		cache.valueMapping, err = queries.BindMapping(podcastEpisodeSegmentType, podcastEpisodeSegmentMapping, append(wl, podcastEpisodeSegmentPrimaryKeyColumns...))
 		if err != nil {
@@ -1130,8 +1130,8 @@ func (o PodcastEpisodeSegmentSlice) UpdateAll(ctx context.Context, exec boil.Con
 	}
 
 	sql := fmt.Sprintf("UPDATE \"podcast_episode_segments\" SET %s WHERE %s",
-		strmangle.SetParamNames("\"", "\"", 0, colNames),
-		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 0, podcastEpisodeSegmentPrimaryKeyColumns, len(o)))
+		strmangle.SetParamNames("\"", "\"", 1, colNames),
+		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), len(colNames)+1, podcastEpisodeSegmentPrimaryKeyColumns, len(o)))
 
 	if boil.IsDebug(ctx) {
 		writer := boil.DebugWriterFrom(ctx)
@@ -1150,6 +1150,128 @@ func (o PodcastEpisodeSegmentSlice) UpdateAll(ctx context.Context, exec boil.Con
 	return rowsAff, nil
 }
 
+// Upsert attempts an insert using an executor, and does an update or ignore on conflict.
+// See boil.Columns documentation for how to properly use updateColumns and insertColumns.
+func (o *PodcastEpisodeSegment) Upsert(ctx context.Context, exec boil.ContextExecutor, updateOnConflict bool, conflictColumns []string, updateColumns, insertColumns boil.Columns, opts ...UpsertOptionFunc) error {
+	if o == nil {
+		return errors.New("models: no podcast_episode_segments provided for upsert")
+	}
+
+	if err := o.doBeforeUpsertHooks(ctx, exec); err != nil {
+		return err
+	}
+
+	nzDefaults := queries.NonZeroDefaultSet(podcastEpisodeSegmentColumnsWithDefault, o)
+
+	// Build cache key in-line uglily - mysql vs psql problems
+	buf := strmangle.GetBuffer()
+	if updateOnConflict {
+		buf.WriteByte('t')
+	} else {
+		buf.WriteByte('f')
+	}
+	buf.WriteByte('.')
+	for _, c := range conflictColumns {
+		buf.WriteString(c)
+	}
+	buf.WriteByte('.')
+	buf.WriteString(strconv.Itoa(updateColumns.Kind))
+	for _, c := range updateColumns.Cols {
+		buf.WriteString(c)
+	}
+	buf.WriteByte('.')
+	buf.WriteString(strconv.Itoa(insertColumns.Kind))
+	for _, c := range insertColumns.Cols {
+		buf.WriteString(c)
+	}
+	buf.WriteByte('.')
+	for _, c := range nzDefaults {
+		buf.WriteString(c)
+	}
+	key := buf.String()
+	strmangle.PutBuffer(buf)
+
+	podcastEpisodeSegmentUpsertCacheMut.RLock()
+	cache, cached := podcastEpisodeSegmentUpsertCache[key]
+	podcastEpisodeSegmentUpsertCacheMut.RUnlock()
+
+	var err error
+
+	if !cached {
+		insert, _ := insertColumns.InsertColumnSet(
+			podcastEpisodeSegmentAllColumns,
+			podcastEpisodeSegmentColumnsWithDefault,
+			podcastEpisodeSegmentColumnsWithoutDefault,
+			nzDefaults,
+		)
+
+		update := updateColumns.UpdateColumnSet(
+			podcastEpisodeSegmentAllColumns,
+			podcastEpisodeSegmentPrimaryKeyColumns,
+		)
+
+		if updateOnConflict && len(update) == 0 {
+			return errors.New("models: unable to upsert podcast_episode_segments, could not build update column list")
+		}
+
+		ret := strmangle.SetComplement(podcastEpisodeSegmentAllColumns, strmangle.SetIntersect(insert, update))
+
+		conflict := conflictColumns
+		if len(conflict) == 0 && updateOnConflict && len(update) != 0 {
+			if len(podcastEpisodeSegmentPrimaryKeyColumns) == 0 {
+				return errors.New("models: unable to upsert podcast_episode_segments, could not build conflict column list")
+			}
+
+			conflict = make([]string, len(podcastEpisodeSegmentPrimaryKeyColumns))
+			copy(conflict, podcastEpisodeSegmentPrimaryKeyColumns)
+		}
+		cache.query = buildUpsertQueryPostgres(dialect, "\"podcast_episode_segments\"", updateOnConflict, ret, update, conflict, insert, opts...)
+
+		cache.valueMapping, err = queries.BindMapping(podcastEpisodeSegmentType, podcastEpisodeSegmentMapping, insert)
+		if err != nil {
+			return err
+		}
+		if len(ret) != 0 {
+			cache.retMapping, err = queries.BindMapping(podcastEpisodeSegmentType, podcastEpisodeSegmentMapping, ret)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	value := reflect.Indirect(reflect.ValueOf(o))
+	vals := queries.ValuesFromMapping(value, cache.valueMapping)
+	var returns []any
+	if len(cache.retMapping) != 0 {
+		returns = queries.PtrsFromMapping(value, cache.retMapping)
+	}
+
+	if boil.IsDebug(ctx) {
+		writer := boil.DebugWriterFrom(ctx)
+		fmt.Fprintln(writer, cache.query)
+		fmt.Fprintln(writer, vals)
+	}
+	if len(cache.retMapping) != 0 {
+		err = exec.QueryRowContext(ctx, cache.query, vals...).Scan(returns...)
+		if errors.Is(err, sql.ErrNoRows) {
+			err = nil // Postgres doesn't return anything when there's no update
+		}
+	} else {
+		_, err = exec.ExecContext(ctx, cache.query, vals...)
+	}
+	if err != nil {
+		return errors.Wrap(err, "models: unable to upsert podcast_episode_segments")
+	}
+
+	if !cached {
+		podcastEpisodeSegmentUpsertCacheMut.Lock()
+		podcastEpisodeSegmentUpsertCache[key] = cache
+		podcastEpisodeSegmentUpsertCacheMut.Unlock()
+	}
+
+	return o.doAfterUpsertHooks(ctx, exec)
+}
+
 // Delete deletes a single PodcastEpisodeSegment record with an executor.
 // Delete will match against the primary key column to find the record to delete.
 func (o *PodcastEpisodeSegment) Delete(ctx context.Context, exec boil.ContextExecutor) (int64, error) {
@@ -1162,7 +1284,7 @@ func (o *PodcastEpisodeSegment) Delete(ctx context.Context, exec boil.ContextExe
 	}
 
 	args := queries.ValuesFromMapping(reflect.Indirect(reflect.ValueOf(o)), podcastEpisodeSegmentPrimaryKeyMapping)
-	sql := "DELETE FROM \"podcast_episode_segments\" WHERE \"id\"=?"
+	sql := "DELETE FROM \"podcast_episode_segments\" WHERE \"id\"=$1"
 
 	if boil.IsDebug(ctx) {
 		writer := boil.DebugWriterFrom(ctx)
@@ -1228,7 +1350,7 @@ func (o PodcastEpisodeSegmentSlice) DeleteAll(ctx context.Context, exec boil.Con
 	}
 
 	sql := "DELETE FROM \"podcast_episode_segments\" WHERE " +
-		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 0, podcastEpisodeSegmentPrimaryKeyColumns, len(o))
+		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 1, podcastEpisodeSegmentPrimaryKeyColumns, len(o))
 
 	if boil.IsDebug(ctx) {
 		writer := boil.DebugWriterFrom(ctx)
@@ -1283,7 +1405,7 @@ func (o *PodcastEpisodeSegmentSlice) ReloadAll(ctx context.Context, exec boil.Co
 	}
 
 	sql := "SELECT \"podcast_episode_segments\".* FROM \"podcast_episode_segments\" WHERE " +
-		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 0, podcastEpisodeSegmentPrimaryKeyColumns, len(*o))
+		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 1, podcastEpisodeSegmentPrimaryKeyColumns, len(*o))
 
 	q := queries.Raw(sql, args...)
 
@@ -1300,7 +1422,7 @@ func (o *PodcastEpisodeSegmentSlice) ReloadAll(ctx context.Context, exec boil.Co
 // PodcastEpisodeSegmentExists checks if the PodcastEpisodeSegment row exists.
 func PodcastEpisodeSegmentExists(ctx context.Context, exec boil.ContextExecutor, iD string) (bool, error) {
 	var exists bool
-	sql := "select exists(select 1 from \"podcast_episode_segments\" where \"id\"=? limit 1)"
+	sql := "select exists(select 1 from \"podcast_episode_segments\" where \"id\"=$1 limit 1)"
 
 	if boil.IsDebug(ctx) {
 		writer := boil.DebugWriterFrom(ctx)
@@ -1320,119 +1442,4 @@ func PodcastEpisodeSegmentExists(ctx context.Context, exec boil.ContextExecutor,
 // Exists checks if the PodcastEpisodeSegment row exists.
 func (o *PodcastEpisodeSegment) Exists(ctx context.Context, exec boil.ContextExecutor) (bool, error) {
 	return PodcastEpisodeSegmentExists(ctx, exec, o.ID)
-}
-
-// Upsert attempts an insert using an executor, and does an update or ignore on conflict.
-// See boil.Columns documentation for how to properly use updateColumns and insertColumns.
-func (o *PodcastEpisodeSegment) Upsert(ctx context.Context, exec boil.ContextExecutor, updateOnConflict bool, conflictColumns []string, updateColumns, insertColumns boil.Columns) error {
-	if o == nil {
-		return errors.New("models: no podcast_episode_segments provided for upsert")
-	}
-
-	if err := o.doBeforeUpsertHooks(ctx, exec); err != nil {
-		return err
-	}
-
-	nzDefaults := queries.NonZeroDefaultSet(podcastEpisodeSegmentColumnsWithDefault, o)
-
-	// Build cache key in-line uglily - mysql vs psql problems
-	buf := strmangle.GetBuffer()
-	if updateOnConflict {
-		buf.WriteByte('t')
-	} else {
-		buf.WriteByte('f')
-	}
-	buf.WriteByte('.')
-	for _, c := range conflictColumns {
-		buf.WriteString(c)
-	}
-	buf.WriteByte('.')
-	buf.WriteString(strconv.Itoa(updateColumns.Kind))
-	for _, c := range updateColumns.Cols {
-		buf.WriteString(c)
-	}
-	buf.WriteByte('.')
-	buf.WriteString(strconv.Itoa(insertColumns.Kind))
-	for _, c := range insertColumns.Cols {
-		buf.WriteString(c)
-	}
-	buf.WriteByte('.')
-	for _, c := range nzDefaults {
-		buf.WriteString(c)
-	}
-	key := buf.String()
-	strmangle.PutBuffer(buf)
-
-	podcastEpisodeSegmentUpsertCacheMut.RLock()
-	cache, cached := podcastEpisodeSegmentUpsertCache[key]
-	podcastEpisodeSegmentUpsertCacheMut.RUnlock()
-
-	var err error
-
-	if !cached {
-		insert, ret := insertColumns.InsertColumnSet(
-			podcastEpisodeSegmentAllColumns,
-			podcastEpisodeSegmentColumnsWithDefault,
-			podcastEpisodeSegmentColumnsWithoutDefault,
-			nzDefaults,
-		)
-		update := updateColumns.UpdateColumnSet(
-			podcastEpisodeSegmentAllColumns,
-			podcastEpisodeSegmentPrimaryKeyColumns,
-		)
-
-		if updateOnConflict && len(update) == 0 {
-			return errors.New("models: unable to upsert podcast_episode_segments, could not build update column list")
-		}
-
-		conflict := conflictColumns
-		if len(conflict) == 0 {
-			conflict = make([]string, len(podcastEpisodeSegmentPrimaryKeyColumns))
-			copy(conflict, podcastEpisodeSegmentPrimaryKeyColumns)
-		}
-		cache.query = buildUpsertQuerySQLite(dialect, "\"podcast_episode_segments\"", updateOnConflict, ret, update, conflict, insert)
-
-		cache.valueMapping, err = queries.BindMapping(podcastEpisodeSegmentType, podcastEpisodeSegmentMapping, insert)
-		if err != nil {
-			return err
-		}
-		if len(ret) != 0 {
-			cache.retMapping, err = queries.BindMapping(podcastEpisodeSegmentType, podcastEpisodeSegmentMapping, ret)
-			if err != nil {
-				return err
-			}
-		}
-	}
-
-	value := reflect.Indirect(reflect.ValueOf(o))
-	vals := queries.ValuesFromMapping(value, cache.valueMapping)
-	var returns []interface{}
-	if len(cache.retMapping) != 0 {
-		returns = queries.PtrsFromMapping(value, cache.retMapping)
-	}
-
-	if boil.IsDebug(ctx) {
-		writer := boil.DebugWriterFrom(ctx)
-		fmt.Fprintln(writer, cache.query)
-		fmt.Fprintln(writer, vals)
-	}
-	if len(cache.retMapping) != 0 {
-		err = exec.QueryRowContext(ctx, cache.query, vals...).Scan(returns...)
-		if err == sql.ErrNoRows {
-			err = nil // Postgres doesn't return anything when there's no update
-		}
-	} else {
-		_, err = exec.ExecContext(ctx, cache.query, vals...)
-	}
-	if err != nil {
-		return errors.Wrap(err, "models: unable to upsert podcast_episode_segments")
-	}
-
-	if !cached {
-		podcastEpisodeSegmentUpsertCacheMut.Lock()
-		podcastEpisodeSegmentUpsertCache[key] = cache
-		podcastEpisodeSegmentUpsertCacheMut.Unlock()
-	}
-
-	return o.doAfterUpsertHooks(ctx, exec)
 }

@@ -118,38 +118,22 @@ var ViewWhere = struct {
 
 // ViewRels is where relationship names are stored.
 var ViewRels = struct {
-	Video string
 	User  string
+	Video string
 }{
-	Video: "Video",
 	User:  "User",
+	Video: "Video",
 }
 
 // viewR is where relationships are stored.
 type viewR struct {
-	Video *Video `boil:"Video" json:"Video" toml:"Video" yaml:"Video"`
 	User  *User  `boil:"User" json:"User" toml:"User" yaml:"User"`
+	Video *Video `boil:"Video" json:"Video" toml:"Video" yaml:"Video"`
 }
 
 // NewStruct creates a new relationship struct
 func (*viewR) NewStruct() *viewR {
 	return &viewR{}
-}
-
-func (o *View) GetVideo() *Video {
-	if o == nil {
-		return nil
-	}
-
-	return o.R.GetVideo()
-}
-
-func (r *viewR) GetVideo() *Video {
-	if r == nil {
-		return nil
-	}
-
-	return r.Video
 }
 
 func (o *View) GetUser() *User {
@@ -166,6 +150,22 @@ func (r *viewR) GetUser() *User {
 	}
 
 	return r.User
+}
+
+func (o *View) GetVideo() *Video {
+	if o == nil {
+		return nil
+	}
+
+	return o.R.GetVideo()
+}
+
+func (r *viewR) GetVideo() *Video {
+	if r == nil {
+		return nil
+	}
+
+	return r.Video
 }
 
 // viewL is where Load methods for each relationship are stored.
@@ -484,17 +484,6 @@ func (q viewQuery) Exists(ctx context.Context, exec boil.ContextExecutor) (bool,
 	return count > 0, nil
 }
 
-// Video pointed to by the foreign key.
-func (o *View) Video(mods ...qm.QueryMod) videoQuery {
-	queryMods := []qm.QueryMod{
-		qm.Where("\"id\" = ?", o.VideoID),
-	}
-
-	queryMods = append(queryMods, mods...)
-
-	return Videos(queryMods...)
-}
-
 // User pointed to by the foreign key.
 func (o *View) User(mods ...qm.QueryMod) userQuery {
 	queryMods := []qm.QueryMod{
@@ -506,124 +495,15 @@ func (o *View) User(mods ...qm.QueryMod) userQuery {
 	return Users(queryMods...)
 }
 
-// LoadVideo allows an eager lookup of values, cached into the
-// loaded structs of the objects. This is for an N-1 relationship.
-func (viewL) LoadVideo(ctx context.Context, e boil.ContextExecutor, singular bool, maybeView any, mods queries.Applicator) error {
-	var slice []*View
-	var object *View
-
-	if singular {
-		var ok bool
-		object, ok = maybeView.(*View)
-		if !ok {
-			object = new(View)
-			ok = queries.SetFromEmbeddedStruct(&object, &maybeView)
-			if !ok {
-				return errors.New(fmt.Sprintf("failed to set %T from embedded struct %T", object, maybeView))
-			}
-		}
-	} else {
-		s, ok := maybeView.(*[]*View)
-		if ok {
-			slice = *s
-		} else {
-			ok = queries.SetFromEmbeddedStruct(&slice, maybeView)
-			if !ok {
-				return errors.New(fmt.Sprintf("failed to set %T from embedded struct %T", slice, maybeView))
-			}
-		}
+// Video pointed to by the foreign key.
+func (o *View) Video(mods ...qm.QueryMod) videoQuery {
+	queryMods := []qm.QueryMod{
+		qm.Where("\"id\" = ?", o.VideoID),
 	}
 
-	args := make(map[any]struct{})
-	if singular {
-		if object.R == nil {
-			object.R = &viewR{}
-		}
-		args[object.VideoID] = struct{}{}
+	queryMods = append(queryMods, mods...)
 
-	} else {
-		for _, obj := range slice {
-			if obj.R == nil {
-				obj.R = &viewR{}
-			}
-
-			args[obj.VideoID] = struct{}{}
-
-		}
-	}
-
-	if len(args) == 0 {
-		return nil
-	}
-
-	argsSlice := make([]any, len(args))
-	i := 0
-	for arg := range args {
-		argsSlice[i] = arg
-		i++
-	}
-
-	query := NewQuery(
-		qm.From(`videos`),
-		qm.WhereIn(`videos.id in ?`, argsSlice...),
-	)
-	if mods != nil {
-		mods.Apply(query)
-	}
-
-	results, err := query.QueryContext(ctx, e)
-	if err != nil {
-		return errors.Wrap(err, "failed to eager load Video")
-	}
-
-	var resultSlice []*Video
-	if err = queries.Bind(results, &resultSlice); err != nil {
-		return errors.Wrap(err, "failed to bind eager loaded slice Video")
-	}
-
-	if err = results.Close(); err != nil {
-		return errors.Wrap(err, "failed to close results of eager load for videos")
-	}
-	if err = results.Err(); err != nil {
-		return errors.Wrap(err, "error occurred during iteration of eager loaded relations for videos")
-	}
-
-	if len(videoAfterSelectHooks) != 0 {
-		for _, obj := range resultSlice {
-			if err := obj.doAfterSelectHooks(ctx, e); err != nil {
-				return err
-			}
-		}
-	}
-
-	if len(resultSlice) == 0 {
-		return nil
-	}
-
-	if singular {
-		foreign := resultSlice[0]
-		object.R.Video = foreign
-		if foreign.R == nil {
-			foreign.R = &videoR{}
-		}
-		foreign.R.Views = append(foreign.R.Views, object)
-		return nil
-	}
-
-	for _, local := range slice {
-		for _, foreign := range resultSlice {
-			if local.VideoID == foreign.ID {
-				local.R.Video = foreign
-				if foreign.R == nil {
-					foreign.R = &videoR{}
-				}
-				foreign.R.Views = append(foreign.R.Views, local)
-				break
-			}
-		}
-	}
-
-	return nil
+	return Videos(queryMods...)
 }
 
 // LoadUser allows an eager lookup of values, cached into the
@@ -746,48 +626,121 @@ func (viewL) LoadUser(ctx context.Context, e boil.ContextExecutor, singular bool
 	return nil
 }
 
-// SetVideo of the view to the related item.
-// Sets o.R.Video to related.
-// Adds o to related.R.Views.
-func (o *View) SetVideo(ctx context.Context, exec boil.ContextExecutor, insert bool, related *Video) error {
-	var err error
-	if insert {
-		if err = related.Insert(ctx, exec, boil.Infer()); err != nil {
-			return errors.Wrap(err, "failed to insert into foreign table")
+// LoadVideo allows an eager lookup of values, cached into the
+// loaded structs of the objects. This is for an N-1 relationship.
+func (viewL) LoadVideo(ctx context.Context, e boil.ContextExecutor, singular bool, maybeView any, mods queries.Applicator) error {
+	var slice []*View
+	var object *View
+
+	if singular {
+		var ok bool
+		object, ok = maybeView.(*View)
+		if !ok {
+			object = new(View)
+			ok = queries.SetFromEmbeddedStruct(&object, &maybeView)
+			if !ok {
+				return errors.New(fmt.Sprintf("failed to set %T from embedded struct %T", object, maybeView))
+			}
+		}
+	} else {
+		s, ok := maybeView.(*[]*View)
+		if ok {
+			slice = *s
+		} else {
+			ok = queries.SetFromEmbeddedStruct(&slice, maybeView)
+			if !ok {
+				return errors.New(fmt.Sprintf("failed to set %T from embedded struct %T", slice, maybeView))
+			}
 		}
 	}
 
-	updateQuery := fmt.Sprintf(
-		"UPDATE \"views\" SET %s WHERE %s",
-		strmangle.SetParamNames("\"", "\"", 0, []string{"video_id"}),
-		strmangle.WhereClause("\"", "\"", 0, viewPrimaryKeyColumns),
+	args := make(map[any]struct{})
+	if singular {
+		if object.R == nil {
+			object.R = &viewR{}
+		}
+		args[object.VideoID] = struct{}{}
+
+	} else {
+		for _, obj := range slice {
+			if obj.R == nil {
+				obj.R = &viewR{}
+			}
+
+			args[obj.VideoID] = struct{}{}
+
+		}
+	}
+
+	if len(args) == 0 {
+		return nil
+	}
+
+	argsSlice := make([]any, len(args))
+	i := 0
+	for arg := range args {
+		argsSlice[i] = arg
+		i++
+	}
+
+	query := NewQuery(
+		qm.From(`videos`),
+		qm.WhereIn(`videos.id in ?`, argsSlice...),
 	)
-	values := []any{related.ID, o.ID}
-
-	if boil.IsDebug(ctx) {
-		writer := boil.DebugWriterFrom(ctx)
-		fmt.Fprintln(writer, updateQuery)
-		fmt.Fprintln(writer, values)
-	}
-	if _, err = exec.ExecContext(ctx, updateQuery, values...); err != nil {
-		return errors.Wrap(err, "failed to update local table")
+	if mods != nil {
+		mods.Apply(query)
 	}
 
-	o.VideoID = related.ID
-	if o.R == nil {
-		o.R = &viewR{
-			Video: related,
+	results, err := query.QueryContext(ctx, e)
+	if err != nil {
+		return errors.Wrap(err, "failed to eager load Video")
+	}
+
+	var resultSlice []*Video
+	if err = queries.Bind(results, &resultSlice); err != nil {
+		return errors.Wrap(err, "failed to bind eager loaded slice Video")
+	}
+
+	if err = results.Close(); err != nil {
+		return errors.Wrap(err, "failed to close results of eager load for videos")
+	}
+	if err = results.Err(); err != nil {
+		return errors.Wrap(err, "error occurred during iteration of eager loaded relations for videos")
+	}
+
+	if len(videoAfterSelectHooks) != 0 {
+		for _, obj := range resultSlice {
+			if err := obj.doAfterSelectHooks(ctx, e); err != nil {
+				return err
+			}
 		}
-	} else {
-		o.R.Video = related
 	}
 
-	if related.R == nil {
-		related.R = &videoR{
-			Views: ViewSlice{o},
+	if len(resultSlice) == 0 {
+		return nil
+	}
+
+	if singular {
+		foreign := resultSlice[0]
+		object.R.Video = foreign
+		if foreign.R == nil {
+			foreign.R = &videoR{}
 		}
-	} else {
-		related.R.Views = append(related.R.Views, o)
+		foreign.R.Views = append(foreign.R.Views, object)
+		return nil
+	}
+
+	for _, local := range slice {
+		for _, foreign := range resultSlice {
+			if local.VideoID == foreign.ID {
+				local.R.Video = foreign
+				if foreign.R == nil {
+					foreign.R = &videoR{}
+				}
+				foreign.R.Views = append(foreign.R.Views, local)
+				break
+			}
+		}
 	}
 
 	return nil
@@ -806,8 +759,8 @@ func (o *View) SetUser(ctx context.Context, exec boil.ContextExecutor, insert bo
 
 	updateQuery := fmt.Sprintf(
 		"UPDATE \"views\" SET %s WHERE %s",
-		strmangle.SetParamNames("\"", "\"", 0, []string{"user_id"}),
-		strmangle.WhereClause("\"", "\"", 0, viewPrimaryKeyColumns),
+		strmangle.SetParamNames("\"", "\"", 1, []string{"user_id"}),
+		strmangle.WhereClause("\"", "\"", 2, viewPrimaryKeyColumns),
 	)
 	values := []any{related.ID, o.ID}
 
@@ -840,6 +793,53 @@ func (o *View) SetUser(ctx context.Context, exec boil.ContextExecutor, insert bo
 	return nil
 }
 
+// SetVideo of the view to the related item.
+// Sets o.R.Video to related.
+// Adds o to related.R.Views.
+func (o *View) SetVideo(ctx context.Context, exec boil.ContextExecutor, insert bool, related *Video) error {
+	var err error
+	if insert {
+		if err = related.Insert(ctx, exec, boil.Infer()); err != nil {
+			return errors.Wrap(err, "failed to insert into foreign table")
+		}
+	}
+
+	updateQuery := fmt.Sprintf(
+		"UPDATE \"views\" SET %s WHERE %s",
+		strmangle.SetParamNames("\"", "\"", 1, []string{"video_id"}),
+		strmangle.WhereClause("\"", "\"", 2, viewPrimaryKeyColumns),
+	)
+	values := []any{related.ID, o.ID}
+
+	if boil.IsDebug(ctx) {
+		writer := boil.DebugWriterFrom(ctx)
+		fmt.Fprintln(writer, updateQuery)
+		fmt.Fprintln(writer, values)
+	}
+	if _, err = exec.ExecContext(ctx, updateQuery, values...); err != nil {
+		return errors.Wrap(err, "failed to update local table")
+	}
+
+	o.VideoID = related.ID
+	if o.R == nil {
+		o.R = &viewR{
+			Video: related,
+		}
+	} else {
+		o.R.Video = related
+	}
+
+	if related.R == nil {
+		related.R = &videoR{
+			Views: ViewSlice{o},
+		}
+	} else {
+		related.R.Views = append(related.R.Views, o)
+	}
+
+	return nil
+}
+
 // Views retrieves all the records using an executor.
 func Views(mods ...qm.QueryMod) viewQuery {
 	mods = append(mods, qm.From("\"views\""))
@@ -861,7 +861,7 @@ func FindView(ctx context.Context, exec boil.ContextExecutor, iD string, selectC
 		sel = strings.Join(strmangle.IdentQuoteSlice(dialect.LQ, dialect.RQ, selectCols), ",")
 	}
 	query := fmt.Sprintf(
-		"select %s from \"views\" where \"id\"=?", sel,
+		"select %s from \"views\" where \"id\"=$1", sel,
 	)
 
 	q := queries.Raw(query, iD)
@@ -1003,8 +1003,8 @@ func (o *View) Update(ctx context.Context, exec boil.ContextExecutor, columns bo
 		}
 
 		cache.query = fmt.Sprintf("UPDATE \"views\" SET %s WHERE %s",
-			strmangle.SetParamNames("\"", "\"", 0, wl),
-			strmangle.WhereClause("\"", "\"", 0, viewPrimaryKeyColumns),
+			strmangle.SetParamNames("\"", "\"", 1, wl),
+			strmangle.WhereClause("\"", "\"", len(wl)+1, viewPrimaryKeyColumns),
 		)
 		cache.valueMapping, err = queries.BindMapping(viewType, viewMapping, append(wl, viewPrimaryKeyColumns...))
 		if err != nil {
@@ -1084,8 +1084,8 @@ func (o ViewSlice) UpdateAll(ctx context.Context, exec boil.ContextExecutor, col
 	}
 
 	sql := fmt.Sprintf("UPDATE \"views\" SET %s WHERE %s",
-		strmangle.SetParamNames("\"", "\"", 0, colNames),
-		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 0, viewPrimaryKeyColumns, len(o)))
+		strmangle.SetParamNames("\"", "\"", 1, colNames),
+		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), len(colNames)+1, viewPrimaryKeyColumns, len(o)))
 
 	if boil.IsDebug(ctx) {
 		writer := boil.DebugWriterFrom(ctx)
@@ -1104,6 +1104,136 @@ func (o ViewSlice) UpdateAll(ctx context.Context, exec boil.ContextExecutor, col
 	return rowsAff, nil
 }
 
+// Upsert attempts an insert using an executor, and does an update or ignore on conflict.
+// See boil.Columns documentation for how to properly use updateColumns and insertColumns.
+func (o *View) Upsert(ctx context.Context, exec boil.ContextExecutor, updateOnConflict bool, conflictColumns []string, updateColumns, insertColumns boil.Columns, opts ...UpsertOptionFunc) error {
+	if o == nil {
+		return errors.New("models: no views provided for upsert")
+	}
+	if !boil.TimestampsAreSkipped(ctx) {
+		currTime := time.Now().In(boil.GetLocation())
+
+		if o.CreatedAt.IsZero() {
+			o.CreatedAt = currTime
+		}
+		o.UpdatedAt = currTime
+	}
+
+	if err := o.doBeforeUpsertHooks(ctx, exec); err != nil {
+		return err
+	}
+
+	nzDefaults := queries.NonZeroDefaultSet(viewColumnsWithDefault, o)
+
+	// Build cache key in-line uglily - mysql vs psql problems
+	buf := strmangle.GetBuffer()
+	if updateOnConflict {
+		buf.WriteByte('t')
+	} else {
+		buf.WriteByte('f')
+	}
+	buf.WriteByte('.')
+	for _, c := range conflictColumns {
+		buf.WriteString(c)
+	}
+	buf.WriteByte('.')
+	buf.WriteString(strconv.Itoa(updateColumns.Kind))
+	for _, c := range updateColumns.Cols {
+		buf.WriteString(c)
+	}
+	buf.WriteByte('.')
+	buf.WriteString(strconv.Itoa(insertColumns.Kind))
+	for _, c := range insertColumns.Cols {
+		buf.WriteString(c)
+	}
+	buf.WriteByte('.')
+	for _, c := range nzDefaults {
+		buf.WriteString(c)
+	}
+	key := buf.String()
+	strmangle.PutBuffer(buf)
+
+	viewUpsertCacheMut.RLock()
+	cache, cached := viewUpsertCache[key]
+	viewUpsertCacheMut.RUnlock()
+
+	var err error
+
+	if !cached {
+		insert, _ := insertColumns.InsertColumnSet(
+			viewAllColumns,
+			viewColumnsWithDefault,
+			viewColumnsWithoutDefault,
+			nzDefaults,
+		)
+
+		update := updateColumns.UpdateColumnSet(
+			viewAllColumns,
+			viewPrimaryKeyColumns,
+		)
+
+		if updateOnConflict && len(update) == 0 {
+			return errors.New("models: unable to upsert views, could not build update column list")
+		}
+
+		ret := strmangle.SetComplement(viewAllColumns, strmangle.SetIntersect(insert, update))
+
+		conflict := conflictColumns
+		if len(conflict) == 0 && updateOnConflict && len(update) != 0 {
+			if len(viewPrimaryKeyColumns) == 0 {
+				return errors.New("models: unable to upsert views, could not build conflict column list")
+			}
+
+			conflict = make([]string, len(viewPrimaryKeyColumns))
+			copy(conflict, viewPrimaryKeyColumns)
+		}
+		cache.query = buildUpsertQueryPostgres(dialect, "\"views\"", updateOnConflict, ret, update, conflict, insert, opts...)
+
+		cache.valueMapping, err = queries.BindMapping(viewType, viewMapping, insert)
+		if err != nil {
+			return err
+		}
+		if len(ret) != 0 {
+			cache.retMapping, err = queries.BindMapping(viewType, viewMapping, ret)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	value := reflect.Indirect(reflect.ValueOf(o))
+	vals := queries.ValuesFromMapping(value, cache.valueMapping)
+	var returns []any
+	if len(cache.retMapping) != 0 {
+		returns = queries.PtrsFromMapping(value, cache.retMapping)
+	}
+
+	if boil.IsDebug(ctx) {
+		writer := boil.DebugWriterFrom(ctx)
+		fmt.Fprintln(writer, cache.query)
+		fmt.Fprintln(writer, vals)
+	}
+	if len(cache.retMapping) != 0 {
+		err = exec.QueryRowContext(ctx, cache.query, vals...).Scan(returns...)
+		if errors.Is(err, sql.ErrNoRows) {
+			err = nil // Postgres doesn't return anything when there's no update
+		}
+	} else {
+		_, err = exec.ExecContext(ctx, cache.query, vals...)
+	}
+	if err != nil {
+		return errors.Wrap(err, "models: unable to upsert views")
+	}
+
+	if !cached {
+		viewUpsertCacheMut.Lock()
+		viewUpsertCache[key] = cache
+		viewUpsertCacheMut.Unlock()
+	}
+
+	return o.doAfterUpsertHooks(ctx, exec)
+}
+
 // Delete deletes a single View record with an executor.
 // Delete will match against the primary key column to find the record to delete.
 func (o *View) Delete(ctx context.Context, exec boil.ContextExecutor) (int64, error) {
@@ -1116,7 +1246,7 @@ func (o *View) Delete(ctx context.Context, exec boil.ContextExecutor) (int64, er
 	}
 
 	args := queries.ValuesFromMapping(reflect.Indirect(reflect.ValueOf(o)), viewPrimaryKeyMapping)
-	sql := "DELETE FROM \"views\" WHERE \"id\"=?"
+	sql := "DELETE FROM \"views\" WHERE \"id\"=$1"
 
 	if boil.IsDebug(ctx) {
 		writer := boil.DebugWriterFrom(ctx)
@@ -1182,7 +1312,7 @@ func (o ViewSlice) DeleteAll(ctx context.Context, exec boil.ContextExecutor) (in
 	}
 
 	sql := "DELETE FROM \"views\" WHERE " +
-		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 0, viewPrimaryKeyColumns, len(o))
+		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 1, viewPrimaryKeyColumns, len(o))
 
 	if boil.IsDebug(ctx) {
 		writer := boil.DebugWriterFrom(ctx)
@@ -1237,7 +1367,7 @@ func (o *ViewSlice) ReloadAll(ctx context.Context, exec boil.ContextExecutor) er
 	}
 
 	sql := "SELECT \"views\".* FROM \"views\" WHERE " +
-		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 0, viewPrimaryKeyColumns, len(*o))
+		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 1, viewPrimaryKeyColumns, len(*o))
 
 	q := queries.Raw(sql, args...)
 
@@ -1254,7 +1384,7 @@ func (o *ViewSlice) ReloadAll(ctx context.Context, exec boil.ContextExecutor) er
 // ViewExists checks if the View row exists.
 func ViewExists(ctx context.Context, exec boil.ContextExecutor, iD string) (bool, error) {
 	var exists bool
-	sql := "select exists(select 1 from \"views\" where \"id\"=? limit 1)"
+	sql := "select exists(select 1 from \"views\" where \"id\"=$1 limit 1)"
 
 	if boil.IsDebug(ctx) {
 		writer := boil.DebugWriterFrom(ctx)
@@ -1274,127 +1404,4 @@ func ViewExists(ctx context.Context, exec boil.ContextExecutor, iD string) (bool
 // Exists checks if the View row exists.
 func (o *View) Exists(ctx context.Context, exec boil.ContextExecutor) (bool, error) {
 	return ViewExists(ctx, exec, o.ID)
-}
-
-// Upsert attempts an insert using an executor, and does an update or ignore on conflict.
-// See boil.Columns documentation for how to properly use updateColumns and insertColumns.
-func (o *View) Upsert(ctx context.Context, exec boil.ContextExecutor, updateOnConflict bool, conflictColumns []string, updateColumns, insertColumns boil.Columns) error {
-	if o == nil {
-		return errors.New("models: no views provided for upsert")
-	}
-	if !boil.TimestampsAreSkipped(ctx) {
-		currTime := time.Now().In(boil.GetLocation())
-
-		if o.CreatedAt.IsZero() {
-			o.CreatedAt = currTime
-		}
-		o.UpdatedAt = currTime
-	}
-
-	if err := o.doBeforeUpsertHooks(ctx, exec); err != nil {
-		return err
-	}
-
-	nzDefaults := queries.NonZeroDefaultSet(viewColumnsWithDefault, o)
-
-	// Build cache key in-line uglily - mysql vs psql problems
-	buf := strmangle.GetBuffer()
-	if updateOnConflict {
-		buf.WriteByte('t')
-	} else {
-		buf.WriteByte('f')
-	}
-	buf.WriteByte('.')
-	for _, c := range conflictColumns {
-		buf.WriteString(c)
-	}
-	buf.WriteByte('.')
-	buf.WriteString(strconv.Itoa(updateColumns.Kind))
-	for _, c := range updateColumns.Cols {
-		buf.WriteString(c)
-	}
-	buf.WriteByte('.')
-	buf.WriteString(strconv.Itoa(insertColumns.Kind))
-	for _, c := range insertColumns.Cols {
-		buf.WriteString(c)
-	}
-	buf.WriteByte('.')
-	for _, c := range nzDefaults {
-		buf.WriteString(c)
-	}
-	key := buf.String()
-	strmangle.PutBuffer(buf)
-
-	viewUpsertCacheMut.RLock()
-	cache, cached := viewUpsertCache[key]
-	viewUpsertCacheMut.RUnlock()
-
-	var err error
-
-	if !cached {
-		insert, ret := insertColumns.InsertColumnSet(
-			viewAllColumns,
-			viewColumnsWithDefault,
-			viewColumnsWithoutDefault,
-			nzDefaults,
-		)
-		update := updateColumns.UpdateColumnSet(
-			viewAllColumns,
-			viewPrimaryKeyColumns,
-		)
-
-		if updateOnConflict && len(update) == 0 {
-			return errors.New("models: unable to upsert views, could not build update column list")
-		}
-
-		conflict := conflictColumns
-		if len(conflict) == 0 {
-			conflict = make([]string, len(viewPrimaryKeyColumns))
-			copy(conflict, viewPrimaryKeyColumns)
-		}
-		cache.query = buildUpsertQuerySQLite(dialect, "\"views\"", updateOnConflict, ret, update, conflict, insert)
-
-		cache.valueMapping, err = queries.BindMapping(viewType, viewMapping, insert)
-		if err != nil {
-			return err
-		}
-		if len(ret) != 0 {
-			cache.retMapping, err = queries.BindMapping(viewType, viewMapping, ret)
-			if err != nil {
-				return err
-			}
-		}
-	}
-
-	value := reflect.Indirect(reflect.ValueOf(o))
-	vals := queries.ValuesFromMapping(value, cache.valueMapping)
-	var returns []interface{}
-	if len(cache.retMapping) != 0 {
-		returns = queries.PtrsFromMapping(value, cache.retMapping)
-	}
-
-	if boil.IsDebug(ctx) {
-		writer := boil.DebugWriterFrom(ctx)
-		fmt.Fprintln(writer, cache.query)
-		fmt.Fprintln(writer, vals)
-	}
-	if len(cache.retMapping) != 0 {
-		err = exec.QueryRowContext(ctx, cache.query, vals...).Scan(returns...)
-		if err == sql.ErrNoRows {
-			err = nil // Postgres doesn't return anything when there's no update
-		}
-	} else {
-		_, err = exec.ExecContext(ctx, cache.query, vals...)
-	}
-	if err != nil {
-		return errors.Wrap(err, "models: unable to upsert views")
-	}
-
-	if !cached {
-		viewUpsertCacheMut.Lock()
-		viewUpsertCache[key] = cache
-		viewUpsertCacheMut.Unlock()
-	}
-
-	return o.doAfterUpsertHooks(ctx, exec)
 }

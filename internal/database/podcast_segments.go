@@ -42,18 +42,18 @@ type PodcastSegmentsClient interface {
 	GetLatestPodcastSegmentAnalysis(context.Context, string) (PodcastSegmentAnalysis, error)
 }
 
-func (c *sqliteClient) UpsertPodcastTranscript(ctx context.Context, s PodcastTranscript) error {
+func (c *postgresClient) UpsertPodcastTranscript(ctx context.Context, s PodcastTranscript) error {
 	v := &models.PodcastEpisodeTranscript{VideoID: s.VideoID, URL: s.URL, MimeType: s.MIMEType, Language: null.StringFrom(s.Language), Rel: null.StringFrom(s.Rel), UpdatedAt: time.Now()}
 	return v.Upsert(ctx, c.db, true, []string{models.PodcastEpisodeTranscriptColumns.VideoID}, boil.Blacklist(models.PodcastEpisodeTranscriptColumns.VideoID), boil.Infer())
 }
-func (c *sqliteClient) GetPodcastTranscript(ctx context.Context, videoID string) (PodcastTranscript, error) {
+func (c *postgresClient) GetPodcastTranscript(ctx context.Context, videoID string) (PodcastTranscript, error) {
 	v, err := models.FindPodcastEpisodeTranscript(ctx, c.db, videoID)
 	if err != nil {
 		return PodcastTranscript{}, err
 	}
 	return PodcastTranscript{VideoID: v.VideoID, URL: v.URL, MIMEType: v.MimeType, Language: v.Language.String, Rel: v.Rel.String}, nil
 }
-func (c *sqliteClient) DeletePodcastTranscript(ctx context.Context, videoID string) error {
+func (c *postgresClient) DeletePodcastTranscript(ctx context.Context, videoID string) error {
 	_, err := models.PodcastEpisodeTranscripts(models.PodcastEpisodeTranscriptWhere.VideoID.EQ(videoID)).DeleteAll(ctx, c.db)
 	return err
 }
@@ -64,7 +64,7 @@ func mapAnalysis(v *models.PodcastSegmentAnalysis, rows models.PodcastEpisodeSeg
 	}
 	return a
 }
-func (c *sqliteClient) analysis(ctx context.Context, mods ...qm.QueryMod) (PodcastSegmentAnalysis, error) {
+func (c *postgresClient) analysis(ctx context.Context, mods ...qm.QueryMod) (PodcastSegmentAnalysis, error) {
 	v, err := models.PodcastSegmentAnalyses(mods...).One(ctx, c.db)
 	if err != nil {
 		return PodcastSegmentAnalysis{}, err
@@ -75,16 +75,16 @@ func (c *sqliteClient) analysis(ctx context.Context, mods ...qm.QueryMod) (Podca
 	}
 	return mapAnalysis(v, rows), nil
 }
-func (c *sqliteClient) GetPodcastSegmentAnalysis(ctx context.Context, videoID, hash, model, prompt string) (PodcastSegmentAnalysis, error) {
+func (c *postgresClient) GetPodcastSegmentAnalysis(ctx context.Context, videoID, hash, model, prompt string) (PodcastSegmentAnalysis, error) {
 	return c.analysis(ctx, models.PodcastSegmentAnalysisWhere.VideoID.EQ(videoID), models.PodcastSegmentAnalysisWhere.TranscriptHash.EQ(hash), models.PodcastSegmentAnalysisWhere.Model.EQ(model), models.PodcastSegmentAnalysisWhere.PromptVersion.EQ(prompt))
 }
-func (c *sqliteClient) GetLatestPodcastSegmentAnalysis(ctx context.Context, videoID string) (PodcastSegmentAnalysis, error) {
+func (c *postgresClient) GetLatestPodcastSegmentAnalysis(ctx context.Context, videoID string) (PodcastSegmentAnalysis, error) {
 	return c.analysis(ctx, models.PodcastSegmentAnalysisWhere.VideoID.EQ(videoID),
 		qm.Where(`EXISTS (SELECT 1 FROM podcast_processing_jobs WHERE analysis_id = podcast_segment_analyses.id AND video_id = podcast_segment_analyses.video_id)`),
 		qm.OrderBy(models.PodcastSegmentAnalysisColumns.CreatedAt+" DESC"))
 }
 
-func (c *sqliteClient) AcquirePodcastSegmentAnalysis(ctx context.Context, videoID, hash, url, model, prompt string) (PodcastSegmentAnalysis, bool, error) {
+func (c *postgresClient) AcquirePodcastSegmentAnalysis(ctx context.Context, videoID, hash, url, model, prompt string) (PodcastSegmentAnalysis, bool, error) {
 	now := time.Now()
 	v := &models.PodcastSegmentAnalysis{ID: cuid.New(), VideoID: videoID, TranscriptHash: hash, TranscriptURL: url, Model: model, PromptVersion: prompt, Status: PodcastSegmentPending, CreatedAt: now, UpdatedAt: now}
 	if err := v.Insert(ctx, c.db, boil.Infer()); err != nil {
@@ -99,7 +99,7 @@ func (c *sqliteClient) AcquirePodcastSegmentAnalysis(ctx context.Context, videoI
 	}
 	return mapAnalysis(v, nil), true, nil
 }
-func (c *sqliteClient) CompletePodcastSegmentAnalysis(ctx context.Context, id, status, failure string, segments []PodcastSegment) error {
+func (c *postgresClient) CompletePodcastSegmentAnalysis(ctx context.Context, id, status, failure string, segments []PodcastSegment) error {
 	tx, err := c.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err

@@ -7,8 +7,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,6 +15,7 @@ import (
 	"github.com/aarondl/sqlboiler/v4/boil"
 	"github.com/cufee/feedlr-yt/internal/api/openrouter"
 	"github.com/cufee/feedlr-yt/internal/database"
+	"github.com/cufee/feedlr-yt/internal/database/dbtest"
 	"github.com/cufee/feedlr-yt/internal/database/models"
 )
 
@@ -28,32 +27,15 @@ func podcastLogicFixture(t *testing.T) database.Client {
 
 func podcastLogicFixtureDatabase(t *testing.T) (database.Client, string) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "podcast.db")
-	raw, err := sql.Open("sqlite3", path)
-	if err != nil {
+	path := dbtest.URL(t)
+	raw := boilDB(t, path)
+	if err := (&models.Channel{ID: "podcast"}).Insert(context.Background(), raw, boil.Infer()); err != nil {
 		t.Fatal(err)
 	}
-	migrations, err := filepath.Glob("../database/migrations/*.sql")
-	if err != nil || len(migrations) == 0 {
-		t.Fatalf("migrations: %v", err)
-	}
-	for _, path := range migrations {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err = raw.Exec(string(data)); err != nil {
-			t.Fatalf("%s: %v", path, err)
-		}
-	}
-	if err = (&models.Channel{ID: "podcast"}).Insert(context.Background(), raw, boil.Infer()); err != nil {
+	if err := (&models.Video{ID: "episode", ChannelID: "podcast", Type: "podcast_episode", MediaURL: null.StringFrom("https://example.test/audio"), Duration: 3600}).Insert(context.Background(), raw, boil.Infer()); err != nil {
 		t.Fatal(err)
 	}
-	if err = (&models.Video{ID: "episode", ChannelID: "podcast", Type: "podcast_episode", MediaURL: null.StringFrom("https://example.test/audio"), Duration: 3600}).Insert(context.Background(), raw, boil.Infer()); err != nil {
-		t.Fatal(err)
-	}
-	raw.Close()
-	db, err := database.NewSQLiteClient(path)
+	db, err := database.NewPostgresClient(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -234,7 +216,7 @@ func TestPodcastProgressiveRecoveryAndRetryReuseCompleteTranscript(t *testing.T)
 	if _, _, err = preparer.prepare(ctx, input); err != nil {
 		t.Fatal(err)
 	}
-	recoveredDB, err := database.NewSQLiteClient(path)
+	recoveredDB, err := database.NewPostgresClient(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -349,4 +331,15 @@ func TestPodcastJobPreparationAndSilentTranscript(t *testing.T) {
 	if err != nil || status.Status != "ready" || len(status.Segments) != 0 {
 		t.Fatalf("silence: %+v %v", status, err)
 	}
+}
+
+// boilDB opens a raw connection for fixtures written through generated models.
+func boilDB(t *testing.T, url string) *sql.DB {
+	t.Helper()
+	raw, err := sql.Open("pgx", url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { raw.Close() })
+	return raw
 }

@@ -1,15 +1,27 @@
 services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: feedlr
+      POSTGRES_PASSWORD: feedlr
+      POSTGRES_DB: feedlr
+    ports:
+      - 127.0.0.1:5432:5432
+    volumes:
+      - feedlr-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U feedlr -d feedlr"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
   feedlr-migrate:
-    env_file:
-      - .env
     build:
       dockerfile: Dockerfile.migrate
-    pull_policy: always
-    command: "migrate apply --allow-dirty --dir 'file:///migrations' --tx-mode all --url 'sqlite://${DATABASE_PATH}?_fk=1'"
-    volumes:
-      - ${DATABASE_DIR}:/data
-    networks:
-      - dokploy-network
+    command: "migrate apply --dir 'file:///migrations' --tx-mode all --url 'postgres://feedlr:feedlr@db:5432/feedlr?sslmode=disable'"
+    depends_on:
+      db:
+        condition: service_healthy
 
   feedlr-service:
     env_file:
@@ -17,17 +29,15 @@ services:
     build:
       dockerfile: Dockerfile
     environment:
-      - PORT=3000 # the port does not matter, but it needs to match Traefik labels. we set it here explicitly in order to avoid any issues
+      - PORT=3000
+      - DATABASE_URL=postgres://feedlr:feedlr@db:5432/feedlr?sslmode=disable
       - NATIVE_PLAYBACK_ENABLED=${NATIVE_PLAYBACK_ENABLED:-true}
-    volumes:
-      - ${DATABASE_DIR}:/data
+    ports:
+      - 127.0.0.1:3000:3000
     restart: always
     depends_on:
       feedlr-migrate:
         condition: service_completed_successfully
-    networks:
-      - dokploy-network
 
-networks:
-  dokploy-network:
-    external: true
+volumes:
+  feedlr-db:

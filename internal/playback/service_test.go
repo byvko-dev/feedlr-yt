@@ -543,3 +543,74 @@ func TestAudioFilteringRemapsInterleavedResourcesWithoutMutatingExtraction(t *te
 type roundTrip func(*http.Request) (*http.Response, error)
 
 func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type memoryStore struct {
+	mu       sync.Mutex
+	sessions map[string][4]any
+	fail     bool
+}
+
+func (m *memoryStore) SavePlaybackSession(_ context.Context, id, userID string, manifest, resources []byte, expiresAt time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.fail {
+		return errors.New("store unavailable")
+	}
+	m.sessions[id] = [4]any{userID, manifest, resources, expiresAt}
+	return nil
+}
+
+func (m *memoryStore) GetPlaybackSession(_ context.Context, id string) (string, []byte, []byte, time.Time, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v, ok := m.sessions[id]
+	if !ok {
+		return "", nil, nil, time.Time{}, errors.New("not found")
+	}
+	return v[0].(string), v[1].([]byte), v[2].([]byte), v[3].(time.Time), nil
+}
+
+// A player's follow-up requests may reach a replica that did not resolve it.
+func TestSharedStoreServesSessionsOnOtherReplicas(t *testing.T) {
+	f := newFake(t)
+	store := &memoryStore{sessions: map[string][4]any{}}
+	replicas := make([]*Service, 2)
+	for i := range replicas {
+		s, err := New(Config{HTTPClient: f.client, APIClient: f.client, Store: store})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(s.Close)
+		replicas[i] = s
+	}
+	id := resolvedSession(t, replicas[0])
+	want, err := replicas[0].Manifest("user", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := replicas[1].Manifest("user", id)
+	if err != nil || string(got) != string(want) {
+		t.Fatalf("manifest on other replica: %v", err)
+	}
+	if _, err := replicas[1].Manifest("other", id); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("other replica skipped authorization: %v", err)
+	}
+	r, err := replicas[1].OpenMedia(context.Background(), "user", id, "1", "GET", "bytes=0-127")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(r.Body)
+	r.Body.Close()
+	if r.StatusCode != 206 || len(body) != 128 {
+		t.Fatalf("media on other replica: %d, %d bytes", r.StatusCode, len(body))
+	}
+	if _, err := replicas[1].Manifest("user", "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing: %v", err)
+	}
+
+	// A session other replicas cannot find must not be offered.
+	store.fail = true
+	if r := replicas[0].Resolve(context.Background(), "user", "dQw4w9WgXcQ"); r.Mode != "iframe" || r.Reason != "session_store" {
+		t.Fatalf("resolve without store = %+v", r)
+	}
+}

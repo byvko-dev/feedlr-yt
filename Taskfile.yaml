@@ -5,7 +5,7 @@ interval: "500ms"
 
 dotenv: [".env"]
 vars:
-  DATABASE_PATH: $DATABASE_PATH
+  DATABASE_URL: $DATABASE_URL
   COMMIT_ID:
     sh: git rev-parse --short HEAD || echo "unknown"
 
@@ -28,10 +28,10 @@ tasks:
       - npm run dev:web
 
   test:
-    desc: Run player runtime, frontend unit, and isolated Go tests
+    desc: Run player runtime, frontend unit, and Go tests (Go database tests need FEEDLR_TEST_DATABASE_URL)
     cmds:
       - npm test
-      - env -u DATABASE_PATH -u FEEDLR_INTEGRATION_TESTS go test . ./internal/...
+      - env -u FEEDLR_INTEGRATION_TESTS go test . ./internal/...
 
   check:
     desc: Check schema drift, strict frontend style, build, Go races, and browser stories
@@ -58,22 +58,22 @@ tasks:
     cmds:
       - go get -u ./...
   generate:
-    desc: Generate database models from the migrated SQLite schema
-    env:
-      SQLITE3_DBNAME: "{{.DATABASE_PATH}}"
+    desc: Generate database models from the migrated Postgres schema named by the PSQL_* variables in .env
     cmds:
-      - go build -o tmp/bin/sqlboiler-sqlite3 github.com/aarondl/sqlboiler-sqlite3
-      - go tool sqlboiler tmp/bin/sqlboiler-sqlite3
+      - go build -o tmp/bin/sqlboiler-psql github.com/aarondl/sqlboiler/v4/drivers/sqlboiler-psql
+      - go tool sqlboiler tmp/bin/sqlboiler-psql
 
   migrate:
-    desc: generate migrations
-    cmd: atlas migrate hash --dir "file://internal/database/migrations" && atlas migrate diff {{.CLI_ARGS}} --dir "file://internal/database/migrations" --to file://schema.hcl --dev-url "sqlite://file?mode=memory&_fk=1"
+    desc: Create an empty migration to write by hand, e.g. task migrate -- add_feature; run task migrate-hash after editing
+    cmd: atlas migrate new {{.CLI_ARGS}} --dir "file://internal/database/migrations"
+  migrate-hash:
+    desc: Update the migration directory checksum after editing a migration
+    cmd: atlas migrate hash --dir "file://internal/database/migrations"
   migrate-apply:
     desc: apply migrations using atlas
     cmds:
       # variables will be pulled from global vars declaration unless overwritten in the task call
-      - echo "Applying migrations to {{.DATABASE_PATH}}"
-      - atlas migrate apply --allow-dirty --dir "file://internal/database/migrations" --tx-mode all --url "sqlite://{{.DATABASE_PATH}}?_fk=1"
+      - atlas migrate apply --dir "file://internal/database/migrations" --tx-mode all --url "{{.DATABASE_URL}}"
       - task: generate
 
   build:fast:

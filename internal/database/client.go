@@ -2,11 +2,12 @@ package database
 
 import (
 	"database/sql"
-	"fmt"
 	"os"
+	"time"
 
 	"github.com/aarondl/sqlboiler/v4/boil"
-	_ "github.com/mattn/go-sqlite3"
+	"github.com/huandu/go-sqlbuilder"
+	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 type Client interface {
@@ -31,28 +32,43 @@ type Client interface {
 	YouTubeSyncClient
 	YouTubeTVSyncClient
 
+	ReplicaClient
+
 	Close() error
 }
 
-func NewSQLiteClient(path string) (Client, error) {
+func init() {
+	// Builders hand their SQL to sqlboiler's raw queries, which pass it through as is.
+	sqlbuilder.DefaultFlavor = sqlbuilder.PostgreSQL
+}
+
+// NewPostgresClient connects to a database migrated with
+// internal/database/migrations. Several replicas may share it.
+func NewPostgresClient(url string) (Client, error) {
 	boil.DebugMode = os.Getenv("DEBUG_SQL") == "true"
 
-	sqldb, err := sql.Open("sqlite3", fmt.Sprintf("file://%s?_fk=1&_auto_vacuum=2&_synchronous=1&_journal_mode=WAL", path)) // _mutex
+	sqldb, err := sql.Open("pgx", url)
 	if err != nil {
 		return nil, err
 	}
-	sqldb.SetMaxOpenConns(1)
+	sqldb.SetMaxOpenConns(10)
+	sqldb.SetMaxIdleConns(5)
+	sqldb.SetConnMaxIdleTime(5 * time.Minute)
+	if err := sqldb.Ping(); err != nil {
+		sqldb.Close()
+		return nil, err
+	}
 
-	return &sqliteClient{
+	return &postgresClient{
 		db: sqldb,
 	}, nil
 }
 
-type sqliteClient struct {
+type postgresClient struct {
 	db *sql.DB
 }
 
-func (c *sqliteClient) Close() error {
+func (c *postgresClient) Close() error {
 	return c.db.Close()
 }
 

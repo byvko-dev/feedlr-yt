@@ -32,7 +32,9 @@ Core functionality is complete and working reliably. Implemented in this reposit
 - Go with `-tags dev` (mock auth middleware)
 - Tailwind in watch mode
 
-Copy `.env.example` to `.env` and fill in the database paths and API credentials.
+Copy `.env.example` to `.env` and fill in the API credentials. Feedlr stores
+its data in Postgres; `docker compose up -d db` starts one that matches the
+example `DATABASE_URL`.
 Set `NATIVE_PLAYBACK_ENABLED="true"` to play videos natively. feedlr asks
 YouTube's player API for streams the way its visionOS app does and proxies them;
 it needs no other service.
@@ -40,7 +42,7 @@ it needs no other service.
 Run locally:
 
 ```bash
-mkdir -p tmp/database
+docker compose up -d db
 npm install
 task migrate-apply
 task dev
@@ -80,3 +82,39 @@ task generate
 # Apply DB migrations
 task migrate-apply
 ```
+
+## Running several replicas
+
+Replicas share all state through Postgres, so any number can serve the same
+database:
+
+- Scheduled jobs (channel and podcast refresh, playlist sync, cleanups, the TV
+  lifecycle check) run on one replica per scheduled slot.
+- Each YouTube TV account's Lounge connection runs on the one replica holding
+  its lease. Others read its receiver presence from the database and pass
+  "send to TV" requests to it. On shutdown a replica releases its leases;
+  after a crash they expire within 30 seconds and another replica takes over.
+- Native playback sessions are stored in the database, so a player's manifest
+  and media requests can reach any replica.
+- Podcast processing claims jobs and transcription slots in the database, so
+  the global limits hold across replicas.
+
+Request rate limits are kept per replica.
+
+## Moving from SQLite
+
+Releases before Postgres kept data in a SQLite file. To move it, with every
+writer to that file stopped:
+
+```bash
+# 1. Create the schema in the new, empty database
+atlas migrate apply --dir file://internal/database/migrations --tx-mode all --url "$DATABASE_URL"
+# 2. Copy the data; the image's binary includes this command
+DATABASE_URL=... app migrate-sqlite -from /data/prod
+```
+
+`migrate-sqlite` requires the SQLite schema at its final version
+(20261022183000) and an empty destination. It copies every table in one
+transaction, verifies row counts and content checksums, and writes nothing if
+any check fails. The SQLite file is opened read-only and kept as the rollback
+copy.

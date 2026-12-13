@@ -28,18 +28,18 @@ func TestSessionRefreshCannotRestoreConsumedChallengeOrRevokedSession(t *testing
 			t.Fatal(err)
 		}
 		// Commit the security change while another connection tries to refresh.
-		// BEGIN IMMEDIATE models the native consume/logout transaction boundary;
+		// The open transaction models the native consume/logout transaction boundary;
 		// it never depends on SQLBoiler hooks that refresh no longer invokes.
 		conn, err := clients[0].db.Conn(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _, _ = conn.ExecContext(context.Background(), "ROLLBACK"); _ = conn.Close() })
-		if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		if _, err := conn.ExecContext(ctx, "BEGIN"); err != nil {
 			t.Fatal(err)
 		}
 		deleted := id == "revoked"
-		if _, err := conn.ExecContext(ctx, "UPDATE sessions SET meta=?,deleted=? WHERE id=?", consumed, deleted, id); err != nil {
+		if _, err := conn.ExecContext(ctx, "UPDATE sessions SET meta=$1,deleted=$2 WHERE id=$3", consumed, deleted, id); err != nil {
 			t.Fatal(err)
 		}
 		type result struct {
@@ -81,7 +81,7 @@ func TestSessionRefreshCannotRestoreConsumedChallengeOrRevokedSession(t *testing
 		}
 		var gotDeleted bool
 		var gotMeta []byte
-		if err := clients[0].db.QueryRowContext(ctx, "SELECT deleted,meta FROM sessions WHERE id=?", id).Scan(&gotDeleted, &gotMeta); err != nil {
+		if err := clients[0].db.QueryRowContext(ctx, "SELECT deleted,meta FROM sessions WHERE id=$1", id).Scan(&gotDeleted, &gotMeta); err != nil {
 			t.Fatal(err)
 		}
 		if gotDeleted != deleted || string(gotMeta) != string(consumed) {

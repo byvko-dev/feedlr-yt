@@ -2,10 +2,7 @@ package database
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/aarondl/sqlboiler/v4/boil"
@@ -13,26 +10,8 @@ import (
 )
 
 func TestTVSyncAccountListingCanReadCompleteWorkerSet(t *testing.T) {
-	db, err := sql.Open("sqlite3", ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	db.SetMaxOpenConns(1)
-	paths, err := filepath.Glob("migrations/*.sql")
-	if err != nil || len(paths) == 0 {
-		t.Fatalf("migrations: %v", err)
-	}
-	for _, path := range paths {
-		migration, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := db.Exec(string(migration)); err != nil {
-			t.Fatalf("%s: %v", path, err)
-		}
-	}
-	c := &sqliteClient{db: db}
+	c := newTestClient(t)
+	db := c.db
 	ctx := context.Background()
 	for i := range 105 {
 		id := fmt.Sprintf("user-%03d", i)

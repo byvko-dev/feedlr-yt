@@ -20,6 +20,10 @@ var ErrCredentialAlreadyRegistered = errors.New("credential already registered")
 var ErrLastPasskey = errors.New("at least one passkey must remain")
 var ErrCredentialChanged = errors.New("credential changed during verification")
 
+// Credential and username uniqueness span every account, so account and
+// passkey changes serialize on one lock.
+const authLock = "auth"
+
 // Claim identity survives consumption without retaining a reusable challenge.
 // Distinct ceremonies cannot become indistinguishable when both are consumed.
 func SessionChallengeClaim(expected map[string]string) string {
@@ -35,10 +39,10 @@ func claimedSessionMeta(claim string) []byte {
 
 func requireSessionClaim(ctx context.Context, conn *stateConn, sourceID, claim string, userID *string) error {
 	var owned bool
-	query := "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND deleted=0 AND expires_at>? AND meta=? AND user_id IS NULL)"
+	query := "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=$1 AND deleted=false AND expires_at>$2 AND meta=$3 AND user_id IS NULL)"
 	args := []any{sourceID, time.Now(), claimedSessionMeta(claim)}
 	if userID != nil {
-		query = "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND deleted=0 AND expires_at>? AND meta=? AND user_id=?)"
+		query = "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=$1 AND deleted=false AND expires_at>$2 AND meta=$3 AND user_id=$4)"
 		args = append(args, *userID)
 	}
 	if err := conn.QueryRowContext(ctx, query, args...).Scan(&owned); err != nil {
@@ -91,14 +95,14 @@ func ensureUniqueCredential(ctx context.Context, conn *stateConn, data []byte) e
 
 // ConsumeSessionChallenge claims a ceremony once, including when finish
 // requests arrive simultaneously. A failed verification requires a new begin.
-func (c *sqliteClient) ConsumeSessionChallenge(ctx context.Context, id string, expected map[string]string) (bool, error) {
+func (c *postgresClient) ConsumeSessionChallenge(ctx context.Context, id string, expected map[string]string) (bool, error) {
 	encoded, err := json.Marshal(expected)
 	if err != nil {
 		return false, err
 	}
 	claimed := false
-	err = c.immediate(ctx, func(conn *stateConn) error {
-		result, err := conn.ExecContext(ctx, "UPDATE sessions SET meta=? WHERE id=? AND meta=? AND deleted=0 AND expires_at>?", claimedSessionMeta(SessionChallengeClaim(expected)), id, encoded, time.Now())
+	err = c.immediate(ctx, "session:"+id, func(conn *stateConn) error {
+		result, err := conn.ExecContext(ctx, "UPDATE sessions SET meta=$1 WHERE id=$2 AND meta=$3 AND deleted=false AND expires_at>$4", claimedSessionMeta(SessionChallengeClaim(expected)), id, encoded, time.Now())
 		if err != nil {
 			return err
 		}
@@ -111,8 +115,8 @@ func (c *sqliteClient) ConsumeSessionChallenge(ctx context.Context, id string, e
 
 // Account and initial credential are one commit; a storage failure must not
 // reserve a username for an account that cannot authenticate.
-func (c *sqliteClient) CreateUserWithPasskey(ctx context.Context, id, username string, credential []byte) error {
-	return c.immediate(ctx, func(conn *stateConn) error {
+func (c *postgresClient) CreateUserWithPasskey(ctx context.Context, id, username string, credential []byte) error {
+	return c.immediate(ctx, authLock, func(conn *stateConn) error {
 		return createUserWithPasskey(ctx, conn, id, username, credential)
 	})
 }
@@ -122,7 +126,7 @@ func createUserWithPasskey(ctx context.Context, conn *stateConn, id, username st
 		return err
 	}
 	var taken bool
-	if err := conn.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM users WHERE lower(username)=lower(?))", username).Scan(&taken); err != nil {
+	if err := conn.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM users WHERE lower(username)=lower($1))", username).Scan(&taken); err != nil {
 		return err
 	}
 	if taken {
@@ -134,9 +138,9 @@ func createUserWithPasskey(ctx context.Context, conn *stateConn, id, username st
 	return (&models.Passkey{UserID: id, Data: credential}).Insert(ctx, conn, boil.Infer())
 }
 
-func (c *sqliteClient) CreateUserWithPasskeySession(ctx context.Context, id, username string, data []byte, sourceID, claim string) (*models.Session, error) {
+func (c *postgresClient) CreateUserWithPasskeySession(ctx context.Context, id, username string, data []byte, sourceID, claim string) (*models.Session, error) {
 	var session *models.Session
-	err := c.immediate(ctx, func(conn *stateConn) error {
+	err := c.immediate(ctx, authLock, func(conn *stateConn) error {
 		if err := requireSessionClaim(ctx, conn, sourceID, claim, nil); err != nil {
 			return err
 		}
@@ -152,8 +156,8 @@ func (c *sqliteClient) CreateUserWithPasskeySession(ctx context.Context, id, use
 
 // AddUserPasskey enforces credential-ID uniqueness across every account in the
 // same transaction as insertion. No identifying attestation is required.
-func (c *sqliteClient) AddUserPasskey(ctx context.Context, userID string, data []byte) error {
-	return c.immediate(ctx, func(conn *stateConn) error {
+func (c *postgresClient) AddUserPasskey(ctx context.Context, userID string, data []byte) error {
+	return c.immediate(ctx, authLock, func(conn *stateConn) error {
 		if _, err := models.FindUser(ctx, conn, userID); err != nil {
 			return err
 		}
@@ -164,8 +168,8 @@ func (c *sqliteClient) AddUserPasskey(ctx context.Context, userID string, data [
 	})
 }
 
-func (c *sqliteClient) AddUserPasskeyForClaim(ctx context.Context, userID string, data []byte, sourceID, claim string) error {
-	return c.immediate(ctx, func(conn *stateConn) error {
+func (c *postgresClient) AddUserPasskeyForClaim(ctx context.Context, userID string, data []byte, sourceID, claim string) error {
+	return c.immediate(ctx, authLock, func(conn *stateConn) error {
 		if err := requireSessionClaim(ctx, conn, sourceID, claim, &userID); err != nil {
 			return err
 		}
@@ -179,23 +183,23 @@ func (c *sqliteClient) AddUserPasskeyForClaim(ctx context.Context, userID string
 	})
 }
 
-func (c *sqliteClient) DeleteUserPasskeyKeepingOne(ctx context.Context, userID, id string) error {
-	return c.immediate(ctx, func(conn *stateConn) error {
+func (c *postgresClient) DeleteUserPasskeyKeepingOne(ctx context.Context, userID, id string) error {
+	return c.immediate(ctx, authLock, func(conn *stateConn) error {
 		var owned bool
-		if err := conn.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM passkeys WHERE id=? AND user_id=?)", id, userID).Scan(&owned); err != nil {
+		if err := conn.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM passkeys WHERE id=$1 AND user_id=$2)", id, userID).Scan(&owned); err != nil {
 			return err
 		}
 		if !owned {
 			return sql.ErrNoRows
 		}
 		var count int
-		if err := conn.QueryRowContext(ctx, "SELECT count(*) FROM passkeys WHERE user_id=?", userID).Scan(&count); err != nil {
+		if err := conn.QueryRowContext(ctx, "SELECT count(*) FROM passkeys WHERE user_id=$1", userID).Scan(&count); err != nil {
 			return err
 		}
 		if count <= 1 {
 			return ErrLastPasskey
 		}
-		_, err := conn.ExecContext(ctx, "DELETE FROM passkeys WHERE id=? AND user_id=?", id, userID)
+		_, err := conn.ExecContext(ctx, "DELETE FROM passkeys WHERE id=$1 AND user_id=$2", id, userID)
 		return err
 	})
 }
@@ -207,16 +211,16 @@ type AuthenticationProof struct {
 
 // Signature validation produces a key snapshot. Persist it and rotate the exact
 // consumed ceremony in one commit, losing to deletion, logout or a newer begin.
-func (c *sqliteClient) AuthenticateSession(ctx context.Context, proof AuthenticationProof) (*models.Session, error) {
+func (c *postgresClient) AuthenticateSession(ctx context.Context, proof AuthenticationProof) (*models.Session, error) {
 	var session *models.Session
-	err := c.immediate(ctx, func(conn *stateConn) error {
+	err := c.immediate(ctx, authLock, func(conn *stateConn) error {
 		if err := requireSessionClaim(ctx, conn, proof.SourceID, proof.Claim, nil); err != nil {
 			return err
 		}
 		if _, err := models.FindUser(ctx, conn, proof.UserID); err != nil {
 			return err
 		}
-		result, err := conn.ExecContext(ctx, "UPDATE passkeys SET data=?,updated_at=? WHERE id=? AND user_id=? AND data=?", proof.UpdatedCredential, time.Now(), proof.PasskeyID, proof.UserID, proof.ExpectedCredential)
+		result, err := conn.ExecContext(ctx, "UPDATE passkeys SET data=$1,updated_at=$2 WHERE id=$3 AND user_id=$4 AND data=$5", proof.UpdatedCredential, time.Now(), proof.PasskeyID, proof.UserID, proof.ExpectedCredential)
 		if err != nil {
 			return err
 		}
@@ -239,7 +243,7 @@ func rotateConsumedSession(ctx context.Context, conn *stateConn, sourceID, userI
 		return nil, err
 	}
 	now := time.Now()
-	result, err := conn.ExecContext(ctx, "UPDATE sessions SET deleted=1 WHERE id=? AND user_id IS NULL AND deleted=0 AND expires_at>? AND meta=?", sourceID, now, claimedSessionMeta(claim))
+	result, err := conn.ExecContext(ctx, "UPDATE sessions SET deleted=true WHERE id=$1 AND user_id IS NULL AND deleted=false AND expires_at>$2 AND meta=$3", sourceID, now, claimedSessionMeta(claim))
 	if err != nil {
 		return nil, err
 	}

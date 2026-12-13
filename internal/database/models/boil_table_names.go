@@ -11,6 +11,7 @@ var TableNames = struct {
 	Playlists                 string
 	PodcastEpisodeSegments    string
 	PodcastEpisodeTranscripts string
+	PodcastFeedAliases        string
 	PodcastProcessingJobs     string
 	PodcastSegmentAnalyses    string
 	PodcastShows              string
@@ -34,6 +35,7 @@ var TableNames = struct {
 	Playlists:                 "playlists",
 	PodcastEpisodeSegments:    "podcast_episode_segments",
 	PodcastEpisodeTranscripts: "podcast_episode_transcripts",
+	PodcastFeedAliases:        "podcast_feed_aliases",
 	PodcastProcessingJobs:     "podcast_processing_jobs",
 	PodcastSegmentAnalyses:    "podcast_segment_analyses",
 	PodcastShows:              "podcast_shows",

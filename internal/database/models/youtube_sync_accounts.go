@@ -184,8 +184,8 @@ type youtubeSyncAccountL struct{}
 
 var (
 	youtubeSyncAccountAllColumns            = []string{"id", "created_at", "updated_at", "user_id", "refresh_token_enc", "enc_secret_hash", "playlist_id", "sync_enabled", "last_feed_video_published_at", "last_synced_at", "last_sync_attempt_at", "last_error"}
-	youtubeSyncAccountColumnsWithoutDefault = []string{"id", "created_at", "updated_at", "user_id", "refresh_token_enc", "enc_secret_hash", "playlist_id", "last_feed_video_published_at", "last_synced_at", "last_sync_attempt_at"}
-	youtubeSyncAccountColumnsWithDefault    = []string{"sync_enabled", "last_error"}
+	youtubeSyncAccountColumnsWithoutDefault = []string{"id", "created_at", "updated_at", "user_id", "refresh_token_enc", "enc_secret_hash"}
+	youtubeSyncAccountColumnsWithDefault    = []string{"playlist_id", "sync_enabled", "last_feed_video_published_at", "last_synced_at", "last_sync_attempt_at", "last_error"}
 	youtubeSyncAccountPrimaryKeyColumns     = []string{"id"}
 	youtubeSyncAccountGeneratedColumns      = []string{}
 )
@@ -766,8 +766,8 @@ func (o *YoutubeSyncAccount) SetUser(ctx context.Context, exec boil.ContextExecu
 
 	updateQuery := fmt.Sprintf(
 		"UPDATE \"youtube_sync_accounts\" SET %s WHERE %s",
-		strmangle.SetParamNames("\"", "\"", 0, []string{"user_id"}),
-		strmangle.WhereClause("\"", "\"", 0, youtubeSyncAccountPrimaryKeyColumns),
+		strmangle.SetParamNames("\"", "\"", 1, []string{"user_id"}),
+		strmangle.WhereClause("\"", "\"", 2, youtubeSyncAccountPrimaryKeyColumns),
 	)
 	values := []any{related.ID, o.ID}
 
@@ -815,8 +815,8 @@ func (o *YoutubeSyncAccount) AddAccountYoutubeSyncTargets(ctx context.Context, e
 		} else {
 			updateQuery := fmt.Sprintf(
 				"UPDATE \"youtube_sync_targets\" SET %s WHERE %s",
-				strmangle.SetParamNames("\"", "\"", 0, []string{"account_id"}),
-				strmangle.WhereClause("\"", "\"", 0, youtubeSyncTargetPrimaryKeyColumns),
+				strmangle.SetParamNames("\"", "\"", 1, []string{"account_id"}),
+				strmangle.WhereClause("\"", "\"", 2, youtubeSyncTargetPrimaryKeyColumns),
 			)
 			values := []any{o.ID, rel.AccountID, rel.SourceID}
 
@@ -874,7 +874,7 @@ func FindYoutubeSyncAccount(ctx context.Context, exec boil.ContextExecutor, iD s
 		sel = strings.Join(strmangle.IdentQuoteSlice(dialect.LQ, dialect.RQ, selectCols), ",")
 	}
 	query := fmt.Sprintf(
-		"select %s from \"youtube_sync_accounts\" where \"id\"=?", sel,
+		"select %s from \"youtube_sync_accounts\" where \"id\"=$1", sel,
 	)
 
 	q := queries.Raw(query, iD)
@@ -1016,8 +1016,8 @@ func (o *YoutubeSyncAccount) Update(ctx context.Context, exec boil.ContextExecut
 		}
 
 		cache.query = fmt.Sprintf("UPDATE \"youtube_sync_accounts\" SET %s WHERE %s",
-			strmangle.SetParamNames("\"", "\"", 0, wl),
-			strmangle.WhereClause("\"", "\"", 0, youtubeSyncAccountPrimaryKeyColumns),
+			strmangle.SetParamNames("\"", "\"", 1, wl),
+			strmangle.WhereClause("\"", "\"", len(wl)+1, youtubeSyncAccountPrimaryKeyColumns),
 		)
 		cache.valueMapping, err = queries.BindMapping(youtubeSyncAccountType, youtubeSyncAccountMapping, append(wl, youtubeSyncAccountPrimaryKeyColumns...))
 		if err != nil {
@@ -1097,8 +1097,8 @@ func (o YoutubeSyncAccountSlice) UpdateAll(ctx context.Context, exec boil.Contex
 	}
 
 	sql := fmt.Sprintf("UPDATE \"youtube_sync_accounts\" SET %s WHERE %s",
-		strmangle.SetParamNames("\"", "\"", 0, colNames),
-		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 0, youtubeSyncAccountPrimaryKeyColumns, len(o)))
+		strmangle.SetParamNames("\"", "\"", 1, colNames),
+		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), len(colNames)+1, youtubeSyncAccountPrimaryKeyColumns, len(o)))
 
 	if boil.IsDebug(ctx) {
 		writer := boil.DebugWriterFrom(ctx)
@@ -1117,6 +1117,136 @@ func (o YoutubeSyncAccountSlice) UpdateAll(ctx context.Context, exec boil.Contex
 	return rowsAff, nil
 }
 
+// Upsert attempts an insert using an executor, and does an update or ignore on conflict.
+// See boil.Columns documentation for how to properly use updateColumns and insertColumns.
+func (o *YoutubeSyncAccount) Upsert(ctx context.Context, exec boil.ContextExecutor, updateOnConflict bool, conflictColumns []string, updateColumns, insertColumns boil.Columns, opts ...UpsertOptionFunc) error {
+	if o == nil {
+		return errors.New("models: no youtube_sync_accounts provided for upsert")
+	}
+	if !boil.TimestampsAreSkipped(ctx) {
+		currTime := time.Now().In(boil.GetLocation())
+
+		if o.CreatedAt.IsZero() {
+			o.CreatedAt = currTime
+		}
+		o.UpdatedAt = currTime
+	}
+
+	if err := o.doBeforeUpsertHooks(ctx, exec); err != nil {
+		return err
+	}
+
+	nzDefaults := queries.NonZeroDefaultSet(youtubeSyncAccountColumnsWithDefault, o)
+
+	// Build cache key in-line uglily - mysql vs psql problems
+	buf := strmangle.GetBuffer()
+	if updateOnConflict {
+		buf.WriteByte('t')
+	} else {
+		buf.WriteByte('f')
+	}
+	buf.WriteByte('.')
+	for _, c := range conflictColumns {
+		buf.WriteString(c)
+	}
+	buf.WriteByte('.')
+	buf.WriteString(strconv.Itoa(updateColumns.Kind))
+	for _, c := range updateColumns.Cols {
+		buf.WriteString(c)
+	}
+	buf.WriteByte('.')
+	buf.WriteString(strconv.Itoa(insertColumns.Kind))
+	for _, c := range insertColumns.Cols {
+		buf.WriteString(c)
+	}
+	buf.WriteByte('.')
+	for _, c := range nzDefaults {
+		buf.WriteString(c)
+	}
+	key := buf.String()
+	strmangle.PutBuffer(buf)
+
+	youtubeSyncAccountUpsertCacheMut.RLock()
+	cache, cached := youtubeSyncAccountUpsertCache[key]
+	youtubeSyncAccountUpsertCacheMut.RUnlock()
+
+	var err error
+
+	if !cached {
+		insert, _ := insertColumns.InsertColumnSet(
+			youtubeSyncAccountAllColumns,
+			youtubeSyncAccountColumnsWithDefault,
+			youtubeSyncAccountColumnsWithoutDefault,
+			nzDefaults,
+		)
+
+		update := updateColumns.UpdateColumnSet(
+			youtubeSyncAccountAllColumns,
+			youtubeSyncAccountPrimaryKeyColumns,
+		)
+
+		if updateOnConflict && len(update) == 0 {
+			return errors.New("models: unable to upsert youtube_sync_accounts, could not build update column list")
+		}
+
+		ret := strmangle.SetComplement(youtubeSyncAccountAllColumns, strmangle.SetIntersect(insert, update))
+
+		conflict := conflictColumns
+		if len(conflict) == 0 && updateOnConflict && len(update) != 0 {
+			if len(youtubeSyncAccountPrimaryKeyColumns) == 0 {
+				return errors.New("models: unable to upsert youtube_sync_accounts, could not build conflict column list")
+			}
+
+			conflict = make([]string, len(youtubeSyncAccountPrimaryKeyColumns))
+			copy(conflict, youtubeSyncAccountPrimaryKeyColumns)
+		}
+		cache.query = buildUpsertQueryPostgres(dialect, "\"youtube_sync_accounts\"", updateOnConflict, ret, update, conflict, insert, opts...)
+
+		cache.valueMapping, err = queries.BindMapping(youtubeSyncAccountType, youtubeSyncAccountMapping, insert)
+		if err != nil {
+			return err
+		}
+		if len(ret) != 0 {
+			cache.retMapping, err = queries.BindMapping(youtubeSyncAccountType, youtubeSyncAccountMapping, ret)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	value := reflect.Indirect(reflect.ValueOf(o))
+	vals := queries.ValuesFromMapping(value, cache.valueMapping)
+	var returns []any
+	if len(cache.retMapping) != 0 {
+		returns = queries.PtrsFromMapping(value, cache.retMapping)
+	}
+
+	if boil.IsDebug(ctx) {
+		writer := boil.DebugWriterFrom(ctx)
+		fmt.Fprintln(writer, cache.query)
+		fmt.Fprintln(writer, vals)
+	}
+	if len(cache.retMapping) != 0 {
+		err = exec.QueryRowContext(ctx, cache.query, vals...).Scan(returns...)
+		if errors.Is(err, sql.ErrNoRows) {
+			err = nil // Postgres doesn't return anything when there's no update
+		}
+	} else {
+		_, err = exec.ExecContext(ctx, cache.query, vals...)
+	}
+	if err != nil {
+		return errors.Wrap(err, "models: unable to upsert youtube_sync_accounts")
+	}
+
+	if !cached {
+		youtubeSyncAccountUpsertCacheMut.Lock()
+		youtubeSyncAccountUpsertCache[key] = cache
+		youtubeSyncAccountUpsertCacheMut.Unlock()
+	}
+
+	return o.doAfterUpsertHooks(ctx, exec)
+}
+
 // Delete deletes a single YoutubeSyncAccount record with an executor.
 // Delete will match against the primary key column to find the record to delete.
 func (o *YoutubeSyncAccount) Delete(ctx context.Context, exec boil.ContextExecutor) (int64, error) {
@@ -1129,7 +1259,7 @@ func (o *YoutubeSyncAccount) Delete(ctx context.Context, exec boil.ContextExecut
 	}
 
 	args := queries.ValuesFromMapping(reflect.Indirect(reflect.ValueOf(o)), youtubeSyncAccountPrimaryKeyMapping)
-	sql := "DELETE FROM \"youtube_sync_accounts\" WHERE \"id\"=?"
+	sql := "DELETE FROM \"youtube_sync_accounts\" WHERE \"id\"=$1"
 
 	if boil.IsDebug(ctx) {
 		writer := boil.DebugWriterFrom(ctx)
@@ -1195,7 +1325,7 @@ func (o YoutubeSyncAccountSlice) DeleteAll(ctx context.Context, exec boil.Contex
 	}
 
 	sql := "DELETE FROM \"youtube_sync_accounts\" WHERE " +
-		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 0, youtubeSyncAccountPrimaryKeyColumns, len(o))
+		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 1, youtubeSyncAccountPrimaryKeyColumns, len(o))
 
 	if boil.IsDebug(ctx) {
 		writer := boil.DebugWriterFrom(ctx)
@@ -1250,7 +1380,7 @@ func (o *YoutubeSyncAccountSlice) ReloadAll(ctx context.Context, exec boil.Conte
 	}
 
 	sql := "SELECT \"youtube_sync_accounts\".* FROM \"youtube_sync_accounts\" WHERE " +
-		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 0, youtubeSyncAccountPrimaryKeyColumns, len(*o))
+		strmangle.WhereClauseRepeated(string(dialect.LQ), string(dialect.RQ), 1, youtubeSyncAccountPrimaryKeyColumns, len(*o))
 
 	q := queries.Raw(sql, args...)
 
@@ -1267,7 +1397,7 @@ func (o *YoutubeSyncAccountSlice) ReloadAll(ctx context.Context, exec boil.Conte
 // YoutubeSyncAccountExists checks if the YoutubeSyncAccount row exists.
 func YoutubeSyncAccountExists(ctx context.Context, exec boil.ContextExecutor, iD string) (bool, error) {
 	var exists bool
-	sql := "select exists(select 1 from \"youtube_sync_accounts\" where \"id\"=? limit 1)"
+	sql := "select exists(select 1 from \"youtube_sync_accounts\" where \"id\"=$1 limit 1)"
 
 	if boil.IsDebug(ctx) {
 		writer := boil.DebugWriterFrom(ctx)
@@ -1287,127 +1417,4 @@ func YoutubeSyncAccountExists(ctx context.Context, exec boil.ContextExecutor, iD
 // Exists checks if the YoutubeSyncAccount row exists.
 func (o *YoutubeSyncAccount) Exists(ctx context.Context, exec boil.ContextExecutor) (bool, error) {
 	return YoutubeSyncAccountExists(ctx, exec, o.ID)
-}
-
-// Upsert attempts an insert using an executor, and does an update or ignore on conflict.
-// See boil.Columns documentation for how to properly use updateColumns and insertColumns.
-func (o *YoutubeSyncAccount) Upsert(ctx context.Context, exec boil.ContextExecutor, updateOnConflict bool, conflictColumns []string, updateColumns, insertColumns boil.Columns) error {
-	if o == nil {
-		return errors.New("models: no youtube_sync_accounts provided for upsert")
-	}
-	if !boil.TimestampsAreSkipped(ctx) {
-		currTime := time.Now().In(boil.GetLocation())
-
-		if o.CreatedAt.IsZero() {
-			o.CreatedAt = currTime
-		}
-		o.UpdatedAt = currTime
-	}
-
-	if err := o.doBeforeUpsertHooks(ctx, exec); err != nil {
-		return err
-	}
-
-	nzDefaults := queries.NonZeroDefaultSet(youtubeSyncAccountColumnsWithDefault, o)
-
-	// Build cache key in-line uglily - mysql vs psql problems
-	buf := strmangle.GetBuffer()
-	if updateOnConflict {
-		buf.WriteByte('t')
-	} else {
-		buf.WriteByte('f')
-	}
-	buf.WriteByte('.')
-	for _, c := range conflictColumns {
-		buf.WriteString(c)
-	}
-	buf.WriteByte('.')
-	buf.WriteString(strconv.Itoa(updateColumns.Kind))
-	for _, c := range updateColumns.Cols {
-		buf.WriteString(c)
-	}
-	buf.WriteByte('.')
-	buf.WriteString(strconv.Itoa(insertColumns.Kind))
-	for _, c := range insertColumns.Cols {
-		buf.WriteString(c)
-	}
-	buf.WriteByte('.')
-	for _, c := range nzDefaults {
-		buf.WriteString(c)
-	}
-	key := buf.String()
-	strmangle.PutBuffer(buf)
-
-	youtubeSyncAccountUpsertCacheMut.RLock()
-	cache, cached := youtubeSyncAccountUpsertCache[key]
-	youtubeSyncAccountUpsertCacheMut.RUnlock()
-
-	var err error
-
-	if !cached {
-		insert, ret := insertColumns.InsertColumnSet(
-			youtubeSyncAccountAllColumns,
-			youtubeSyncAccountColumnsWithDefault,
-			youtubeSyncAccountColumnsWithoutDefault,
-			nzDefaults,
-		)
-		update := updateColumns.UpdateColumnSet(
-			youtubeSyncAccountAllColumns,
-			youtubeSyncAccountPrimaryKeyColumns,
-		)
-
-		if updateOnConflict && len(update) == 0 {
-			return errors.New("models: unable to upsert youtube_sync_accounts, could not build update column list")
-		}
-
-		conflict := conflictColumns
-		if len(conflict) == 0 {
-			conflict = make([]string, len(youtubeSyncAccountPrimaryKeyColumns))
-			copy(conflict, youtubeSyncAccountPrimaryKeyColumns)
-		}
-		cache.query = buildUpsertQuerySQLite(dialect, "\"youtube_sync_accounts\"", updateOnConflict, ret, update, conflict, insert)
-
-		cache.valueMapping, err = queries.BindMapping(youtubeSyncAccountType, youtubeSyncAccountMapping, insert)
-		if err != nil {
-			return err
-		}
-		if len(ret) != 0 {
-			cache.retMapping, err = queries.BindMapping(youtubeSyncAccountType, youtubeSyncAccountMapping, ret)
-			if err != nil {
-				return err
-			}
-		}
-	}
-
-	value := reflect.Indirect(reflect.ValueOf(o))
-	vals := queries.ValuesFromMapping(value, cache.valueMapping)
-	var returns []interface{}
-	if len(cache.retMapping) != 0 {
-		returns = queries.PtrsFromMapping(value, cache.retMapping)
-	}
-
-	if boil.IsDebug(ctx) {
-		writer := boil.DebugWriterFrom(ctx)
-		fmt.Fprintln(writer, cache.query)
-		fmt.Fprintln(writer, vals)
-	}
-	if len(cache.retMapping) != 0 {
-		err = exec.QueryRowContext(ctx, cache.query, vals...).Scan(returns...)
-		if err == sql.ErrNoRows {
-			err = nil // Postgres doesn't return anything when there's no update
-		}
-	} else {
-		_, err = exec.ExecContext(ctx, cache.query, vals...)
-	}
-	if err != nil {
-		return errors.Wrap(err, "models: unable to upsert youtube_sync_accounts")
-	}
-
-	if !cached {
-		youtubeSyncAccountUpsertCacheMut.Lock()
-		youtubeSyncAccountUpsertCache[key] = cache
-		youtubeSyncAccountUpsertCacheMut.Unlock()
-	}
-
-	return o.doAfterUpsertHooks(ctx, exec)
 }
