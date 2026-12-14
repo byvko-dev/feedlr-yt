@@ -138,7 +138,15 @@
   function applyQuality(player, quality) {
     const level = levelIndex(player.levels, quality);
     if (level === player.manualLevel) return;
-    if (level < 0) player.loadLevel = -1;
+    if (level < 0 || (level === player.currentLevel && level === player.nextLevel)) {
+      player.loadLevel = level;
+      return;
+    }
+    // Loading the last fragment can race a deferred switch: once the VOD
+    // ends there is no next download to apply the requested level to.
+    const details = player.latestLevelDetails;
+    const atEnd = details && !details.live && player.mainForwardBufferInfo?.end >= details.edge - details.targetduration;
+    if (player.bufferedToEnd || atEnd) player.currentLevel = level;
     else player.nextLevel = level;
   }
 

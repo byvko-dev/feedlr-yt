@@ -33,6 +33,14 @@ test('manual quality selection fixes a level and Auto restores adaptive streamin
   assert.equal(hls.nextLevel, 0);
 });
 
+test('switching a fully buffered VOD replaces the old quality even without another download', () => {
+  const player = { levels: [{ height: 360 }, { height: 720 }], bufferedToEnd: true, currentLevel: 1, nextLevel: 1 };
+  applyQuality(player, '720');
+  assert.equal(player.loadLevel, 1);
+  applyQuality(player, '360');
+  assert.equal(player.currentLevel, 0);
+});
+
 test('only expiry or authentication HTTP failures justify an expiry retry', () => {
   for (const code of [401, 403, 500]) {
     assert.equal(expirationError({ type: 'networkError', response: { code } }, 10000, 1), code !== 500);
