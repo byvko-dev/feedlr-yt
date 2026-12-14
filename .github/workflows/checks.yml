@@ -31,6 +31,9 @@ jobs:
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.91.1
       - run: npm ci
       - run: npm --prefix web ci
       - run: npm --prefix web exec -- playwright install --with-deps chromium

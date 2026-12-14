@@ -33,9 +33,10 @@ Core functionality is complete and working reliably. Implemented in this reposit
 - Tailwind in watch mode
 
 Copy `.env.example` to `.env` and fill in the database paths and API credentials.
-Set `NATIVE_PLAYBACK_ENABLED="true"` to play videos natively. feedlr asks
-YouTube's player API for streams the way its visionOS app does and proxies them;
-it needs no other service.
+Set `NATIVE_PLAYBACK_ENABLED="true"` to play videos natively. feedlr resolves
+anonymous streams through `youtube-tv-core`'s public player API and proxies them;
+it needs no other service. Local builds run `scripts/build-youtube-tv-core.sh`,
+which requires Rust. Docker builds fetch and build the pinned core release.
 
 Run locally:
 

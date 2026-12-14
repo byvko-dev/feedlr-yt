@@ -1,42 +1,22 @@
 package playback
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
+
+	youtubeCore "github.com/cufee/feedlr-yt/internal/api/youtube/core"
 )
 
-// YouTube answers its visionOS app's player requests with direct stream URLs
-// that need no PO token, signature or n challenge, together with each
-// stream's DASH byte ranges. The visitor id must be one YouTube issued.
-const (
-	youtubeOrigin = "https://www.youtube.com"
-	visionOSAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
-)
-
-var visionOSClient = map[string]any{
-	"clientName": "VISIONOS", "clientVersion": "1.02", "deviceMake": "Apple", "deviceModel": "RealityDevice17,1",
-	"userAgent": visionOSAgent, "osName": "visionOS", "osVersion": "26.5.23O471",
-	"hl": "en", "gl": "US", "timeZone": "UTC", "utcOffsetMinutes": 0,
-}
-
-// visitor caches the visitor id YouTube issued, which serves many requests.
-type visitor struct {
-	mu      sync.Mutex
-	id      string
-	expires time.Time
-}
+// Media requests use the same client identity as the core's anonymous player response.
+const visionOSAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
 
 type range_ struct {
 	Start string `json:"start"`
@@ -84,72 +64,13 @@ type playerResponse struct {
 	} `json:"streamingData"`
 }
 
-// innertube posts a request to YouTube's internal API as the visionOS app.
-func (s *Service) innertube(ctx context.Context, endpoint, visitorID string, body map[string]any) ([]byte, error) {
-	client := map[string]any{}
-	for k, v := range visionOSClient {
-		client[k] = v
-	}
-	if visitorID != "" {
-		client["visitorData"] = visitorID
-	}
-	body["context"] = map[string]any{"client": client}
-	data, err := json.Marshal(body)
+func (s *Service) player(ctx context.Context, id string) (*playerResponse, error) {
+	data, err := youtubeCore.Player(ctx, id, s.coreBaseURL)
 	if err != nil {
-		return nil, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, youtubeOrigin+"/youtubei/v1/"+endpoint+"?prettyPrint=false", bytes.NewReader(data))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", visionOSAgent)
-	req.Header.Set("Origin", youtubeOrigin)
-	req.Header.Set("X-YouTube-Client-Name", "101")
-	req.Header.Set("X-YouTube-Client-Version", "1.02")
-	if visitorID != "" {
-		req.Header.Set("X-Goog-Visitor-Id", visitorID)
-	}
-	r, err := s.api.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer r.Body.Close()
-	if r.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("YouTube %s: HTTP %d", endpoint, r.StatusCode)
-	}
-	return io.ReadAll(io.LimitReader(r.Body, 8<<20))
-}
-
-func (s *Service) visitorID(ctx context.Context, fresh bool) (string, error) {
-	s.visitor.mu.Lock()
-	defer s.visitor.mu.Unlock()
-	if !fresh && s.visitor.id != "" && s.now().Before(s.visitor.expires) {
-		return s.visitor.id, nil
-	}
-	data, err := s.innertube(ctx, "visitor_id", "", map[string]any{})
-	if err != nil {
-		return "", err
-	}
-	var answer struct {
-		ResponseContext struct {
-			VisitorData string `json:"visitorData"`
-		} `json:"responseContext"`
-	}
-	if err := json.Unmarshal(data, &answer); err != nil || len(answer.ResponseContext.VisitorData) < 8 {
-		return "", errors.New("YouTube issued no visitor id")
-	}
-	s.visitor.id, s.visitor.expires = answer.ResponseContext.VisitorData, s.now().Add(time.Hour)
-	return s.visitor.id, nil
-}
-
-func (s *Service) player(ctx context.Context, id string, fresh bool) (*playerResponse, error) {
-	v, err := s.visitorID(ctx, fresh)
-	if err != nil {
-		return nil, err
-	}
-	data, err := s.innertube(ctx, "player", v, map[string]any{"videoId": id, "contentCheckOk": true, "racyCheckOk": true})
-	if err != nil {
+		var coreError *youtubeCore.Error
+		if errors.As(err, &coreError) && coreError.Code == "invalid_response" {
+			return nil, errors.Join(ErrInvalidManifest, err)
+		}
 		return nil, err
 	}
 	var p playerResponse
@@ -161,11 +82,7 @@ func (s *Service) player(ctx context.Context, id string, fresh bool) (*playerRes
 
 // extract asks YouTube for a video's streams and builds its DASH manifest.
 func (s *Service) extract(ctx context.Context, id string) (*resolved, error) {
-	p, err := s.player(ctx, id, false)
-	if err == nil && p.PlayabilityStatus.Status != "OK" {
-		// A refusal tied to one visitor id often clears with a fresh one.
-		p, err = s.player(ctx, id, true)
-	}
+	p, err := s.player(ctx, id)
 	if err != nil {
 		return nil, err
 	}

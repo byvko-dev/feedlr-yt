@@ -34,9 +34,10 @@ var (
 
 type Config struct {
 	ForceIframe bool
-	// HTTPClient reaches googlevideo; APIClient reaches YouTube's player API.
+	// HTTPClient reaches googlevideo.
 	HTTPClient *http.Client
-	APIClient  *http.Client
+	// CoreBaseURL overrides the player endpoint for loopback tests. Empty in production.
+	CoreBaseURL string
 	// Observe must be safe for concurrent calls; events and reasons are bounded.
 	Observe func(event, reason string)
 }
@@ -61,8 +62,7 @@ type session struct {
 }
 type Service struct {
 	config       Config
-	api          *http.Client
-	visitor      visitor
+	coreBaseURL  string
 	client       *http.Client
 	ctx          context.Context
 	cancel       context.CancelFunc
@@ -82,10 +82,7 @@ type Service struct {
 }
 
 func New(config Config) (*Service, error) {
-	s := &Service{config: config, api: config.APIClient, now: time.Now, sessions: map[string]*session{}, extracted: map[string]*resolved{}, resolving: map[string]int{}, media: map[string]int{}, extractions: make(chan struct{}, 8)}
-	if s.api == nil {
-		s.api = &http.Client{Timeout: 10 * time.Second}
-	}
+	s := &Service{config: config, coreBaseURL: config.CoreBaseURL, now: time.Now, sessions: map[string]*session{}, extracted: map[string]*resolved{}, resolving: map[string]int{}, media: map[string]int{}, extractions: make(chan struct{}, 8)}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	if config.HTTPClient != nil {
 		c := *config.HTTPClient

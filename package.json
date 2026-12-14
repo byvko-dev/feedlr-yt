@@ -17,7 +17,7 @@
     "check:scripts": "npm --prefix web exec -- biome check --config-path=web --error-on-warnings scripts package.json",
     "check:api": "npm --prefix web run api:check",
     "check:app": "npm --prefix web run lint && npm --prefix web run test && npm run build && npm --prefix web run test:production",
-    "check:go": "env -u DATABASE_PATH -u FEEDLR_INTEGRATION_TESTS go vet . ./internal/... && env -u DATABASE_PATH -u FEEDLR_INTEGRATION_TESTS go test -race . ./internal/... && env -u DATABASE_PATH -u FEEDLR_INTEGRATION_TESTS go build -trimpath -o tmp/feedlr-check . && env -u DATABASE_PATH -u FEEDLR_INTEGRATION_TESTS go build -tags dev -trimpath -o tmp/feedlr-dev-check .",
+    "check:go": "scripts/build-youtube-tv-core.sh && env -u DATABASE_PATH -u FEEDLR_INTEGRATION_TESTS go vet . ./internal/... && env -u DATABASE_PATH -u FEEDLR_INTEGRATION_TESTS go test -race . ./internal/... && env -u DATABASE_PATH -u FEEDLR_INTEGRATION_TESTS go build -trimpath -o tmp/feedlr-check . && env -u DATABASE_PATH -u FEEDLR_INTEGRATION_TESTS go build -tags dev -trimpath -o tmp/feedlr-dev-check .",
     "check:stories": "npm --prefix web run build-storybook && npm --prefix web run test:stories && npm --prefix web run test:visual",
     "test:auth": "env -u DATABASE_PATH -u FEEDLR_INTEGRATION_TESTS go test -tags browser_e2e ./internal/server/webapi -run TestBrowserPasskey -count=1 -timeout=120s"
   },

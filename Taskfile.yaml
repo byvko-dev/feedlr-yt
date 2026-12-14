@@ -10,6 +10,11 @@ vars:
     sh: git rev-parse --short HEAD || echo "unknown"
 
 tasks:
+  core:
+    desc: Build the released youtube-tv-core library used for playback
+    cmds:
+      - scripts/build-youtube-tv-core.sh
+
   dev:
     desc: Run Go hot reload and React hot updates; open the Go URL
     cmds:
@@ -17,6 +22,7 @@ tasks:
 
   dev:go:
     desc: Run Go hot reload with React served by a separate Vite process
+    deps: [core]
     env:
       FEEDLR_VITE_URL: '{{.FEEDLR_VITE_URL | default "http://127.0.0.1:5173"}}'
     cmds:
@@ -29,6 +35,7 @@ tasks:
 
   test:
     desc: Run player runtime, frontend unit, and isolated Go tests
+    deps: [core]
     cmds:
       - npm test
       - env -u DATABASE_PATH -u FEEDLR_INTEGRATION_TESTS go test . ./internal/...
@@ -78,6 +85,7 @@ tasks:
 
   build:fast:
     desc: Build the application from existing generated Go and frontend assets
+    deps: [core]
     env:
       BUILD_MODE: true
     cmds:

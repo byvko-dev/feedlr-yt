@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +29,7 @@ const testHost = "rr1---sn-test.googlevideo.com"
 // whose ftyp and moov end at byte 99 and whose sidx spans bytes 100-200.
 type fakeYouTube struct {
 	server       *httptest.Server
+	coreServer   *httptest.Server
 	client       *http.Client
 	extractions  atomic.Int64
 	probes       atomic.Int64
@@ -55,7 +57,7 @@ func newFake(t *testing.T) *fakeYouTube {
 	t.Helper()
 	f := &fakeYouTube{disconnected: make(chan struct{}, 16)}
 	media := mp4Head()
-	f.server = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/youtubei/") {
 			f.player(w, r)
 			return
@@ -98,10 +100,13 @@ func newFake(t *testing.T) *fakeYouTube {
 			return
 		}
 		_, _ = w.Write(media[first : last+1])
-	}))
+	})
+	f.server = httptest.NewUnstartedServer(handler)
 	f.server.Config.ErrorLog = log.New(io.Discard, "", 0)
 	f.server.StartTLS()
 	t.Cleanup(f.server.Close)
+	f.coreServer = httptest.NewServer(handler)
+	t.Cleanup(f.coreServer.Close)
 	transport := f.server.Client().Transport.(*http.Transport).Clone()
 	transport.TLSClientConfig = &tls.Config{RootCAs: transport.TLSClientConfig.RootCAs, ServerName: "example.com"}
 	transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
@@ -117,7 +122,7 @@ func mediaFixtureURL(exp int64, mime, id string) string {
 
 // player answers YouTube's player API for a video with one audio and one video stream.
 func (f *fakeYouTube) player(w http.ResponseWriter, r *http.Request) {
-	if r.Host != "www.youtube.com" || r.Header.Get("User-Agent") != visionOSAgent {
+	if r.Header.Get("User-Agent") != visionOSAgent {
 		http.NotFound(w, r)
 		return
 	}
@@ -183,7 +188,7 @@ func fixtureManifest(exp int64) string {
 }
 func newService(t *testing.T, f *fakeYouTube) *Service {
 	t.Helper()
-	s, err := New(Config{HTTPClient: f.client, APIClient: f.client})
+	s, err := New(Config{HTTPClient: f.client, CoreBaseURL: f.coreServer.URL})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -434,8 +439,13 @@ func TestExpiredExtractionAndBypass(t *testing.T) {
 }
 
 func TestResolverHonorsCallerDeadline(t *testing.T) {
-	stall := &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) { <-r.Context().Done(); return nil, r.Context().Err() })}
-	s, err := New(Config{APIClient: stall, HTTPClient: stall})
+	release := make(chan struct{})
+	stall := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-release }))
+	defer func() {
+		close(release)
+		stall.Close()
+	}()
+	s, err := New(Config{CoreBaseURL: stall.URL})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -448,6 +458,28 @@ func TestResolverHonorsCallerDeadline(t *testing.T) {
 	}
 	if time.Since(start) > time.Second {
 		t.Fatal("caller deadline ignored")
+	}
+}
+
+func TestLiveAnonymousPlayback(t *testing.T) {
+	if os.Getenv("FEEDLR_LIVE_TESTS") == "" {
+		t.Skip("set FEEDLR_LIVE_TESTS to resolve public videos through the real service")
+	}
+	s, err := New(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, videoID := range []string{"9cNmUNHSBac", "ZOfbixoufTU", "aqz-KE-bpKQ"} {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		resolved, err := s.extract(ctx, videoID)
+		cancel()
+		if err != nil {
+			t.Fatalf("%s: %v", videoID, err)
+		}
+		if resolved == nil || len(resolved.Resources) == 0 {
+			t.Fatalf("%s: no playable resources", videoID)
+		}
 	}
 }
 
