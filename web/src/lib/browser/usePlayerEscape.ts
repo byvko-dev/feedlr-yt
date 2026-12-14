@@ -7,8 +7,6 @@ const overlays = [
   '[role="listbox"]',
   "dialog[open]",
   "[popover]",
-  ".shaka-overflow-menu:not(.shaka-hidden)",
-  ".shaka-settings-menu:not(.shaka-hidden)",
 ].join(",");
 
 function overlayIsVisible(element: HTMLElement) {

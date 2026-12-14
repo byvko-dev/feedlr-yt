@@ -23,10 +23,6 @@
   }
   const qualityNames = { 1440: "2K", 2160: "4K", 2880: "5K", 4320: "8K", 8640: "16K" };
   function qualityLabel(height) { return qualityNames[height] || `${height}p`; }
-  function qualityFromLabel(label) {
-    const named = Object.entries(qualityNames).find(([, name]) => name === label);
-    return named ? named[0] : /^\d+p$/.test(label) ? label.slice(0, -1) : null;
-  }
   function initialVolume(saved, server) {
     // Older progress requests omitted volume and left a zero database default.
     // New pages start audibly; in-page switches preserve their exact snapshot.
@@ -63,8 +59,6 @@
     }).sort((a, b) => a.start - b.start);
     const normal = ordered.map((chapter, i) => ({ ...chapter, end: Math.min(chapter.end, ordered[i + 1]?.start ?? duration) })).filter((chapter) => chapter.end > chapter.start);
     const sponsors = normalizeSponsors(segments, duration);
-    // Shaka extends the last chapter's hover label to the media end. Supply
-    // ordinary content in gaps so a final sponsor never labels the whole tail.
     const content = sponsors.length ? { title: "Video" } : null;
     const points = [...new Set([...normal, ...sponsors].flatMap((range) => [range.start, range.end]).concat(content ? [0, duration] : []))].sort((a, b) => a - b);
     const result = [];
@@ -85,148 +79,6 @@
     const hours = Math.floor(value / 3600), minutes = Math.floor(value / 60) % 60;
     return `${hours ? `${hours}:${String(minutes).padStart(2, "0")}` : minutes}:${String(value % 60).padStart(2, "0")}`;
   }
-  function cueTime(seconds) {
-    const ms = Math.max(0, Math.round(seconds * 1000));
-    return `${String(Math.floor(ms / 3600000)).padStart(2, "0")}:${String(Math.floor(ms / 60000) % 60).padStart(2, "0")}:${String(Math.floor(ms / 1000) % 60).padStart(2, "0")}.${String(ms % 1000).padStart(3, "0")}`;
-  }
-  const cueText = (text) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/[\r\n]+/g, " ");
-  function chapterVTT(items) {
-    return "WEBVTT\n\n" + items.filter((item) => Math.round(item.end * 1000) > Math.round(item.start * 1000)).map((item) => `${cueTime(item.start)} --> ${cueTime(item.end)}\n${cueText(item.title)}\n\n`).join("");
-  }
-  function thumbnailVTT(items, chapters, videoID, origin) {
-    // Images follow the original chapters independently of sponsor labels.
-    // This covers sponsor ranges and switches images at the actual chapter
-    // boundary, while reusing the same cached URL in menus and scrub previews.
-    const previews = blendTimeline(chapters, [], Math.max(0, ...items.map((item) => item.end)));
-    const sources = new Map();
-    return "WEBVTT\n\n" + previews.flatMap((item) => {
-      const images = chapters[item.chapterIndex]?.thumbnails;
-      if (!Array.isArray(images) || Math.round(item.end * 1000) <= Math.round(item.start * 1000)) return [];
-      // Match the proxy's image choice. Reuse one browser cache entry when
-      // different chapter frames occupy the same storyboard sheet.
-      const image = images.reduce((best, candidate) => !best || candidate.width > best.width ? candidate : best, null);
-      if (!image?.url) return [];
-      if (!sources.has(image.url)) sources.set(image.url, item.chapterIndex);
-      const crop = image.sprite || { x: 0, y: 0, width: image.width, height: image.height };
-      const rectangle = [crop.x, crop.y, crop.width, crop.height].every(Number.isInteger)
-        && crop.x >= 0 && crop.y >= 0 && crop.width > 0 && crop.height > 0
-        ? `#xywh=${crop.x},${crop.y},${crop.width},${crop.height}` : "";
-      return [`${cueTime(item.start)} --> ${cueTime(item.end)}\n${origin}/api/videos/${encodeURIComponent(videoID)}/chapters/${sources.get(image.url)}/thumbnail?v=3${rectangle}\n\n`];
-    }).join("");
-  }
-  function storyboardVTT(storyboard, duration, videoID, origin) {
-    const empty = "WEBVTT\n\n";
-    if (!storyboard || !Number.isFinite(duration) || duration <= 0) return empty;
-    const { interval, count, width, height, columns, rows, sheets } = storyboard;
-    if (!Number.isFinite(storyboard.duration) || storyboard.duration <= 0 || !Number.isFinite(interval) || interval <= 0 ||
-        ![count, width, height, columns, rows].every(Number.isInteger) || count < 1 || count > 100000 ||
-        width < 1 || width > 2048 || height < 1 || height > 2048 || columns < 1 || columns > 100 || rows < 1 || rows > 100 ||
-        width * columns > 16384 || height * rows > 16384 || width * columns * height * rows > 32 * 1024 * 1024 ||
-        !Array.isArray(sheets) || !sheets.length) return empty;
-    const end = Math.min(duration, storyboard.duration);
-    const capacity = columns * rows;
-    const frames = Math.min(count, sheets.length * capacity, Math.ceil(end / interval));
-    const cues = [];
-    for (let frame = 0; frame < frames; frame++) {
-      const start = frame * interval;
-      const stop = frame === frames - 1 ? end : Math.min((frame + 1) * interval, end);
-      if (Math.round(stop * 1000) <= Math.round(start * 1000)) continue;
-      const sheet = Math.floor(frame / capacity), cell = frame % capacity;
-      const x = cell % columns * width, y = Math.floor(cell / columns) * height;
-      // Sheet URLs stay behind the authenticated proxy; cells share a cache
-      // entry while native Shaka previews select the frame at the scrub time.
-      cues.push(`${cueTime(start)} --> ${cueTime(stop)}\n${origin}/api/videos/${encodeURIComponent(videoID)}/storyboards/${sheet}/thumbnail#xywh=${x},${y},${width},${height}\n\n`);
-    }
-    return empty + cues.join("");
-  }
-
-  class NativeTimeline {
-    constructor(box, video, controls, signal) {
-      this.box = box;
-      this.video = video;
-      this.controls = controls;
-      this.items = [];
-      this.trackReady = false;
-      this.markers = document.createElement("div");
-      this.markers.className = "feedlr-sponsor-markers";
-      this.markers.setAttribute("aria-hidden", "true");
-      this.button = document.createElement("button");
-      this.button.type = "button";
-      this.button.className = "feedlr-current-chapter shaka-no-propagation";
-      this.button.hidden = true;
-      this.button.setAttribute("aria-label", "Show chapters");
-      this.button.addEventListener("click", (event) => {
-        event.stopPropagation();
-        const menu = box.querySelector(".shaka-chapters");
-        const wasOpen = menu && !menu.classList.contains("shaka-hidden") && !box.querySelector(".shaka-overflow-menu")?.classList.contains("shaka-hidden");
-        controls.hideSettingsMenus();
-        if (!wasOpen) {
-          box.querySelector(".shaka-overflow-menu-button")?.click();
-          box.querySelector(".shaka-chapter-button")?.click();
-        }
-      }, { signal });
-      for (const event of ["timeupdate", "seeking", "seeked"]) video.addEventListener(event, () => this.update(), { signal });
-      video.addEventListener("durationchange", () => this.setData(this.chapters, this.segments), { signal });
-      controls.addEventListener("chaptersupdated", () => { this.trackReady = controls.getChapters().length > 0; this.mount(); this.paint(); this.update(); }, { signal });
-      // Thumbnail-track installation can recreate chapter menu rows.
-      controls.getLocalPlayer().addEventListener("trackschanged", () => {
-        Promise.resolve().then(() => { if (!signal.aborted) { this.paint(); this.update(); } });
-      }, { signal });
-      // Shaka recreates controls when their configuration changes.
-      controls.addEventListener("uiupdated", () => { this.mount(); this.paint(); }, { signal });
-      this.mount();
-    }
-    mount() {
-      const bar = this.box.querySelector(".shaka-seek-bar-container");
-      if (bar) bar.insertBefore(this.markers, bar.querySelector(".shaka-chapter-markers"));
-      const panel = this.box.querySelector(".shaka-controls-button-panel");
-      if (panel) panel.insertBefore(this.button, panel.querySelector(".shaka-spacer"));
-    }
-    setData(chapters, segments) {
-      this.chapters = chapters;
-      this.segments = segments;
-      this.items = blendTimeline(chapters, segments, this.video.duration);
-      this.paint();
-      this.update();
-    }
-    paint() {
-      this.markers.replaceChildren();
-      for (const item of this.items.filter((item) => item.sponsor)) {
-        const marker = document.createElement("span");
-        const start = item.start / this.video.duration, end = item.end / this.video.duration;
-        // Native chapter seams use the thumb's center along its travel range.
-        marker.style.left = start === 0 ? "0" : `calc(${start * 100}% + var(--shaka-thumb-size, 12px) * ${0.5 - start})`;
-        marker.style.right = end === 1 ? "0" : `calc(${(1 - end) * 100}% + var(--shaka-thumb-size, 12px) * ${end - 0.5})`;
-        this.markers.append(marker);
-      }
-      const buttons = this.box.querySelectorAll(".shaka-chapter-item");
-      buttons.forEach((button, i) => {
-        button.dataset.sponsor = String(this.items[i]?.sponsor === true);
-        button.dataset.time = formatTimelineTime(this.items[i]?.start);
-      });
-    }
-    update() {
-      const time = this.video.currentTime;
-      const item = this.items.find((range) => range.start <= time && time < range.end);
-      this.button.hidden = !item;
-      this.button.disabled = !this.trackReady;
-      if (!item) { this.paintMenuSelection(null); return; }
-      this.button.textContent = `${item.title} ›`;
-      this.button.dataset.sponsor = String(item.sponsor);
-      this.button.title = `${item.title} · ${formatTimelineTime(item.start)}–${formatTimelineTime(item.end)}${item.sponsor ? " · Automatically skipped" : ""}`;
-      this.button.setAttribute("aria-label", `${item.title}. Show chapters`);
-      this.paintMenuSelection(item);
-    }
-    paintMenuSelection(active) {
-      this.box.querySelectorAll(".shaka-chapter-item").forEach((button, i) => {
-        button.dataset.sponsor = String(this.items[i]?.sponsor === true);
-        button.dataset.time = formatTimelineTime(this.items[i]?.start);
-        if (this.items[i] === active) button.setAttribute("aria-current", "true");
-        else button.removeAttribute("aria-current");
-      });
-    }
-    destroy() { this.markers.remove(); this.button.remove(); }
-  }
   function usableResolution(result, now = Date.now()) {
     if (result.mode !== "native") return false;
     try {
@@ -236,10 +88,10 @@
   }
   const retryableResolutionReasons = ["busy", "resolution_timeout", "health_unavailable"];
   function expirationError(error, expiresAt, now = Date.now()) {
-    return now >= expiresAt || (error?.category === 1 && (error.data || []).some((value) => [401, 403, 404, 410].includes(value)));
+    return now >= expiresAt || [401, 403, 404, 410].includes(error?.response?.code);
   }
 
-  // Iframe commands and Shaka's initial seek are asynchronous. Keep each
+  // Iframe commands and the initial HLS seek are asynchronous. Keep each
   // restored value until the adapter acknowledges it, rather than saving the
   // temporary zero/default state emitted during initialization.
   function restoredState(actual, pending, seeking = false) {
@@ -276,67 +128,26 @@
     }
   }
 
+  function levelIndex(levels, quality) {
+    if (quality === "auto" || quality === "audio") return -1;
+    const heights = levels.map(qualityHeight).filter(Boolean);
+    const below = heights.filter(height => height <= Number(quality));
+    const target = below.length ? Math.max(...below) : Math.min(...heights);
+    return levels.findLastIndex(level => qualityHeight(level) === target);
+  }
   function applyQuality(player, quality) {
-    // Clear both kinds of restrictions when returning to Auto, including any
-    // previous manual selection or defaults supplied by a UI integration.
-    const unrestricted = { minWidth: 0, maxWidth: Infinity, minHeight: 0, maxHeight: Infinity, minPixels: 0, maxPixels: Infinity, minBandwidth: 0, maxBandwidth: Infinity, minFrameRate: 0, maxFrameRate: Infinity };
-    if (quality === "auto") {
-      player.configure({ abr: { enabled: true, restrictions: unrestricted }, restrictions: unrestricted });
-      return "auto";
-    }
-    const variants = player.getVideoTracks ? player.getVideoTracks() : player.getVariantTracks();
-    const heights = variants.map(qualityHeight).filter((height) => height > 0);
-    const below = heights.filter((height) => height <= Number(quality));
-    // If every track exceeds the preference, the smallest is the only playable fallback.
-    const height = below.length ? Math.max(...below) : Math.min(...heights);
-    const tracks = variants.filter((track) => qualityHeight(track) === height);
-    const active = tracks.find((track) => track.active);
-    const track = active || tracks.sort((a, b) => finite(b.bandwidth) - finite(a.bandwidth))[0];
-    if (!track) return applyQuality(player, "auto");
-    player.configure({ abr: { enabled: false } });
-    if (player.selectVideoTrack) player.selectVideoTrack(track, true, 2);
-    else player.selectVariantTrack(track, true, 2);
-    return String(height);
+    const level = levelIndex(player.levels, quality);
+    if (level === player.manualLevel) return;
+    if (level < 0) player.loadLevel = -1;
+    else player.nextLevel = level;
   }
 
-  // The manifest marks original audio with the DASH role "main", independently
-  // of its language or YouTube's default track. Keep stereo as a preference,
-  // but never let a stereo dub beat an original with a different channel count.
-  const originalAudioPreferences = [{ role: "main", channelCount: 2 }, { role: "main" }];
-  function audioPreference(track) {
-    if (!track) return null;
-    return {
-      language: track.language,
-      role: ["main", "dub", "description", "enhanced-audio-intelligibility", "alternate"].find((role) => track.roles?.includes(role)) || "",
-      label: track.label || "", channelCount: track.channelsCount || 0, codec: track.codecs || "", spatialAudio: track.spatialAudio,
-    };
-  }
-  function selectInitialAudio(player, preference) {
-    const tracks = player.getAudioTracks();
-    const isOriginal = (track) => track.roles?.includes("main") && !track.roles.some((role) => ["dub", "description", "alternate"].includes(role));
-    const matches = (track) => (!preference.language || track.language === preference.language) &&
-      (!preference.role || track.roles?.includes(preference.role)) &&
-      (preference.role !== "main" || isOriginal(track)) &&
-      (!preference.label || track.label === preference.label) &&
-      (!preference.channelCount || track.channelsCount === preference.channelCount) &&
-      (!preference.codec || track.codecs === preference.codec) &&
-      (preference.spatialAudio === undefined || track.spatialAudio === preference.spatialAudio);
-    let candidates = preference ? tracks.filter(matches) : [];
-    if (!candidates.length) {
-      const originals = tracks.filter(isOriginal);
-      // A processed version may be retained for a different codec. Prefer the
-      // regular original among the browser's playable choices, even if Shaka
-      // initially preferred a stereo processed track over a surround original.
-      const regular = originals.filter((track) => !track.roles.includes("enhanced-audio-intelligibility"));
-      candidates = regular.length ? regular : originals;
-    }
-    // Ordinary single-track manifests omit roles entirely.
-    // Missing original metadata in a multilingual/alternate manifest is unsafe
-    // to guess from track order, labels, or the viewer's language.
-    if (!candidates.length && tracks.every((track) => !track.roles?.length) && new Set(tracks.map((track) => JSON.stringify([track.language, track.label || ""]))).size <= 1) candidates = tracks;
-    const track = candidates.find((track) => track.active) || candidates[0];
-    if (!track) throw new Error("unsupported_audio");
-    if (!track.active) player.selectAudioTrack(track);
+  function playbackWindow(video, hls, live) {
+    const details = hls?.latestLevelDetails;
+    if (live && details?.live) return [details.fragmentStart, details.edge];
+    const ranges = video.seekable;
+    if (live && ranges?.length) return [ranges.start(0), ranges.end(ranges.length - 1)];
+    return [0, finite(video.duration, Infinity)];
   }
 
   const scripts = new Map();
@@ -373,14 +184,12 @@
     styles.set(src, promise);
     return promise;
   }
-  async function loadShaka(assetURLs = {}) {
+  async function loadHLS(assetURLs = {}) {
     await Promise.all([
       loadStyle(assetURLs.playerStyle || "/assets/css/player.css", "feedlr-player"),
-      loadStyle(assetURLs.shakaStyle || "/assets/vendor/controls.css", "feedlr-shaka"),
-      ...(global.shaka?.ui ? [] : [loadScript(assetURLs.shakaScript || "/assets/vendor/shaka-player.ui.js")]),
+      global.Hls || loadScript(assetURLs.hlsScript || "/assets/vendor/hls.min.js"),
+      global.FeedlrControls || loadScript(assetURLs.controlsScript || "/assets/js/feedlr-controls.js"),
     ]);
-    global.shaka.polyfill.installAll();
-    if (!global.shaka.Player.isBrowserSupported()) throw new Error("unsupported_browser");
   }
   let youtubeReady;
   function loadYouTube() {
@@ -396,45 +205,6 @@
       loadScript("https://www.youtube.com/iframe_api").catch((error) => { global.clearTimeout(timeout); reject(error); });
     }).catch((error) => { youtubeReady = null; throw error; });
     return youtubeReady;
-  }
-
-  const iframeMenuActions = new WeakMap();
-  let iframeMenuRegistered = false;
-  function registerIframeMenu() {
-    if (iframeMenuRegistered) return;
-    class YouTubeMenuButton extends global.shaka.ui.Element {
-      constructor(parent, controls) {
-        super(parent, controls);
-        this.button = document.createElement("button");
-        this.button.type = "button";
-        this.button.className = "feedlr-youtube-menu-button";
-        this.button.setAttribute("aria-label", "Use YouTube player");
-        this.button.setAttribute("role", "menuitem");
-        const icon = document.getElementById("feedlr-iframe-menu-icon")?.content.cloneNode(true);
-        if (icon) this.button.append(icon);
-        const label = document.createElement("span");
-        label.className = "shaka-overflow-button-label shaka-overflow-menu-only shaka-simple-overflow-button-label-inline";
-        label.textContent = "Use YouTube player";
-        this.button.append(label);
-        parent.append(this.button);
-        this.eventManager.listen(this.button, "click", () => {
-          controls.hideSettingsMenus();
-          iframeMenuActions.get(controls.getLocalPlayer())?.();
-        });
-        this.checkAvailability();
-      }
-      checkAvailability() {
-        this.button.classList.toggle("shaka-hidden", this.isSubMenuOpened);
-      }
-      release() {
-        this.button.remove();
-        super.release();
-      }
-    }
-    global.shaka.ui.OverflowMenu.registerElement("feedlr_youtube", {
-      create: (parent, controls) => new YouTubeMenuButton(parent, controls),
-    }, false);
-    iframeMenuRegistered = true;
   }
 
   class Controller {
@@ -486,8 +256,7 @@
       this.state = { position: finite(options.progress), playing: true, volume: this.deviceVolume ? 100 : initialVolume(savedVolume, options.volume), muted: false, rate: 1 };
       this.listen(options.externalUI ? null : document.getElementById("close-button"), "click", () => this.cleanup());
       this.listen(this.tvButton, "click", () => this.sendToTV());
-      // Own arrow seeks before Shaka's container/window shortcuts run. Its
-      // handler does not honor defaultPrevented or our pending seek position.
+      // Keep repeated seeks relative to the most recent requested position.
       this.listen(document, "keydown", (event) => {
         if (["ArrowLeft", "ArrowRight"].includes(event.key)) this.hotkey(event);
       }, true);
@@ -542,18 +311,6 @@
       await this.chapterRequest;
       if (!current() || this.adapter !== adapter) return;
       adapter.timeline?.setData(this.chapters, this.options.segments);
-      const items = blendTimeline(this.chapters, this.options.segments, adapter.video.duration);
-      const uri = (vtt) => `data:text/vtt;charset=utf-8,${encodeURIComponent(vtt)}`;
-      if (items.length && adapter.player.addChaptersTrack) {
-        try { await adapter.player.addChaptersTrack(uri(chapterVTT(items)), "und", "text/vtt"); }
-        catch (_) { /* Chapter labels are optional, independently of previews. */ }
-      }
-      if (!current() || this.adapter !== adapter) return;
-      try {
-        const storyboard = storyboardVTT(this.storyboard, adapter.video.duration, this.options.video, global.location.origin);
-        const thumbnails = storyboard !== "WEBVTT\n\n" ? storyboard : thumbnailVTT(items, this.chapters, this.options.video, global.location.origin);
-        if (thumbnails !== "WEBVTT\n\n" && adapter.player.addThumbnailsTrack) await adapter.player.addThumbnailsTrack(uri(thumbnails), "text/vtt");
-      } catch (_) { /* Optional tracks must never interrupt playback. */ }
     }
     updateTVButton() {
       this.publish();
@@ -686,7 +443,9 @@
     }
     async resolve(mode, signal) {
       const response = await fetch(`/api/videos/${encodeURIComponent(this.options.video)}/playback`, {
-        method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode, audioOnly: this.quality === "audio" }), signal,
+        method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode, audioOnly: this.quality === "audio",
+          audioLanguage: this.audioPreference?.lang, audioName: this.audioPreference?.name }), signal,
       });
       if (!response.ok) throw new Error("resolution_failed");
       return response.json();
@@ -694,17 +453,7 @@
     async destroyAdapter() {
       // Detach listeners before pause/destroy: teardown must never save a zero.
       this.playerAbort?.abort();
-      this.playerCleanup?.();
-      this.playerCleanup = null;
       const adapter = this.adapter;
-      if (this.ready && adapter?.player) {
-        // Shaka's language menu changes preferredAudio on an explicit choice.
-        // Do not turn an automatically selected, unmarked legacy track into a
-        // language preference that could outrank original audio on renewal.
-        const configured = adapter.player.getConfiguration().preferredAudio[0];
-        this.audioPreference = configured.role === "main" && !configured.language && !configured.label ? null :
-          audioPreference(adapter.player.getAudioTracks().find((track) => track.active));
-      }
       this.adapter = null;
       this.ready = false;
       const previous = this.teardown || Promise.resolve();
@@ -773,6 +522,8 @@
       try {
         if (this.mode === "native") {
           this.audioOnly = resolution.audioOnly === true;
+          this.audioTracks = resolution.audioTracks ?? [];
+          this.selectedAudio = resolution.selectedAudio;
           if (Array.isArray(resolution.qualities)) {
             this.availableQualities = [...new Set(resolution.qualities.map(qualityHeight).filter((height) => height > 0))].sort((a, b) => b - a);
           }
@@ -808,7 +559,7 @@
     }
 
     async createNative(resolution, current) {
-      await loadShaka(this.options.assetURLs);
+      await loadHLS(this.options.assetURLs);
       if (!current()) return;
       const box = document.createElement("div");
       box.style.cssText = "position:absolute;inset:0;background:#000";
@@ -816,8 +567,7 @@
       video.style.cssText = "width:100%;height:100%;object-fit:contain";
       video.playsInline = true;
       video.controls = false;
-      // Check Shaka's playable audio choices before allowing autoplay. A role
-      // preference alone falls back to a dub if the original is unsupported.
+      // Restore the user's track and time before starting playback.
       video.autoplay = false;
       video.volume = this.state.volume / 100;
       video.muted = this.state.muted;
@@ -841,185 +591,99 @@
         box.append(waveform);
       }
       this.root.append(box);
-      const player = new global.shaka.Player();
-      let destroyed = false;
-      let timeline;
-      registerIframeMenu();
-      iframeMenuActions.set(player, () => {
-        if (current() && !destroyed && this.ready && !this.switching) {
-          this.switchPlayer("iframe", this.snapshot(), "manual_switch");
-        }
-      });
-      const ui = new global.shaka.ui.Overlay(player, box, video);
-      ui.configure({
-        topControlPanelElements: [],
-        overflowMenuButtons: ["chapter", "quality", "language", "playback_rate", "picture_in_picture", "feedlr_youtube"],
-        seekBarColors: { chapters: "rgba(0, 0, 0, 0.85)" },
-        trackLabelFormat: global.shaka.ui.Overlay.TrackLabelFormat.LABEL_OR_LANGUAGE,
-        controlPanelElements: [...(this.deviceVolume ? [] : ["play_pause"]), "time_and_duration", "spacer", ...(this.deviceVolume ? [] : ["mute", "volume"]), "overflow_menu", "fullscreen"],
-        alwaysShowVolumeBar: true,
-        singleClickForPlayAndPause: !this.deviceVolume,
-        doubleClickForFullscreen: !this.deviceVolume,
-        seekOnTaps: this.deviceVolume,
-        tapSeekDistance: 10,
-        enableFullscreenOnRotation: false,
-        bigButtons: this.deviceVolume ? ["play_pause_buffering"] : [],
-        qualityMarks: { 720: "", 1080: "", 1440: "", 2160: "", 4320: "" },
-        customTrackLabel: (...args) => {
-          const [label, track, type] = args;
-          return type === "video" && track.height ? qualityLabel(qualityHeight(track)) : label;
-        },
-      });
-      ui.setEnabled(true);
+      const { Hls } = global;
+      // The default byte budget can pull ten minutes of low-bitrate audio ahead of a seek.
+      const player = Hls.isSupported() ? new Hls({ autoStartLoad: false, maxMaxBufferLength: 45, backBufferLength: 60 }) : null;
+      if (!player && !video.canPlayType("application/vnd.apple.mpegurl")) throw new Error("unsupported_browser");
       this.playerAbort = new AbortController();
-      const signal = this.playerAbort.signal;
-      const listen = (event, callback) => video.addEventListener(event, callback, { signal });
+      const { signal } = this.playerAbort;
+      const on = (name, handler) => video.addEventListener(name, handler, { signal });
+      this.live = Boolean(resolution.isLive);
       const pending = { ...this.state };
+      if (this.live) delete pending.position;
+      const timeline = global.FeedlrControls.mount(this, box, video, player, signal);
       this.adapter = {
-        video, player, waveform,
-        snapshot: () => restoredState({ position: video.currentTime, playing: !video.paused && !video.ended, volume: video.volume * 100, muted: video.muted, rate: player.getPlaybackRate?.() || this.state.rate }, pending, video.seeking),
-        play: () => { pending.playing = true; return this.playNative(video, pending); }, pause: () => { pending.playing = false; video.pause(); },
-        seek: (time) => { pending.position = clamp(time, 0, Number.isFinite(video.duration) ? video.duration : Infinity); video.currentTime = pending.position; },
-        volume: (value) => { pending.volume = this.deviceVolume ? 100 : clamp(value, 0, 100); video.volume = pending.volume / 100; },
-        destroy: async () => {
-          destroyed = true;
-          iframeMenuActions.delete(player);
-          timeline?.destroy();
+        video, player, waveform, timeline,
+        snapshot: () => restoredState({ position: video.currentTime, playing: !video.paused && !video.ended, volume: video.volume * 100, muted: video.muted, rate: video.playbackRate }, pending, video.seeking),
+        play: () => { pending.playing = true; return this.playNative(video, pending); },
+        pause: () => { pending.playing = false; video.pause(); },
+        seek: time => {
+          pending.position = clamp(time, ...playbackWindow(video, player, this.live));
+          video.currentTime = pending.position;
+        },
+        volume: value => { pending.volume = this.deviceVolume ? 100 : clamp(value, 0, 100); video.volume = pending.volume / 100; },
+        destroy: () => {
+          timeline.destroy();
           video.pause();
-          // Overlay.destroy owns and destroys its Shaka Player as well.
-          await ui.destroy();
+          player?.destroy();
           video.removeAttribute("src");
           video.load();
         },
       };
-      const onError = (event) => {
-        if (current() && !destroyed && event.detail?.severity === 2) this.nativeError(event.detail);
-      };
-      player.addEventListener("error", onError);
-      const controls = ui.getControls();
-      const renderQualityMenu = () => {
-        const menu = box.querySelector(".shaka-resolutions");
-        if (!menu || !current() || destroyed) return;
-        for (const button of menu.querySelectorAll("[data-feedlr-quality]")) button.remove();
-        if (this.audioOnly) {
-          // Shaka's default audio quality entries are bitrates. This menu keeps
-          // the same video choices so listening can switch back to watching.
-          for (const button of menu.querySelectorAll(".explicit-resolution, .shaka-enable-abr-button")) button.remove();
-        } else {
-          const seen = new Map();
-          for (const button of menu.querySelectorAll(".explicit-resolution")) {
-            const label = button.querySelector("span")?.textContent;
-            const previous = seen.get(label);
-            if (previous && button.getAttribute("aria-checked") !== "true") button.remove();
-            else { previous?.remove(); seen.set(label, button); }
-          }
-          const active = player.getVariantTracks().find((track) => track.active);
-          if (active?.height) {
-            for (const label of box.querySelectorAll(".shaka-current-auto-quality")) label.textContent = qualityLabel(qualityHeight(active));
-          }
-        }
-        const addChoice = (value, label, selected = false) => {
-          const button = document.createElement("button");
-          button.type = "button";
-          button.dataset.feedlrQuality = value;
-          button.setAttribute("role", "menuitemradio");
-          button.setAttribute("aria-checked", String(selected));
-          const text = document.createElement("span");
-          text.textContent = label;
-          button.append(text);
-          if (selected) {
-            const check = document.createElement("span");
-            check.textContent = "✓";
-            check.setAttribute("aria-hidden", "true");
-            button.append(check);
-          }
-          menu.append(button);
+      on("play", () => { pending.playing = true; this.state.playing = true; this.tvHandedOff = false; this.blocked = false; this.checkRenewal(); this.publish(); });
+      on("pause", () => { if (this.ready) { pending.playing = false; this.state.playing = false; this.saveProgress(); this.publish(); } });
+      on("ended", () => { pending.playing = false; this.state.playing = false; this.saveProgress(); this.publish(); });
+      on("playing", () => { this.showLoading(false); });
+      on("volumechange", () => { this.saveVolume(); this.publish(); });
+      on("seeked", () => { delete pending.position; });
+      await new Promise((resolve, reject) => {
+        const failed = error => {
+          if (!current() || signal.aborted) return;
+          if (this.ready) this.nativeError(error);
+          else reject(error);
         };
-        if (this.audioOnly) {
-          for (const height of this.availableQualities) addChoice(String(height), qualityLabel(height));
-          addChoice("auto", "Auto");
-          const button = box.querySelector(".shaka-resolution-button");
-          button?.setAttribute("shaka-status", "Audio only");
-          const selection = button?.querySelector(".shaka-current-selection-span");
-          if (selection) selection.textContent = "Audio only";
-          for (const label of box.querySelectorAll(".shaka-current-auto-quality")) label.style.display = "none";
+        signal.addEventListener("abort", () => resolve(), { once: true });
+        on("error", () => failed(new Error(video.error?.code === 4 ? "unsupported_codec" : "native_error")));
+        if (!player) {
+          on("loadedmetadata", () => {
+            if (!this.live && this.state.position) video.currentTime = this.state.position;
+            resolve();
+          });
+          video.src = resolution.manifestUrl;
+          return;
         }
-        addChoice("audio", "Audio only", this.audioOnly);
-      };
-      let menuUpdatePending = false;
-      const updateQualityLabels = () => {
-        if (menuUpdatePending) return;
-        menuUpdatePending = true;
-        // Shaka writes its own labels after dispatching the menu event.
-        Promise.resolve().then(() => { menuUpdatePending = false; renderQualityMenu(); });
-      };
-      controls.addEventListener("resolutionselectionupdated", updateQualityLabels);
-      player.addEventListener("adaptation", updateQualityLabels);
-      box.addEventListener("click", (event) => {
-        const button = event.target.closest?.("[data-feedlr-quality], .explicit-resolution, .shaka-enable-abr-button");
-        if (!button?.closest(".shaka-resolutions")) return;
-        const custom = button.dataset.feedlrQuality;
-        if (custom) {
-          event.preventDefault();
-          event.stopImmediatePropagation();
-          this.selectQuality(custom);
-        } else if (button.classList.contains("shaka-enable-abr-button")) {
-          this.selectQuality("auto");
-        } else {
-          // Record the clicked preference, not the old, still-active track.
-          const selected = qualityFromLabel(button.querySelector("span")?.textContent);
-          if (selected) {
-            this.quality = selected;
-            write(qualityKey, selected);
+        player.on(Hls.Events.ERROR, (_, error) => {
+          if (!error.fatal) return;
+          if (error.details === "manifestIncompatibleCodecsError") failed(new Error("unsupported_codec"));
+          else failed(error);
+        });
+        player.on(Hls.Events.LEVEL_LOADED, (_, { details }) => {
+          if (details.live) { this.live = true; delete pending.position; }
+        });
+        player.on(Hls.Events.AUDIO_TRACKS_UPDATED, (_, { audioTracks }) => {
+          const saved = this.audioPreference;
+          const index = audioTracks.findIndex(t => saved ? t.lang === saved.lang && t.name === saved.name
+            : /original/i.test(t.name) || t.attrs?.["YT-EXT-AUDIO-CONTENT-ID"]?.endsWith(".4"));
+          if (index >= 0 && index !== player.audioTrack) player.audioTrack = index;
+        });
+        player.once(Hls.Events.MANIFEST_PARSED, () => {
+          if (!this.audioOnly) {
+            this.availableQualities = [...new Set(player.levels.map(qualityHeight).filter(Boolean))].sort((a, b) => b - a);
+            const index = levelIndex(player.levels, this.quality);
+            if (index >= 0) player.loadLevel = index;
           }
-        }
-      }, { capture: true, signal });
-      this.playerCleanup = () => {
-        player.removeEventListener("error", onError);
-        player.removeEventListener("adaptation", updateQualityLabels);
-        controls.removeEventListener("resolutionselectionupdated", updateQualityLabels);
-      };
-      listen("play", () => { pending.playing = true; this.state.playing = true; this.tvHandedOff = false; this.blocked = false; this.checkRenewal(); this.publish(); });
-      listen("pause", () => { if (this.ready) { pending.playing = false; this.state.playing = false; this.saveProgress(); this.publish(); } });
-      listen("ended", () => { pending.playing = false; this.state.playing = false; this.saveProgress(); this.publish(); });
-      listen("playing", () => { this.showLoading(false); });
-      listen("volumechange", () => { this.saveVolume(); this.publish(); });
-      listen("error", () => { if (current() && !destroyed) this.nativeError({ category: 3, code: video.error?.code }); });
-      player.configure({ preferredAudio: [...(this.audioPreference ? [this.audioPreference] : []), ...originalAudioPreferences], streaming: { bufferingGoal: 30, rebufferingGoal: 2, retryParameters: { maxAttempts: 2, timeout: 10000, connectionTimeout: 5000, stallTimeout: 5000 } }, manifest: { retryParameters: { maxAttempts: 1, timeout: 8000 } } });
-      await player.attach(video);
+          player.startLoad(this.live ? -1 : this.state.position);
+          resolve();
+        });
+        player.once(Hls.Events.MEDIA_ATTACHED, () => player.loadSource(resolution.manifestUrl));
+        player.attachMedia(video);
+      });
       if (!current()) return;
-      await player.load(resolution.manifestUrl, this.state.position);
-      if (!current()) return;
-      selectInitialAudio(player, this.audioPreference);
-      // Shaka 5.2 only includes labels in audio-menu deduplication in LABEL
-      // mode. Keep human and AI dubs in the same language separately selectable.
-      ui.configure({ trackLabelFormat: player.getAudioTracks().every((track) => track.label) ? global.shaka.ui.Overlay.TrackLabelFormat.LABEL : global.shaka.ui.Overlay.TrackLabelFormat.LABEL_OR_LANGUAGE });
-      video.autoplay = this.state.playing;
-      const heights = [...new Set(player.getVariantTracks().map((track) => track.height).filter((height) => height > 0))].sort((a, b) => b - a);
-      if (!this.audioOnly) {
-        if (!heights.length) throw new Error("unsupported_codec");
-        this.availableQualities = [...new Set(player.getVariantTracks().map(qualityHeight).filter((height) => height > 0))].sort((a, b) => b - a);
-      }
-      // Loading clears Shaka's media session. Restore metadata for every new
-      // player, including URL renewals and switches to/from audio-only playback.
-      const mediaSession = controls.getMediaSession();
-      mediaSession.setupTitle(this.options.title || "");
-      mediaSession.setupArtist(this.options.channelTitle || "");
-      mediaSession.setupPoster(new URL(`/thumb/video/${encodeURIComponent(this.options.video)}/maxresdefault`, global.location.origin).href);
-      applyQuality(player, this.audioOnly ? "auto" : this.quality);
-      updateQualityLabels();
-      video.volume = this.state.volume / 100;
-      video.muted = this.state.muted;
-      try { player.trickPlay(this.state.rate, false); } catch (_) { pending.rate = 1; player.trickPlay(1, false); }
+      video.playbackRate = this.state.rate;
       this.ready = true;
       this.flushSeeks();
-      this.adapter.timeline = timeline = new NativeTimeline(box, video, controls, signal);
-      this.adapter.timeline.setData(this.chapters, this.options.segments);
+      timeline.setData(this.chapters, this.options.segments);
       this.installTimeline(this.adapter, current);
       this.showLoading(false);
-      if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(() => { if (current()) this.watchdog.firstFrame = true; });
+      video.requestVideoFrameCallback?.(() => { if (current()) this.watchdog.firstFrame = true; });
       if (this.state.playing) await this.playNative(video, pending);
       this.snapshot();
+    }
+    selectAudio(track) {
+      const player = this.adapter.player;
+      this.audioPreference = { lang: track.lang, name: track.name };
+      if (this.audioOnly) return this.switchPlayer("native", this.snapshot(), "quality_switch");
+      player.audioTrack = player.audioTracks.indexOf(track);
     }
     selectQuality(value) {
       const quality = qualityPreference(value);
@@ -1113,15 +777,11 @@
       this.handlingError = true;
       const state = this.snapshot();
       const expired = expirationError(error, this.expiresAt);
-      // Shaka wraps unsupported SourceBuffer types in media error 3015.
-      // Resolving the same manifest again cannot supply a missing decoder.
-      const unsupportedCodec = error.message === "unsupported_codec" || (error.code === 3015 && error.data?.[0]?.name === "NotSupportedError");
+      const unsupportedCodec = error.message === "unsupported_codec";
       const unsupported = error.message === "unsupported_browser" || unsupportedCodec;
       const known = unsupported || retryableResolutionReasons.includes(error.message) || ["resolution_failed", "startup_timeout", "playback_stall"].includes(error.message);
       const reason = expired ? "expired_media" : unsupportedCodec ? "unsupported_codec" : known ? error.message : "native_error";
-      // Keep diagnostics useful without logging signed media URLs in Shaka's
-      // error data. The fallback embed can otherwise obscure the first failure.
-      this.lastNativeError = { reason, category: error.category, code: error.code, name: error.data?.[0]?.name };
+      this.lastNativeError = { reason, category: error.type, code: error.response?.code, name: error.details };
       global.console?.warn?.("[Feedlr] Native playback failed", this.lastNativeError);
       this.metric("media_error", reason);
       if (!unsupported && !(expired ? this.expiryRetryUsed : this.nativeRetryUsed)) {
@@ -1181,7 +841,7 @@
         if (reason) { this.nativeError(new Error(reason)); return; }
         this.checkRenewal();
       }
-      if (this.ready && state.playing) {
+      if (this.ready && state.playing && !this.live) {
         const segment = this.sponsors.find((item) => state.position >= item.start && state.position < item.end);
         if (segment) { this.adapter.seek(segment.end); this.notice("SponsorBlock skipped a video segment"); }
       }
@@ -1196,7 +856,7 @@
     saveProgress() {
       if (!this.ready || !this.adapter || this.disposed) return;
       this.saveVolume();
-      if (!this.options.withProgress || this.tvSending || this.tvHandedOff) return;
+      if (!this.options.withProgress || this.live || this.tvSending || this.tvHandedOff) return;
       const position = Math.floor(this.snapshot().position);
       if (position <= 0 || position === this.lastProgress) return;
       this.lastProgress = position;
@@ -1212,7 +872,7 @@
     }
     hotkey(event) {
       const seek = ["ArrowLeft", "ArrowRight"].includes(event.key);
-      const seekBar = seek && event.target?.classList?.contains("shaka-seek-bar");
+      const seekBar = seek && event.target?.classList?.contains("feedlr-seek");
       if (this.disposed || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey ||
           (!seekBar && event.target?.closest?.("input,textarea,select,button,a,summary,dialog,[role=dialog],[role=menu],[role=tablist],.ui-action-menu,[contenteditable=true]"))) return;
       if (event.key === "Escape") {
@@ -1293,7 +953,7 @@
     global.feedlr_player = controller;
     return controller;
   }
-  const api = { mount, Controller, PlaybackWatchdog, usableResolution, expirationError, applyQuality, restoredState, initialVolume, qualityLabel, qualityPreference, qualityHeight, qualityFromLabel, normalizeSponsors, blendTimeline, chapterVTT, thumbnailVTT, storyboardVTT, formatTimelineTime, NativeTimeline };
+  const api = { mount, Controller, PlaybackWatchdog, usableResolution, expirationError, applyQuality, playbackWindow, restoredState, initialVolume, qualityLabel, qualityPreference, qualityHeight, normalizeSponsors, blendTimeline, formatTimelineTime };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else global.FeedlrPlayer = api;
 })(typeof window !== "undefined" ? window : globalThis);

@@ -283,7 +283,7 @@
         "internal/server/chapters.go",
         "internal/server/media_assets.go"
       ],
-      "owns": "Go document metadata and SPA assets, existing native playback resolution/timeline transports, binary thumbnails, ranged media and DASH proxying",
+      "owns": "Go document metadata and SPA assets, existing native playback resolution/timeline transports, binary thumbnails, ranged media and HLS proxying",
       "oauthCallbacks": ["/auth/youtube/callback", "/api/settings/youtube-sync/connect/callback"],
       "callbackSemantics": "State-bound browser redirect completion remains separate from v1 JSON commands"
     }

@@ -62,8 +62,9 @@ for (const kind of ["video", "podcast"] as const) {
         expect(stage?.width).toBe(geometry.width);
         expect(stage?.height).toBeGreaterThanOrEqual(geometry.height - geometry.header.height - 1);
         expect(geometry.scrollHeight).toBeLessThanOrEqual(geometry.height);
-        await expect(page.locator(".shaka-controls-container")).toHaveCount(1);
+        await expect(page.locator(".feedlr-controls")).toHaveCount(1);
         await page.mouse.move(geometry.width / 2, geometry.height - 40);
+        await expect(page.getByRole("button", { name: "More settings" })).toBeInViewport();
       } else {
         const controls = await page.locator(".playback-podcast-controls").boundingBox();
         const notes = await page.locator(".playback-notes").boundingBox();
@@ -109,6 +110,54 @@ for (const kind of ["video", "podcast"] as const) {
     });
   }
 }
+
+test("HLS playback advances through quality, audio only, language and Auto switches", async ({
+  page,
+}, testInfo) => {
+  test.setTimeout(60_000);
+  const viewport = testInfo.project.name === "phone" ? "mobile" : "desktop";
+  await page.goto(`/iframe.html?id=playback-screens--video-${viewport}&viewMode=story`);
+  const video = page.locator("video");
+  const button = (name: string | RegExp) => page.getByRole("button", { name, exact: true });
+  const choose = async (menu: RegExp, item: string) => {
+    await page.locator(".feedlr-stage").hover();
+    await button("More settings").click();
+    await button(menu).click();
+    await button(item).click();
+  };
+  const expectPlaying = async (...heights: number[]) => {
+    await expect
+      .poll(() =>
+        video.evaluate(
+          (v: HTMLVideoElement, expected) =>
+            v.readyState >= 2 && !v.paused && !v.seeking && expected.includes(v.videoHeight),
+          heights,
+        ),
+      )
+      .toBe(true);
+    const position = () => video.evaluate((v: HTMLVideoElement) => v.currentTime);
+    await expect.poll(position).toBeGreaterThan((await position()) + 0.3);
+  };
+
+  await expect
+    .poll(() => video.evaluate((v: HTMLVideoElement) => v.videoHeight))
+    .toBeGreaterThan(0);
+  await video.evaluate((v: HTMLVideoElement) => v.play());
+  await choose(/^Quality/, "360p");
+  await expectPlaying(360);
+  await choose(/^Quality/, "180p");
+  await expectPlaying(180);
+  await choose(/^Quality/, "Audio only");
+  await expect(page.locator(".feedlr-audio-visual")).toBeVisible();
+  await expectPlaying(0);
+  const alternate = page.waitForResponse("**/api/preview/alternate.m3u8");
+  await choose(/^Audio /, "Spanish");
+  await alternate;
+  await expectPlaying(0);
+  await choose(/^Quality/, "Auto");
+  await expect(page.locator(".feedlr-audio-visual")).toHaveCount(0);
+  await expectPlaying(180, 360);
+});
 
 test("podcast seek track and sponsor markers share native thumb geometry", async ({
   page,

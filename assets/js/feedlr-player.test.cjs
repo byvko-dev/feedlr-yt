@@ -2,18 +2,12 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const fs = require('node:fs');
-const { PlaybackWatchdog, applyQuality, expirationError, restoredState, initialVolume, qualityLabel, qualityHeight, qualityFromLabel } = require('./feedlr-player.js');
+const { EventEmitter } = require('node:events');
+const { PlaybackWatchdog, applyQuality, expirationError, restoredState, initialVolume, qualityLabel, qualityHeight } = require('./feedlr-player.js');
 
 function storage() {
   const values = new Map();
   return { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, String(value)) };
-}
-
-function chooseAudio(player, index) {
-  const track = player.getAudioTracks()[index];
-  // The built-in Shaka menu both selects the track and updates preferences.
-  player.selectAudioTrack(track);
-  player.configure({ preferredAudio: [{ language: track.language, role: '', label: track.label || '', channelCount: track.channelsCount || 0, spatialAudio: track.spatialAudio }] });
 }
 
 test('startup and continuous stall deadlines exclude suspended playback', () => {
@@ -29,27 +23,24 @@ test('startup and continuous stall deadlines exclude suspended playback', () => 
   assert.equal(watchdog.tick(15, true, 61, true), 'playback_stall');
 });
 
-test('manual quality selection disables ABR; Auto removes all manual bounds', () => {
-  const configs = [];
-  const player = { configure: (config) => configs.push(config), getVariantTracks: () => [{ id: 7, height: 720, bandwidth: 200 }], selectVariantTrack: (...args) => { player.selected = args; } };
-  assert.equal(applyQuality(player, '720'), '720');
-  assert.equal(configs[0].abr.enabled, false);
-  assert.equal(player.selected[0].id, 7);
-  assert.equal(player.selected[1], true);
-  assert.equal(applyQuality(player, 'auto'), 'auto');
-  assert.equal(configs[1].abr.enabled, true);
-  assert.equal(configs[1].restrictions.maxHeight, Infinity);
-  assert.equal(configs[1].abr.restrictions.maxBandwidth, Infinity);
-  assert.equal(applyQuality(player, '2160'), '720');
+test('manual quality selection fixes a level and Auto restores adaptive streaming', () => {
+  const hls = { levels: [{ height: 720, bitrate: 200 }], set currentLevel(_) { assert.fail('discarded playing buffer'); } };
+  applyQuality(hls, '720');
+  assert.equal(hls.nextLevel, 0);
+  applyQuality(hls, 'auto');
+  assert.equal(hls.loadLevel, -1);
+  applyQuality(hls, '2160');
+  assert.equal(hls.nextLevel, 0);
 });
 
 test('only expiry or authentication HTTP failures justify an expiry retry', () => {
-  assert.equal(expirationError({ category: 1, data: ['url', 403] }, 10000, 1), true);
-  assert.equal(expirationError({ category: 1, data: ['url', 500] }, 10000, 1), false);
-  assert.equal(expirationError({ category: 3 }, 10000, 10001), true);
+  for (const code of [401, 403, 500]) {
+    assert.equal(expirationError({ type: 'networkError', response: { code } }, 10000, 1), code !== 500);
+  }
+  assert.equal(expirationError({ type: 'mediaError' }, 10000, 10001), true);
 });
 
-function harness({ resolutions = [], tvStatuses = [], tvSends = [], progressResponses = [], shakaLoads = [], styleLoads = [], chapterResponses = [], segments = [], audioTracks = [{ language: 'und', roles: [], active: true }], nativeAutoplay = false, authenticated = true, blocked = false, shakaLoadError, autoMount = true, legacyIframeChoice = false, mobile = false, savedVolume, storageBlocked = false, iframeSeekDelayed = false, externalUI = false, persistProgress, assetURLs } = {}) {
+function harness({ resolutions = [], tvStatuses = [], tvSends = [], progressResponses = [], hlsLoads = [], styleLoads = [], chapterResponses = [], segments = [], audioTracks = [], nativeAutoplay = false, authenticated = true, blocked = false, hlsLoadError, autoMount = true, legacyIframeChoice = false, mobile = false, savedVolume, storageBlocked = false, iframeSeekDelayed = false, externalUI = false, persistProgress, assetURLs } = {}) {
   const timers = new Map();
   let nextTimer = 1;
   const requests = [];
@@ -73,6 +64,7 @@ function harness({ resolutions = [], tvStatuses = [], tvSends = [], progressResp
     querySelectorAll() { return []; }
     contains(element) { return this === element || this.children.some((child) => child.contains(element)); }
     remove() { this.removed = true; }
+    canPlayType(type) { return type === 'application/vnd.apple.mpegurl' ? 'maybe' : ''; }
     load() {}
     async play() {
       if (blocked === true || blocked === 'native') { const error = new Error('blocked'); error.name = 'NotAllowedError'; throw error; }
@@ -101,61 +93,73 @@ function harness({ resolutions = [], tvStatuses = [], tvSends = [], progressResp
     });
   };
   doc.querySelector = (selector) => {
-    const marker = /^link\[data-(feedlr-player|feedlr-shaka)\]$/.exec(selector)?.[1];
+    const marker = /^link\[data-(feedlr-player)\]$/.exec(selector)?.[1];
     return marker ? doc.head.children.find((element) => !element.removed && element[`data-${marker}`]) ?? null : null;
   };
-  class Shaka extends EventTarget {
-    static isBrowserSupported() { return true; }
-    constructor() { super(); this.configs = []; this.audioTracks = structuredClone(audioTracks); players.push(this); order.push('create'); }
-    configure(config) { this.configs.push(config); }
-    getConfiguration() { return { preferredAudio: this.configs.findLast((config) => config.preferredAudio)?.preferredAudio }; }
-    async attach(video) { this.video = video; }
-    async load(url, position) {
+  class Hls extends EventEmitter {
+    static Events = {
+      MEDIA_ATTACHED: 'hlsMediaAttached', MANIFEST_PARSED: 'hlsManifestParsed', ERROR: 'hlsError',
+      AUDIO_TRACKS_UPDATED: 'hlsAudioTracksUpdated', AUDIO_TRACK_SWITCHED: 'hlsAudioTrackSwitched',
+      LEVEL_LOADED: 'hlsLevelLoaded', LEVEL_SWITCHED: 'hlsLevelSwitched',
+    };
+    static isSupported() { return true; }
+    constructor(config) {
+      super();
+      this.config = config;
+      this.levels = []; this.currentLevel = -1;
+      this.audioTracks = []; this.audioTrack = -1;
+      players.push(this); order.push('create');
+    }
+    trigger(name, data) { this.emit(name, name, data); }
+    attachMedia(video) {
+      this.video = video;
+      queueMicrotask(() => this.trigger(Hls.Events.MEDIA_ATTACHED, { media: video }));
+    }
+    loadSource(url) {
+      this.url = url;
       this.autoplayAtLoad = this.video.autoplay;
-      this.audioPreferencesAtLoad = this.configs.findLast((config) => config.preferredAudio)?.preferredAudio;
-      if (shakaLoadError) throw shakaLoadError;
-      if (shakaLoads.length) await shakaLoads.shift();
-      this.video.currentTime = position; this.url = url; this.audioOnly = url.endsWith("audio.mpd");
-      if (nativeAutoplay && this.video.autoplay) await this.video.play();
+      const loading = hlsLoads.shift();
+      queueMicrotask(async () => {
+        try {
+          if (hlsLoadError) throw hlsLoadError;
+          await loading;
+        } catch (error) {
+          this.trigger(Hls.Events.ERROR, { type: 'networkError', details: 'manifestLoadError', error, ...error, fatal: true });
+          return;
+        }
+        if (this.destroyed) return;
+        this.levels = url.endsWith('/audio-session/manifest.m3u8') ? [{ bitrate: 128000 }] : [
+          { width: 1280, height: 720, bitrate: 1500000 }, { width: 1920, height: 1080, bitrate: 3000000 },
+        ];
+        this.audioTracks = url.endsWith('/audio-session/manifest.m3u8') ? [] : structuredClone(audioTracks);
+        this.audioTrack = this.audioTracks.findIndex(track => track.default);
+        this.trigger(Hls.Events.AUDIO_TRACKS_UPDATED, { audioTracks: this.audioTracks });
+        this.trigger(Hls.Events.MANIFEST_PARSED, { levels: this.levels, audioTracks: this.audioTracks });
+        if (this.config.autoStartLoad !== false) this.startLoad(this.config.startPosition);
+      });
     }
-    getPlaybackRate() { return this.video.playbackRate; }
-    trickPlay(rate) { this.video.playbackRate = rate; }
-    getVariantTracks() { return this.audioOnly ? [{id: 3, bandwidth: 128000}] : [{ id: 1, height: 720, bandwidth: 1500 }, { id: 2, height: 1080, bandwidth: 3000 }]; }
-    getAudioTracks() { return this.audioTracks; }
-    selectAudioTrack(track) { this.audioTracks.forEach((item) => { item.active = item === track; }); }
-    selectVariantTrack(track) { this.selected = track; }
-    async addChaptersTrack(uri, language, mimeType) { (this.chapterTracks ||= []).push({ vtt: decodeURIComponent(uri.split(',')[1]), language, mimeType }); }
-    async addThumbnailsTrack(uri, mimeType) { (this.thumbnailTracks ||= []).push({ vtt: decodeURIComponent(uri.split(',')[1]), mimeType }); }
-    async destroy() { order.push('destroy'); this.video.pause(); this.video.currentTime = 0; this.video.dispatchEvent(event('ended')); }
+    startLoad(position) {
+      this.startPosition = position;
+      this.audioAtStart = this.audioTrack;
+      if (position >= 0) this.video.currentTime = position;
+      if (nativeAutoplay && this.video.autoplay) this.video.play();
+    }
+    destroy() {
+      this.destroyed = true; order.push('destroy'); this.removeAllListeners();
+      this.video.pause(); this.video.currentTime = 0; this.video.dispatchEvent(event('ended'));
+    }
   }
-  const menuFactories = new Map();
-  class UIElement {
-    constructor(_parent, controls) {
-      this.abort = new AbortController();
-      this.eventManager = { listen: (target, type, callback) => target.addEventListener(type, callback, { signal: this.abort.signal }) };
-      this.isSubMenuOpened = false;
-      this.eventManager.listen(controls, 'submenuopen', () => { this.isSubMenuOpened = true; this.checkAvailability(); });
-      this.eventManager.listen(controls, 'submenuclose', () => { this.isSubMenuOpened = false; this.checkAvailability(); });
-    }
-    release() { this.abort.abort(); }
-  }
-  class Overlay {
-    static TrackLabelFormat = { LABEL: 3, LABEL_OR_LANGUAGE: 4 };
-    constructor(player) {
-      this.player = player;
-      player.ui = this;
-      this.controls = Object.assign(new EventTarget(), { getLocalPlayer: () => player, getPlayer: () => ({}), getMediaSession: () => ({ setupTitle() {}, setupArtist() {}, setupPoster() {} }), hideSettingsMenus: () => { this.menuHidden = true; } });
-      this.children = [];
-    }
-    configure(config) {
-      this.config = { ...this.config, ...config };
-      this.children.forEach((child) => child.release());
-      this.children = this.config.overflowMenuButtons.filter((name) => menuFactories.has(name)).map((name) => menuFactories.get(name).create(new Element('div'), this.controls));
-    }
-    setEnabled() {}
-    getControls() { return this.controls; }
-    async destroy() { this.children.forEach((child) => child.release()); await this.player.destroy(); }
-  }
+  const FeedlrControls = {
+    mount(controller, box, video, hls, signal) {
+      const controls = {
+        controller, box, video, signal,
+        setData(chapters, segments) { this.chapters = chapters; this.segments = segments; },
+        destroy() { this.destroyed = true; },
+      };
+      if (hls) hls.controls = controls;
+      return controls;
+    },
+  };
   class YouTube {
     constructor(_frame, options) {
       this.options = options; this.position = options.playerVars.start; this.state = -1; this.volume = 100; this.muted = false; this.rate = 1;
@@ -174,13 +178,17 @@ function harness({ resolutions = [], tvStatuses = [], tvSends = [], progressResp
   }
   const win = Object.assign(new EventTarget(), {
     document: doc, navigator: { onLine: true }, location: { origin: 'https://feedlr.test' }, matchMedia: () => ({ matches: mobile }),
-    sessionStorage: storage(), localStorage: storage(), shaka: { Player: Shaka, ui: { Overlay, Element: UIElement, OverflowMenu: { registerElement: (name, factory) => menuFactories.set(name, factory) } }, polyfill: { installAll() {} } }, YT: { Player: YouTube },
+    sessionStorage: storage(), localStorage: storage(), Hls, FeedlrControls, YT: { Player: YouTube },
     setTimeout: (callback, ms) => { const id = nextTimer++; timers.set(id, { callback, ms }); return id; },
     clearTimeout: (id) => timers.delete(id),
     setInterval: (callback, ms) => { const id = nextTimer++; timers.set(id, { callback, ms }); return id; },
     clearInterval: (id) => timers.delete(id),
   });
-  const fresh = (progress = 120, audioOnly = false) => ({ mode: 'native', reason: 'available', progress, audioOnly, qualities: [{width:1280,height:720},{width:1920,height:1080}], manifestUrl: audioOnly ? '/api/playback/session/audio.mpd' : '/api/playback/session/manifest.mpd', expiresAt: new Date(Date.now() + 3600000).toISOString() });
+  const fresh = (progress = 120, audioOnly = false) => ({
+    mode: 'native', reason: 'ready', progress, audioOnly, qualities: [{width:1280,height:720},{width:1920,height:1080}],
+    manifestUrl: `/api/playback/${audioOnly ? 'audio-session' : 'session'}/manifest.m3u8`,
+    expiresAt: new Date(Date.now() + 3600000).toISOString(),
+  });
   const fetch = async (url, options) => {
     requests.push({ url, ...options });
     if (url === '/api/v1/tv/status') {
@@ -279,7 +287,7 @@ function seekKey(h, key, { target = h.doc, ...values } = {}) {
   const event = Object.assign(new Event('keydown', { bubbles: true, cancelable: true }), { key, ...values });
   Object.defineProperty(event, 'target', { value: target });
   h.doc.dispatchEvent(event);
-  // The harness has no DOM tree; model bubbling to Shaka's window listener.
+  // The harness has no DOM tree; model bubbling to a competing window listener.
   if (!event.cancelBubble) h.win.dispatchEvent(event);
   return event;
 }
@@ -292,7 +300,7 @@ test('seek arrows apply once before competing native keyboard handlers, includin
   assert.equal(seekKey(h, 'ArrowRight').defaultPrevented, true);
   assert.equal(h.controller.getCurrentTime(), 125);
   const slider = h.doc.createElement('input');
-  slider.classList.add('shaka-seek-bar');
+  slider.classList.add('feedlr-seek');
   slider.closest = () => slider;
   seekKey(h, 'ArrowRight', { target: slider, repeat: true });
   assert.equal(h.controller.getCurrentTime(), 130);
@@ -389,7 +397,7 @@ for (const mode of ['native', 'iframe']) {
 
 test('seek presses survive initial resolution and media loading and apply together', async () => {
   const resolution = deferred(), loading = deferred();
-  const h = harness({ resolutions: [resolution.promise], shakaLoads: [loading.promise] });
+  const h = harness({ resolutions: [resolution.promise], hlsLoads: [loading.promise] });
   seekKey(h, 'ArrowRight');
   seekKey(h, 'ArrowRight', { repeat: true });
   resolution.resolve(h.fresh(120));
@@ -410,7 +418,7 @@ test('seek presses survive initial resolution and media loading and apply togeth
 
 test('closing during loading discards seek commands before a new video mounts', async () => {
   const loading = deferred();
-  const h = harness({ shakaLoads: [loading.promise] });
+  const h = harness({ hlsLoads: [loading.promise] });
   await settle();
   seekKey(h, 'ArrowRight');
   h.controller.cleanup();
@@ -427,7 +435,7 @@ test('closing during loading discards seek commands before a new video mounts', 
 
 test('seek presses survive renewal and a failed native load falling back to iframe', async () => {
   const loading = deferred();
-  const h = harness({ shakaLoads: [Promise.resolve(), loading.promise] });
+  const h = harness({ hlsLoads: [Promise.resolve(), loading.promise] });
   await h.controller.start;
   h.controller.seekTo(300);
   const switching = h.controller.switchPlayer('native', h.controller.snapshot(), 'renewal');
@@ -435,7 +443,7 @@ test('seek presses survive renewal and a failed native load falling back to ifra
   await settle();
   seekKey(h, 'ArrowRight', { repeat: true });
   seekKey(h, 'ArrowLeft', { repeat: true });
-  loading.reject(new Error('unsupported_codec'));
+  loading.reject({ type: 'mediaError', details: 'manifestIncompatibleCodecsError' });
   await switching;
   assert.equal(h.controller.mode, 'iframe');
   assert.equal(h.controller.getCurrentTime(), 305);
@@ -444,7 +452,7 @@ test('seek presses survive renewal and a failed native load falling back to ifra
 
 test('queued seek commands keep their order and clamp each step at media boundaries', async () => {
   const loading = deferred();
-  const h = harness({ shakaLoads: [loading.promise] });
+  const h = harness({ hlsLoads: [loading.promise] });
   await settle();
   h.controller.seekTo(0);
   seekKey(h, 'ArrowLeft');
@@ -483,14 +491,81 @@ test('blocked storage getters do not prevent native playback or player switches'
   h.controller.cleanup();
 });
 
-test('unsupported SourceBuffer codecs fall back once and retain the native failure reason', async () => {
-  const error = { category: 3, code: 3015, data: [new DOMException("MediaSource.addSourceBuffer: Can't play type", 'NotSupportedError'), 'media-source details', 'https://media.example/signed-private-url'] };
-  const h = harness({ shakaLoadError: error });
+test('browser HLS waits for metadata and restores progress when hls.js is unsupported', async () => {
+  const h = harness({ autoMount: false });
+  h.win.Hls.isSupported = () => false;
+  const controller = h.win.FeedlrPlayer.mount(h.options);
+  await settle();
+  assert.equal(h.players.length, 0);
+  assert.equal(controller.ready, false);
+  const video = controller.adapter.video;
+  assert.equal(video.src, h.fresh().manifestUrl);
+  assert.equal(video.paused, true);
+  video.dispatchEvent(h.event('loadedmetadata'));
+  await controller.start;
+  assert.equal(video.currentTime, 120);
+  assert.equal(video.paused, false);
+  controller.cleanup();
+});
+
+test('live playback starts at the live edge, clamps DVR seeks and never saves VOD progress', async () => {
+  const resolution = deferred();
+  const h = harness({ resolutions: [resolution.promise] });
+  resolution.resolve({ ...h.fresh(120), isLive: true });
+  await h.controller.start;
+  const player = h.players[0];
+  assert.equal(player.startPosition, -1);
+  player.video.seekable = { length: 1, start: () => 500, end: () => 800 };
+  h.controller.seekTo(200);
+  assert.equal(player.video.currentTime, 500);
+  h.controller.seekTo(900);
+  assert.equal(player.video.currentTime, 800);
+  player.latestLevelDetails = {live: true, fragmentStart: 540, edge: 840};
+  h.controller.seekTo(500);
+  assert.equal(player.video.currentTime, 540);
+  h.controller.seekTo(980);
+  assert.equal(player.video.currentTime, 840);
+  h.controller.saveProgress();
+  h.controller.cleanup();
+  assert.equal(h.requests.some(request => request.url.endsWith('/state')), false);
+});
+
+test('hls.js can recover nonfatal errors without a controller reload or fallback', async () => {
+  const h = harness();
+  await h.controller.start;
+  const player = h.players[0];
+  player.trigger(h.win.Hls.Events.ERROR, { fatal: false, type: 'networkError', details: 'fragLoadError', response: { code: 503 } });
+  await settle();
+  assert.equal(h.controller.mode, 'native');
+  assert.equal(h.controller.ready, true);
+  assert.equal(h.players.length, 1);
+  assert.equal(player.video.paused, false);
+  assert.equal(h.requests.filter(request => request.url.endsWith('/playback')).length, 1);
+  h.controller.cleanup();
+});
+
+test('fatal HLS errors retain diagnostic codes without including signed media URLs', async () => {
+  const h = harness();
+  await h.controller.start;
+  h.players[0].trigger(h.win.Hls.Events.ERROR, {
+    fatal: true, type: 'networkError', details: 'fragLoadError',
+    response: { code: 403, url: 'https://media.example/signed-private-url' },
+  });
+  await settle();
+  assert.deepEqual({ ...h.controller.lastNativeError }, { reason: 'expired_media', category: 'networkError', code: 403, name: 'fragLoadError' });
+  assert.equal(h.players.length, 2);
+  assert.equal(h.controller.mode, 'native');
+  h.controller.cleanup();
+});
+
+test('incompatible HLS manifest codecs fall back once and retain a safe failure reason', async () => {
+  const error = { type: 'mediaError', details: 'manifestIncompatibleCodecsError', url: 'https://media.example/signed-private-url' };
+  const h = harness({ hlsLoadError: error });
   await h.controller.start;
   assert.equal(h.players.length, 1, 'a missing decoder must not trigger a second native load');
   assert.equal(h.controller.mode, 'iframe');
   assert.equal(h.controller.ready, true);
-  assert.deepEqual(JSON.parse(JSON.stringify(h.controller.lastNativeError)), { reason: 'unsupported_codec', category: 3, code: 3015, name: 'NotSupportedError' });
+  assert.equal(h.controller.lastNativeError.reason, 'unsupported_codec');
   assert.ok(!JSON.stringify(h.controller.lastNativeError).includes('signed-private-url'));
   assert.equal(h.requests.filter(request => request.url.endsWith('/playback/events') && JSON.parse(request.body).event === 'fallback').length, 1);
   h.controller.cleanup();
@@ -723,7 +798,7 @@ test('handoff timeout while waiting for progress preserves local playback', asyn
 test('successful TV handoff survives a concurrent native renewal with delayed autoplay', async () => {
   const send = deferred();
   const loading = deferred();
-  const h = harness({ tvStatuses: [{ online: true }], tvSends: [send.promise], shakaLoads: [Promise.resolve(), loading.promise], nativeAutoplay: true });
+  const h = harness({ tvStatuses: [{ online: true }], tvSends: [send.promise], hlsLoads: [Promise.resolve(), loading.promise], nativeAutoplay: true });
   await h.controller.start;
   h.controller.seekTo(300);
   const sending = h.controller.sendToTV();
@@ -814,7 +889,7 @@ test('initial resolution uses fresh database progress; switch preserves full sta
   await h.controller.switchPlayer('native', h.controller.snapshot(), 'manual_switch');
   assert.equal(h.controller.getCurrentTime(), 321.75);
   assert.equal(h.controller.adapter.video.paused, true);
-  assert.equal(h.controller.adapter.player.selected.height, 720);
+  assert.equal(h.controller.adapter.player.loadLevel, 0);
   assert.deepEqual(h.order, ['create', 'destroy', 'create']);
   assert.equal(h.requests.some((request) => request.url.endsWith('/state') && JSON.parse(request.body).progressSeconds === 0), false);
   h.controller.cleanup();
@@ -837,11 +912,10 @@ test('settings fallback preserves state for this page; remount retries native de
   assert.equal(signed.controller.mode, 'native');
   const video = signed.controller.adapter.video;
   video.currentTime = 321.75; video.volume = 0.35; video.muted = true; video.playbackRate = 1.5; video.pause();
-  const ui = signed.players[0].ui;
-  const button = ui.children[0].button;
-  button.dispatchEvent(signed.event('click'));
-  await settle();
-  assert.equal(ui.menuHidden, true);
+  const controls = signed.players[0].controls;
+  await signed.controller.switchPlayer('iframe', signed.controller.snapshot(), 'manual_switch');
+  assert.equal(controls.destroyed, true);
+  assert.equal(controls.signal.aborted, true);
   assert.equal(signed.controller.mode, 'iframe');
   assert.deepEqual(JSON.parse(JSON.stringify(signed.controller.snapshot())), { position: 321.75, playing: false, volume: 35, muted: true, rate: 1.5 });
   signed.controller.tick();
@@ -849,9 +923,6 @@ test('settings fallback preserves state for this page; remount retries native de
   assert.equal(signed.controller.mode, 'iframe');
   const again = signed.win.FeedlrPlayer.mount(signed.controller.options);
   await again.start;
-  assert.equal(again.mode, 'native');
-  button.dispatchEvent(signed.event('click')); // Released controls cannot switch a new player.
-  await settle();
   assert.equal(again.mode, 'native');
   again.cleanup();
 });
@@ -871,36 +942,13 @@ test('server-side failure stays on iframe until a fresh mount checks native agai
   again.cleanup();
 });
 
-test('iframe action hides inside quality submenus and releases on UI reconfiguration', async () => {
-  const h = harness();
-  await h.controller.start;
-  const ui = h.players[0].ui;
-  const button = ui.children[0].button;
-  ui.controls.dispatchEvent(h.event('submenuopen'));
-  assert.equal(button.classList.contains('shaka-hidden'), true);
-  ui.controls.dispatchEvent(h.event('submenuclose'));
-  assert.equal(button.classList.contains('shaka-hidden'), false);
-  ui.configure(ui.config);
-  button.dispatchEvent(h.event('click'));
-  await settle();
-  assert.equal(h.controller.mode, 'native');
-  ui.children[0].button.dispatchEvent(h.event('click'));
-  await settle();
-  assert.equal(h.controller.mode, 'iframe');
-  h.controller.cleanup();
-});
-
-test('mobile uses device volume and omits native mute/volume controls across switches', async () => {
+test('mobile uses device volume across switches', async () => {
   const h = harness({ mobile: true, savedVolume: '25' });
   await h.controller.start;
-  const ui = h.players[0].ui;
-  assert.equal(ui.config.controlPanelElements.includes('mute'), false);
-  assert.equal(ui.config.controlPanelElements.includes('volume'), false);
   assert.equal(h.controller.adapter.video.volume, 1);
   h.controller.setVolume(15);
   assert.equal(h.controller.getVolume(), 100);
-  ui.children[0].button.dispatchEvent(h.event('click'));
-  await settle();
+  await h.controller.switchPlayer('iframe', h.controller.snapshot(), 'manual_switch');
   assert.equal(h.controller.mode, 'iframe');
   h.controller.setVolume(10);
   assert.equal(h.controller.getVolume(), 100);
@@ -909,12 +957,9 @@ test('mobile uses device volume and omits native mute/volume controls across swi
   h.controller.cleanup();
 });
 
-test('desktop retains mute and volume controls and its saved volume', async () => {
+test('desktop retains its saved volume', async () => {
   const h = harness({ savedVolume: '25' });
   await h.controller.start;
-  assert.equal(h.players[0].ui.config.controlPanelElements.includes('mute'), true);
-  assert.equal(h.players[0].ui.config.controlPanelElements.includes('volume'), true);
-  assert.equal(h.players[0].ui.config.alwaysShowVolumeBar, true);
   assert.equal(h.controller.getVolume(), 25);
   h.controller.setVolume(15);
   assert.equal(h.controller.getVolume(), 15);
@@ -926,10 +971,10 @@ test('expired media retries resolution once, preserves position, then falls back
   await h.controller.start;
   h.controller.adapter.video.currentTime = 567;
   h.controller.adapter.video.pause();
-  await h.controller.nativeError({ category: 1, data: ['media', 403] });
+  await h.controller.nativeError({ type: 'networkError', response: { code: 403 } });
   assert.equal(h.controller.mode, 'native');
   assert.equal(h.controller.getCurrentTime(), 567);
-  await h.controller.nativeError({ category: 1, data: ['media', 403] });
+  await h.controller.nativeError({ type: 'networkError', response: { code: 403 } });
   assert.equal(h.controller.mode, 'iframe');
   assert.equal(h.controller.getCurrentTime(), 567);
   assert.equal(h.controller.snapshot().playing, false);
@@ -990,7 +1035,7 @@ test('an offline native error waits for both foreground visibility and connectiv
   await h.controller.start;
   h.win.navigator.onLine = false;
   h.doc.hidden = true;
-  h.players[0].dispatchEvent(h.event('error', { detail: { severity: 2, category: 1, code: 1002 } }));
+  h.players[0].trigger(h.win.Hls.Events.ERROR, { fatal: true, type: 'networkError', details: 'fragLoadError' });
   h.doc.hidden = false;
   h.doc.dispatchEvent(h.event('visibilitychange'));
   await settle();
@@ -1008,7 +1053,7 @@ test('an offline native error waits for both foreground visibility and connectiv
 
 test('a native load interrupted in the background recovers even before the adapter was ready', async () => {
   const load = deferred();
-  const h = harness({ shakaLoads: [load.promise] });
+  const h = harness({ hlsLoads: [load.promise] });
   await settle();
   assert.equal(h.players.length, 1);
   h.doc.hidden = true;
@@ -1091,10 +1136,10 @@ test('a foreground native error retries once before falling back and preserves a
   await h.controller.start;
   const video = h.controller.adapter.video;
   video.currentTime = 444; video.volume = 0.35; video.muted = true; video.playbackRate = 1.5; video.pause();
-  await h.controller.nativeError({ category: 3, code: 2 });
+  await h.controller.nativeError({ type: 'mediaError', fatal: true });
   assert.equal(h.controller.mode, 'native');
   assert.equal(h.players.length, 2);
-  await h.controller.nativeError({ category: 3, code: 2 });
+  await h.controller.nativeError({ type: 'mediaError', fatal: true });
   assert.equal(h.controller.mode, 'iframe');
   assert.deepEqual(JSON.parse(JSON.stringify(h.controller.snapshot())), { position: 444, playing: false, volume: 35, muted: true, rate: 1.5 });
   assert.equal(h.requests.filter((request) => request.url.endsWith('/playback') && JSON.parse(request.body).mode === 'native').length, 2);
@@ -1112,7 +1157,7 @@ for (const success of [true, false]) {
     const video = h.controller.adapter.video;
     video.error = { code: 2 };
     video.dispatchEvent(h.event('error'));
-    h.players[0].dispatchEvent(h.event('error', { detail: { severity: 2, category: 3, code: 3016 } }));
+    h.players[0].trigger(h.win.Hls.Events.ERROR, { fatal: true, type: 'mediaError', details: 'bufferAppendError' });
     assert.equal(h.players.length, 1);
     assert.equal(h.controller.handlingError, true);
     assert.equal(h.requests.some((request) => request.url.endsWith('/playback/events') && JSON.parse(request.body).event === 'fallback'), false);
@@ -1130,7 +1175,7 @@ for (const success of [true, false]) {
 }
 
 test('persistent native load failures exhaust recovery without a retry loop', async () => {
-  const h = harness({ shakaLoadError: new Error('load failed') });
+  const h = harness({ hlsLoadError: new Error('load failed') });
   await h.controller.start;
   assert.equal(h.controller.mode, 'iframe');
   assert.equal(h.controller.switching, false);
@@ -1142,8 +1187,8 @@ test('persistent native load failures exhaust recovery without a retry loop', as
 test('sustained advancing playback re-arms native and expiry recovery for independent interruptions', async () => {
   const h = harness();
   await h.controller.start;
-  await h.controller.nativeError({ category: 3, code: 2 });
-  await h.controller.nativeError({ category: 1, data: ['media', 403] });
+  await h.controller.nativeError({ type: 'mediaError', fatal: true });
+  await h.controller.nativeError({ type: 'networkError', response: { code: 403 } });
   assert.equal(h.controller.nativeRetryUsed, true);
   assert.equal(h.controller.expiryRetryUsed, true);
   const video = h.controller.adapter.video;
@@ -1154,8 +1199,8 @@ test('sustained advancing playback re-arms native and expiry recovery for indepe
   }
   assert.equal(h.controller.nativeRetryUsed, false);
   assert.equal(h.controller.expiryRetryUsed, false);
-  await h.controller.nativeError({ category: 3, code: 2 });
-  await h.controller.nativeError({ category: 1, data: ['media', 403] });
+  await h.controller.nativeError({ type: 'mediaError', fatal: true });
+  await h.controller.nativeError({ type: 'networkError', response: { code: 403 } });
   assert.equal(h.controller.mode, 'native');
   assert.equal(h.players.length, 5);
   h.controller.cleanup();
@@ -1164,7 +1209,7 @@ test('sustained advancing playback re-arms native and expiry recovery for indepe
 test('pauses and seeking cannot re-arm recovery without sustained playback', async () => {
   const h = harness();
   await h.controller.start;
-  await h.controller.nativeError({ category: 3, code: 2 });
+  await h.controller.nativeError({ type: 'mediaError', fatal: true });
   const video = h.controller.adapter.video;
   const tick = (advance) => {
     video.currentTime += advance;
@@ -1246,7 +1291,7 @@ test('an explicit player switch clears deferred recovery and visibility cannot o
   const h = harness();
   await h.controller.start;
   h.doc.hidden = true;
-  await h.controller.nativeError({ category: 3, code: 1 });
+  await h.controller.nativeError({ type: 'mediaError', fatal: true });
   await h.controller.switchPlayer('iframe', h.controller.snapshot(), 'manual_switch');
   h.doc.hidden = false;
   h.doc.dispatchEvent(h.event('visibilitychange'));
@@ -1293,7 +1338,7 @@ test('cached document restoration resumes an external video view without revivin
 
 test('a video load completing after pagehide cannot autoplay into a cached document', async () => {
   const loading = deferred();
-  const h = harness({ externalUI: true, shakaLoads: [loading.promise] });
+  const h = harness({ externalUI: true, hlsLoads: [loading.promise] });
   await settle();
   const video = h.controller.adapter.video;
   assert.equal(h.controller.ready, false);
@@ -1330,9 +1375,13 @@ test('failed JSON progress writes remain retryable and preserve omitted visibili
   await h.controller.cleanup();
 });
 
-test('unsupported codecs and fatal load failures settle on iframe without retry loops', async () => {
-  const h = harness({ shakaLoadError: new Error('unsupported_codec') });
+test('an unsupported media element source falls back without a retry loop', async () => {
+  const h = harness();
   await h.controller.start;
+  const video = h.controller.adapter.video;
+  video.error = { code: 4 };
+  video.dispatchEvent(h.event('error'));
+  await settle();
   assert.equal(h.controller.mode, 'iframe');
   assert.equal(h.controller.getCurrentTime(), 120);
   assert.equal(h.players.length, 1);
@@ -1405,13 +1454,26 @@ test('native UI pause overrides an unacknowledged requested play state', async (
 
 
 test('saved quality selects the highest available below the ceiling', () => {
-  const player = { configure() {}, getVariantTracks: () => [
-    { height: 360, bandwidth: 100 }, { height: 720, bandwidth: 200 }, { height: 2160, bandwidth: 500 },
-  ], selectVariantTrack(track) { this.selected = track; } };
-  assert.equal(applyQuality(player, '1080'), '720');
-  assert.equal(player.selected.height, 720);
-  assert.equal(applyQuality(player, '2160'), '2160');
-  assert.equal(applyQuality(player, '144'), '360');
+  const player = { levels: [
+    { height: 360, bitrate: 100 }, { height: 720, bitrate: 200 }, { height: 2160, bitrate: 500 },
+  ] };
+  for (const [quality, height] of [['1080', 720], ['2160', 2160], ['144', 360]]) {
+    applyQuality(player, quality);
+    assert.equal(player.levels[player.nextLevel].height, height);
+  }
+});
+
+test('manual and automatic quality choices update the current HLS session and saved preference', async () => {
+  const h = harness();
+  await h.controller.start;
+  const player = h.players[0];
+  for (const [quality, level] of [['1080', 1], ['720', 0], ['auto', -1]]) {
+    await h.controller.selectQuality(quality);
+    assert.equal(quality === 'auto' ? player.loadLevel : player.nextLevel, level);
+    assert.equal(h.win.localStorage.getItem('feedlr-player-quality'), quality);
+  }
+  assert.equal(h.players.length, 1);
+  h.controller.cleanup();
 });
 
 test('quality preference survives lower-resolution videos and remounts', async () => {
@@ -1421,7 +1483,7 @@ test('quality preference survives lower-resolution videos and remounts', async (
   const again = h.win.FeedlrPlayer.mount(h.controller.options);
   await again.start;
   assert.equal(again.quality, '2160');
-  assert.equal(again.adapter.player.selected.height, 1080);
+  assert.equal(again.adapter.player.loadLevel, 1);
   assert.equal(h.win.localStorage.getItem('feedlr-player-quality'), '2160');
   again.cleanup();
 });
@@ -1440,7 +1502,12 @@ test('resolution labels and new-page sound defaults', () => {
 test('native video requests autoplay with a single controls implementation', async () => {
   const h = harness();
   await h.controller.start;
-  assert.equal(h.controller.adapter.video.autoplay, true);
+  const player = h.players[0];
+  assert.equal(player.url, h.fresh().manifestUrl);
+  assert.equal(player.controls.video, h.controller.adapter.video);
+  assert.equal(player.controls.box.contains(player.video), true);
+  assert.equal(player.autoplayAtLoad, false, 'do not race track choice and the initial seek');
+  assert.equal(player.video.paused, false, 'the controller starts playback once ready');
   assert.equal(h.controller.adapter.video.controls, false);
   assert.equal(h.controller.adapter.video.muted, false);
   h.controller.cleanup();
@@ -1450,21 +1517,12 @@ test('native video requests autoplay with a single controls implementation', asy
 test('portrait and ultrawide quality names and ceilings use displayed resolution', () => {
   assert.equal(qualityLabel(qualityHeight({width:1080,height:1920})), '1080p');
   assert.equal(qualityLabel(qualityHeight({width:3840,height:1600})), '4K');
-  const player = { configure() {}, getVideoTracks: () => [
-    {width:1080,height:1920,bandwidth:300}, {width:720,height:1280,bandwidth:200},
-  ], selectVideoTrack(track) { this.selected = track; } };
-  assert.equal(applyQuality(player, '720'), '720');
-  assert.equal(player.selected.width, 720);
+  const player = { levels: [
+    {width:1080,height:1920,bitrate:300}, {width:720,height:1280,bitrate:200},
+  ] };
+  applyQuality(player, '720');
+  assert.equal(player.levels[player.nextLevel].width, 720);
 });
-
-
-test('persist the clicked quality label even while the old track remains active', () => {
-  assert.equal(qualityFromLabel('2K'), '1440');
-  assert.equal(qualityFromLabel('4K'), '2160');
-  assert.equal(qualityFromLabel('1080p'), '1080');
-  assert.equal(qualityFromLabel('Auto'), null);
-});
-
 
 test('loading the video runtime waits for an explicit mount', async () => {
   const h = harness({ autoMount: false, externalUI: true });
@@ -1512,7 +1570,7 @@ test('audio-only switches resolve audio manifests and preserve paused playback s
   const before = JSON.parse(JSON.stringify(h.controller.snapshot()));
   await h.controller.selectQuality('audio');
   assert.equal(h.controller.audioOnly, true);
-  assert.equal(h.controller.adapter.player.getVariantTracks().some(track => track.height), false);
+  assert.equal(h.controller.adapter.player.levels.some(track => track.height), false);
   assert.equal(h.controller.adapter.waveform.dataset.playing, 'false');
   assert.deepEqual(JSON.parse(JSON.stringify(h.controller.snapshot())), before);
   assert.equal(h.win.localStorage.getItem('feedlr-player-quality'), 'audio');
@@ -1520,7 +1578,7 @@ test('audio-only switches resolve audio manifests and preserve paused playback s
   assert.equal(JSON.parse(requests.at(-1).body).audioOnly, true);
   await h.controller.selectQuality('720');
   assert.equal(h.controller.audioOnly, false);
-  assert.equal(h.controller.adapter.player.selected.height, 720);
+  assert.equal(h.controller.adapter.player.loadLevel, 0);
   assert.deepEqual(JSON.parse(JSON.stringify(h.controller.snapshot())), before);
   h.controller.cleanup();
 });
@@ -1542,222 +1600,67 @@ test('audio-only persists on reload and renews as audio', async () => {
   again.cleanup();
 });
 
-test('native audio starts original regardless of language, track order, or channel count', async () => {
-  for (const [originalLanguage, dubLanguage, channelsCount] of [['ja', 'en', 2], ['en', 'ja', 6], ['uk', 'uk', 2]]) {
-    const h = harness({ nativeAutoplay: true, audioTracks: [
-      { language: dubLanguage, label: 'Dub', roles: ['alternate', 'dub'], channelsCount: 2, active: true },
-      { language: originalLanguage, label: 'Source', roles: ['main'], channelsCount, active: false },
-    ] });
-    await h.controller.start;
-    const player = h.players[0];
-    assert.equal(h.controller.mode, 'native');
-    assert.equal(player.autoplayAtLoad, false, 'audio must be checked before autoplay');
-    assert.deepEqual(JSON.parse(JSON.stringify(player.audioPreferencesAtLoad)), [{ role: 'main', channelCount: 2 }, { role: 'main' }]);
-    assert.equal(player.getAudioTracks().find((track) => track.active).label, 'Source');
-    assert.equal(player.video.paused, false);
-    assert.equal(player.getAudioTracks().length, 2, 'dubs remain selectable');
-    assert.equal(player.ui.config.overflowMenuButtons.includes('language'), true);
-    assert.equal(player.ui.config.trackLabelFormat, 3);
-    h.controller.cleanup();
-  }
-});
-
-test('native playback does not autoplay a dub when no playable original is identified', async () => {
-  for (const audioTracks of [
-    [{ language: 'en', roles: ['alternate', 'dub'], active: true }],
-    [{ language: 'en', roles: [], active: true }, { language: 'ja', roles: [], active: false }],
-    [{ language: 'en', label: 'One', roles: [], active: true }, { language: 'en', label: 'Two', roles: [], active: false }],
-    [{ language: 'en', roles: ['main', 'dub'], active: true }],
-  ]) {
-    const h = harness({ nativeAutoplay: true, audioTracks });
-    await h.controller.start;
-    assert.equal(h.controller.mode, 'iframe');
-    assert.equal(h.players[0].autoplayAtLoad, false);
-    assert.equal(h.players[0].video.paused, true);
-    h.controller.cleanup();
-  }
-});
-
-test('explicit audio choice survives renewal and audio-only switches but resets for a new page', async () => {
-  const h = harness({ audioTracks: [
-    { language: 'en', label: 'English dub', roles: ['alternate', 'dub'], channelsCount: 2, active: true },
-    { language: 'ja', label: 'Japanese original', roles: ['main'], channelsCount: 2, active: false },
-  ] });
+test('HLS prefers original audio; explicit audio survives reordered tracks and audio-only switches', async () => {
+  const audioTracks = [
+    { name: 'English dub', lang: 'en', default: true },
+    { name: 'Japanese original', lang: 'ja', default: false },
+    { name: 'English description', lang: 'en', default: false },
+  ];
+  const h = harness({ audioTracks });
   await h.controller.start;
-  const selected = () => h.controller.adapter.player.getAudioTracks().find((track) => track.active);
-  assert.equal(selected().language, 'ja');
-  const player = h.controller.adapter.player;
-  chooseAudio(player, 0);
+  const selected = () => {
+    const player = h.players.at(-1);
+    return player.audioTracks[player.audioAtStart].name;
+  };
+  assert.equal(selected(), 'Japanese original');
+  assert.equal(h.controller.audioPreference, null);
+  h.controller.selectAudio(h.players[0].audioTracks[0]);
+  assert.equal(h.players[0].audioTrack, 0);
+  audioTracks.reverse();
   await h.controller.switchPlayer('native', h.controller.snapshot(), 'renewal');
-  assert.equal(selected().label, 'English dub');
-  assert.equal(h.players.at(-1).audioPreferencesAtLoad[0].language, 'en');
+  assert.equal(selected(), 'English dub');
   await h.controller.selectQuality('audio');
-  assert.equal(selected().label, 'English dub');
+  const request = () => JSON.parse(h.requests.filter(r => r.url.endsWith('/playback')).at(-1).body);
+  assert.equal(request().audioName, 'English dub');
+  assert.equal(h.players.at(-1).audioTracks.length, 0);
+  await h.controller.selectAudio(audioTracks[0]);
+  assert.equal(request().audioName, 'English description');
+  assert.equal(request().audioOnly, true);
   await h.controller.selectQuality('720');
-  assert.equal(selected().label, 'English dub');
+  assert.equal(selected(), 'English description');
   const again = h.win.FeedlrPlayer.mount({ ...h.controller.options, video: 'two' });
   await again.start;
-  assert.equal(again.adapter.player.getAudioTracks().find((track) => track.active).language, 'ja');
+  assert.equal(selected(), 'Japanese original');
   again.cleanup();
 });
 
-test('a missing saved dub returns to original while ordinary roleless audio remains playable', async () => {
-  const audioTracks = [
-    { language: 'en', label: 'Dub', roles: ['alternate', 'dub'], active: true },
-    { language: 'ja', label: 'Source', roles: ['main'], active: false },
-  ];
+test('a missing saved audio track leaves the new manifest default selected', async () => {
+  const audioTracks = [{ name: 'Dub', lang: 'en' }, { name: 'Source', lang: 'en', default: true }];
   const h = harness({ audioTracks });
   await h.controller.start;
-  chooseAudio(h.controller.adapter.player, 0);
-  audioTracks.shift();
+  h.controller.audioPreference = { name: 'Dub', lang: 'en' };
+  h.players[0].audioTrack = 0;
+  audioTracks[0] = { name: 'Dub', lang: 'fr' };
   await h.controller.switchPlayer('native', h.controller.snapshot(), 'renewal');
-  assert.equal(h.controller.adapter.player.getAudioTracks().find((track) => track.active).label, 'Source');
-  h.controller.cleanup();
-  const legacy = harness({ audioTracks: [{ language: 'fr', roles: [], active: true }] });
-  await legacy.controller.start;
-  assert.equal(legacy.controller.mode, 'native');
-  assert.equal(legacy.controller.adapter.video.paused, false);
-  legacy.controller.cleanup();
-});
-
-test('an automatic legacy track never becomes a language override on renewal', async () => {
-  const audioTracks = [{ language: 'en', roles: [], channelsCount: 2, active: true }];
-  const h = harness({ audioTracks });
-  await h.controller.start;
-  assert.equal(h.controller.mode, 'native');
-  audioTracks.splice(0, 1,
-    { language: 'en', label: 'Dub', roles: ['alternate', 'dub'], channelsCount: 2, active: true },
-    { language: 'en', label: 'Source', roles: ['main'], channelsCount: 2, active: false });
-  await h.controller.switchPlayer('native', h.controller.snapshot(), 'renewal');
-  assert.equal(h.controller.audioPreference, null);
-  assert.equal(h.controller.adapter.player.getAudioTracks().find((track) => track.active).label, 'Source');
-  chooseAudio(h.controller.adapter.player, 0);
-  await h.controller.switchPlayer('native', h.controller.snapshot(), 'renewal');
-  assert.equal(h.controller.audioPreference.role, 'dub');
-  assert.equal(h.controller.adapter.player.getAudioTracks().find((track) => track.active).label, 'Dub');
+  assert.equal(h.players[1].audioAtStart, 1);
+  assert.equal(h.players[1].audioTracks[1].name, 'Source');
   h.controller.cleanup();
 });
 
-test('regular original beats processed stereo; explicit codec choices survive renewal', async () => {
-  const audioTracks = [
-    { language: 'en', label: 'English (Original)', roles: ['main', 'enhanced-audio-intelligibility'], channelsCount: 2, codecs: 'mp4a.40.2', active: true },
-    { language: 'en', label: 'English (Original)', roles: ['main'], channelsCount: 6, codecs: 'ec-3', active: false },
-  ];
-  const h = harness({ audioTracks });
-  await h.controller.start;
-  assert.equal(h.controller.mode, 'native');
-  assert.equal(h.controller.adapter.player.getAudioTracks().find((track) => track.active).codecs, 'ec-3');
-  // Stable volume remains usable when its codec is the viewer's explicit choice.
-  chooseAudio(h.controller.adapter.player, 0);
-  // On renewal both encodings are stereo and Shaka initially activates regular
-  // audio: restoring the explicit choice must distinguish them by codec.
-  audioTracks[0].active = false;
-  audioTracks[1].active = true;
-  audioTracks[1].channelsCount = 2;
-  await h.controller.switchPlayer('native', h.controller.snapshot(), 'renewal');
-  assert.equal(h.controller.audioPreference.codec, 'mp4a.40.2');
-  assert.equal(h.controller.adapter.player.getAudioTracks().find((track) => track.active).codecs, 'mp4a.40.2');
-  await h.controller.selectQuality('audio');
-  assert.equal(h.controller.adapter.player.getAudioTracks().find((track) => track.active).codecs, 'mp4a.40.2');
-  h.controller.cleanup();
-});
 
-test('original available only with stable volume remains playable', async () => {
-  const h = harness({ audioTracks: [
-    { language: 'en', label: 'English (auto-dubbed)', roles: ['alternate', 'dub'], active: true },
-    { language: 'ja', label: 'Japanese (Original)', roles: ['main', 'enhanced-audio-intelligibility'], active: false },
-  ] });
-  await h.controller.start;
-  assert.equal(h.controller.mode, 'native');
-  assert.equal(h.controller.adapter.player.getAudioTracks().find((track) => track.active).language, 'ja');
-  h.controller.cleanup();
-});
-
-test('chapter metadata loads without delaying playback and merges sponsor priority into optional tracks', async () => {
+test('chapter metadata reaches controls alongside sponsors without delaying playback', async () => {
   const metadata = deferred();
-  const h = harness({ chapterResponses: [metadata.promise], segments: [{ start: 20.5, end: 43, category: 'sponsor' }] });
+  const segments = [{ start: 20.5, end: 43, category: 'sponsor' }];
+  const h = harness({ chapterResponses: [metadata.promise], segments });
   await h.controller.start;
   assert.equal(h.controller.ready, true);
-  assert.equal(h.players[0].chapterTracks, undefined);
-  metadata.resolve({ chapters: [{ start: 0, end: 30, title: 'Setup', thumbnails: [{url:'https://i.ytimg.com/example.jpg'}] }, { start: 30, end: 5000, title: 'Build' }] });
+  const controls = h.players[0].controls;
+  assert.equal(controls.chapters?.length ?? 0, 0);
+  const chapters = [{ start: 0, end: 30, title: 'Setup' }, { start: 30, end: 5000, title: 'Build' }];
+  metadata.resolve({ chapters });
   await settle();
-  const track = h.players[0].chapterTracks[0];
-  assert.match(track.vtt, /00:00:20\.500 --> 00:00:43\.000\nSponsored segment/);
-  assert.match(track.vtt, /00:00:43\.000 --> 01:23:20\.000\nBuild/);
-  assert.equal(track.language, 'und');
-  assert.match(h.players[0].thumbnailTracks[0].vtt, /https:\/\/feedlr.test\/api\/videos\/one\/chapters\/0\/thumbnail/);
-  assert.equal(h.requests.filter(request => request.url.endsWith('/chapters')).length, 1);
-  h.controller.cleanup();
-});
-
-const nativeStoryboard = { duration: 5000, interval: 1000, count: 5, width: 160, height: 90, columns: 2, rows: 2, sheets: ['sheet0', 'sheet1'] };
-
-test('native storyboard previews install without chapters or sponsors and persist across renewals', async () => {
-  const h = harness({ chapterResponses: [{ chapters: [], storyboard: nativeStoryboard }] });
-  await h.controller.start;
-  await settle();
-  assert.equal(h.players[0].chapterTracks, undefined);
-  const previews = h.players[0].thumbnailTracks[0].vtt;
-  assert.match(previews, /00:00:00\.000 --> 00:16:40\.000/);
-  assert.match(previews, /storyboards\/1\/thumbnail#xywh=0,0,160,90/);
-  await h.controller.switchPlayer('native', h.controller.snapshot(), 'renewal');
-  await settle();
-  assert.equal(h.players[1].thumbnailTracks[0].vtt, previews);
-  assert.equal(h.requests.filter(request => request.url.endsWith('/chapters')).length, 1);
-  h.controller.cleanup();
-});
-
-test('storyboard previews remain available when chapter-track installation fails or is unsupported', async () => {
-  for (const supported of [true, false]) {
-    const metadata = deferred();
-    const h = harness({ chapterResponses: [metadata.promise] });
-    await h.controller.start;
-    h.players[0].addChaptersTrack = supported ? async () => { throw new Error('chapter track failed'); } : undefined;
-    metadata.resolve({ chapters: [{start: 0, end: 5000, title: 'Content'}], storyboard: nativeStoryboard });
-    await settle();
-    assert.match(h.players[0].thumbnailTracks[0].vtt, /storyboards\/0\/thumbnail/);
-    assert.equal(h.controller.mode, 'native');
-    assert.equal(h.controller.ready, true);
-    h.controller.cleanup();
-  }
-});
-
-test('malformed storyboards preserve chapter preview fallback', async () => {
-  const h = harness({ chapterResponses: [{
-    chapters: [{start: 0, end: 5000, title: 'Opening', thumbnails: [{url:'https://i.ytimg.com/cover.jpg',width:336,height:188}]}],
-    storyboard: { ...nativeStoryboard, interval: 0 },
-  }] });
-  await h.controller.start;
-  await settle();
-  assert.match(h.players[0].thumbnailTracks[0].vtt, /chapters\/0\/thumbnail\?v=3#xywh=0,0,336,188/);
-  h.controller.cleanup();
-});
-
-test('a late storyboard response installs only on the current native adapter', async () => {
-  const metadata = deferred();
-  const h = harness({ chapterResponses: [metadata.promise] });
-  await h.controller.start;
-  await h.controller.switchPlayer('native', h.controller.snapshot(), 'renewal');
-  metadata.resolve({chapters: [], storyboard: nativeStoryboard});
-  await settle();
-  assert.equal(h.players[0].thumbnailTracks, undefined);
-  assert.equal(h.players[1].thumbnailTracks.length, 1);
-  h.controller.cleanup();
-});
-
-test('switching native adapters during chapter installation skips obsolete preview installation', async () => {
-  const metadata = deferred(), installed = deferred();
-  const h = harness({ chapterResponses: [metadata.promise] });
-  await h.controller.start;
-  h.players[0].addChaptersTrack = () => installed.promise;
-  metadata.resolve({chapters: [{start: 0, end: 5000, title: 'Content'}], storyboard: nativeStoryboard});
-  await settle();
-  await h.controller.switchPlayer('native', h.controller.snapshot(), 'renewal');
-  await settle();
-  installed.resolve();
-  await settle();
-  assert.equal(h.players[0].thumbnailTracks, undefined);
-  assert.equal(h.players[1].thumbnailTracks.length, 1);
+  assert.deepEqual(controls.chapters, chapters);
+  assert.deepEqual(controls.segments, segments);
   h.controller.cleanup();
 });
 
@@ -1768,11 +1671,11 @@ test('a late chapter response installs only on the current adapter and renewals 
   await h.controller.switchPlayer('native', h.controller.snapshot(), 'renewal');
   metadata.resolve({ chapters: [{ start: 0, end: 5000, title: 'Chapter' }] });
   await settle();
-  assert.equal(h.players[0].chapterTracks, undefined);
-  assert.equal(h.players[1].chapterTracks.length, 1);
+  assert.equal(h.players[0].controls.chapters?.length ?? 0, 0);
+  assert.equal(h.players[1].controls.chapters[0].title, 'Chapter');
   await h.controller.switchPlayer('native', h.controller.snapshot(), 'renewal');
   await settle();
-  assert.equal(h.players[2].chapterTracks.length, 1);
+  assert.equal(h.players[2].controls.chapters[0].title, 'Chapter');
   assert.equal(h.requests.filter(request => request.url.endsWith('/chapters')).length, 1);
   h.controller.cleanup();
 });
@@ -1783,7 +1686,7 @@ test('chapter fetch failure keeps sponsor markers and playback available', async
   await settle();
   assert.equal(h.controller.ready, true);
   assert.equal(h.controller.mode, 'native');
-  assert.match(h.players[0].chapterTracks[0].vtt, /00:00:20\.500 --> 00:00:40\.250\nSponsored segment/);
+  assert.deepEqual(h.players[0].controls.segments, h.options.segments);
   h.controller.adapter.video.currentTime = 29;
   h.controller.tick();
   assert.equal(h.controller.adapter.video.currentTime, 40.25);
@@ -1799,73 +1702,36 @@ test('navigation aborts chapter metadata and ignores a late result', async () =>
   assert.equal(request.signal.aborted, true);
   metadata.resolve({ chapters: [{start: 0, end: 5000, title: 'Obsolete'}] });
   await settle();
-  assert.equal(h.players[0].chapterTracks, undefined);
+  assert.equal(h.players[0].controls.chapters?.length ?? 0, 0);
   assert.equal(h.controller.chapters.length, 0);
 });
 
-test('native chapter label opens the hidden menu and rebuilds markers on duration changes', async () => {
-  const h = harness();
-  await h.controller.start;
-  const video = h.controller.adapter.video;
-  const controls = h.players[0].ui.controls;
-  controls.getChapters = () => [{title:'Setup'}];
-  const box = h.doc.createElement('div'), bar = h.doc.createElement('div'), panel = h.doc.createElement('div');
-  const overflow = h.doc.createElement('div'), menu = h.doc.createElement('div'), row = h.doc.createElement('button');
-  const overflowButton = h.doc.createElement('button'), chapterButton = h.doc.createElement('button');
-  overflow.classList.add('shaka-hidden'); menu.classList.add('shaka-hidden');
-  const nodes = { '.shaka-seek-bar-container':bar, '.shaka-controls-button-panel':panel, '.shaka-overflow-menu':overflow, '.shaka-chapters':menu, '.shaka-overflow-menu-button':overflowButton, '.shaka-chapter-button':chapterButton };
-  box.querySelector = selector => nodes[selector];
-  box.querySelectorAll = () => [row];
-  panel.insertBefore = button => panel.append(button);
-  controls.hideSettingsMenus = () => { overflow.classList.add('shaka-hidden'); menu.classList.add('shaka-hidden'); };
-  overflowButton.click = () => overflow.classList.remove('shaka-hidden');
-  chapterButton.click = () => menu.classList.remove('shaka-hidden');
-  const signal = new AbortController();
-  const timeline = new h.win.FeedlrPlayer.NativeTimeline(box, video, controls, signal.signal);
-  video.duration = NaN;
-  timeline.setData([{start:0,end:100,title:'Setup'}], [{start:20,end:40,category:'sponsor'}]);
-  assert.equal(timeline.markers.children.length, 0);
-  video.duration = 100; video.currentTime = 10;
-  video.dispatchEvent(h.event('durationchange'));
-  controls.dispatchEvent(h.event('chaptersupdated'));
-  assert.equal(timeline.markers.children.length, 1);
-  assert.equal(timeline.button.textContent, 'Setup ›');
-  const click = new Event('click', { bubbles:true });
-  timeline.button.dispatchEvent(click);
-  assert.equal(overflow.classList.contains('shaka-hidden'), false);
-  assert.equal(menu.classList.contains('shaka-hidden'), false);
-  assert.equal(click.cancelBubble, true);
-  timeline.button.dispatchEvent(h.event('click'));
-  assert.equal(overflow.classList.contains('shaka-hidden'), true);
-  video.duration = 30;
-  video.dispatchEvent(h.event('durationchange'));
-  assert.equal(timeline.items.at(-1).end, 30);
-  signal.abort(); timeline.destroy(); h.controller.cleanup();
-});
-
-test('native initialization awaits both pinned styles and loads the pinned Shaka script', async () => {
-  const assetURLs = { playerStyle: 'https://feedlr.test/ui-assets/assets/player-style-pinned.css', shakaStyle: 'https://feedlr.test/ui-assets/assets/shaka-style-pinned.css', shakaScript: 'https://feedlr.test/ui-assets/assets/shaka-pinned.js' };
-  const h = harness({ autoMount: false, styleLoads: ['pending', 'pending'], assetURLs });
-  const ui = h.win.shaka.ui;
-  delete h.win.shaka.ui;
-  const append = h.doc.head.append.bind(h.doc.head);
-  h.doc.head.append = (element) => {
-    append(element);
-    if (element.tagName === 'script') queueMicrotask(() => { h.win.shaka.ui = ui; element.onload(); });
-  };
+test('native initialization waits for the pinned style, HLS runtime and controls', async () => {
+  const assetURLs = { playerStyle: '/assets/pinned.css', hlsScript: '/assets/hls-1.6.16.js', controlsScript: '/assets/controls-pinned.js' };
+  const h = harness({ autoMount: false, styleLoads: ['pending'], assetURLs });
+  const { Hls, FeedlrControls } = h.win;
+  delete h.win.Hls;
+  delete h.win.FeedlrControls;
   const controller = h.win.FeedlrPlayer.mount(h.options);
   await settle();
   const styles = h.doc.head.children.filter(element => element.tagName === 'link');
-  assert.deepEqual(styles.map(element => element.href), [assetURLs.playerStyle, assetURLs.shakaStyle]);
-  assert.equal(h.doc.head.children.find(element => element.tagName === 'script').src, assetURLs.shakaScript);
+  assert.deepEqual(styles.map(element => element.href), [assetURLs.playerStyle]);
+  const scripts = h.doc.head.children.filter(element => element.tagName === 'script');
+  assert.deepEqual(scripts.map(element => element.src).sort(), [assetURLs.hlsScript, assetURLs.controlsScript].sort());
   assert.equal(h.players.length, 0);
-  styles[0].onload();
+  h.win.Hls = Hls;
+  scripts.find(element => element.src === assetURLs.hlsScript).onload();
   await settle();
   assert.equal(h.players.length, 0);
-  styles[1].onload();
+  h.win.FeedlrControls = FeedlrControls;
+  scripts.find(element => element.src === assetURLs.controlsScript).onload();
+  await settle();
+  assert.equal(h.players.length, 0);
+  styles[0].onload();
   await controller.start;
   assert.equal(controller.ready, true);
   assert.equal(h.players.length, 1);
+  assert.equal(h.players[0].controls.controller, controller);
   controller.cleanup();
 });
 
@@ -1900,7 +1766,7 @@ test('timed-out native styles discard their cached promise and recover on retry'
 });
 
 test('cleanup while native styles are loading prevents a late player mount', async () => {
-  const h = harness({ styleLoads: ['pending', 'pending'] });
+  const h = harness({ styleLoads: ['pending'] });
   await settle();
   await h.controller.cleanup();
   for (const style of h.doc.head.children.filter(element => element.tagName === 'link')) style.onload();

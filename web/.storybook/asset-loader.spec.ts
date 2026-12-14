@@ -17,8 +17,8 @@ test("the production build pins every playback dependency to a content hash", as
     "assets/js/feedlr-player.js",
     "assets/js/feedlr-podcast-player.js",
     "assets/css/player.css",
-    "assets/vendor/shaka-player.ui.js",
-    "assets/vendor/controls.css",
+    "assets/js/feedlr-controls.js",
+    "assets/vendor/hls.min.js",
   ];
   for (const source of sources) {
     const asset = Object.values(manifest).find((item) => item.src?.endsWith(source));
@@ -29,9 +29,7 @@ test("the production build pins every playback dependency to a content hash", as
     const built = await readFile(new URL(asset?.file ?? "missing-asset", output));
     if (source.endsWith(".css")) {
       // Vite minifies stylesheets imported through ?url, while scripts stay opaque assets.
-      expect(built.toString()).toContain(
-        source.endsWith("player.css") ? ".feedlr-video-page" : ".shaka-controls-container",
-      );
+      expect(built.toString()).toContain(".feedlr-controls");
       expect(built.toString()).not.toMatch(/@import|@font-face/);
       for (const [, dependency] of built.toString().matchAll(/url\(([^)]+)\)/g)) {
         expect(dependency?.trim().replace(/^["']/, "")).toMatch(/^data:/);
@@ -68,7 +66,7 @@ test("a failed player stylesheet can be retried before the real native player mo
   await expect
     .poll(() => video.evaluate((element: HTMLVideoElement) => element.readyState))
     .toBeGreaterThanOrEqual(2);
-  await expect(page.locator(".shaka-controls-container")).toHaveCount(1);
+  await expect(page.locator(".feedlr-controls")).toHaveCount(1);
   await expect(page.locator("link[data-feedlr-player]")).toHaveCount(1);
   await expect(page.locator("link[data-feedlr-player]")).toHaveAttribute(
     "data-feedlr-loaded",
@@ -78,11 +76,11 @@ test("a failed player stylesheet can be retried before the real native player mo
   const assets = await page.evaluate(() => {
     const scripts = Array.from(document.scripts)
       .map((script) => script.src)
-      .filter((url) => /\/(feedlr-player|shaka-player\.ui)(?:-[\w-]+)?\.js(?:\?|$)/.test(url));
+      .filter((url) =>
+        /\/(feedlr-player|feedlr-controls|hls\.min)(?:-[\w-]+)?\.js(?:\?|$)/.test(url),
+      );
     const styles = Array.from(
-      document.querySelectorAll<HTMLLinkElement>(
-        "link[data-feedlr-player],link[data-feedlr-shaka]",
-      ),
+      document.querySelectorAll<HTMLLinkElement>("link[data-feedlr-player]"),
     ).map((link) => link.href);
     return [...scripts, ...styles];
   });
@@ -104,7 +102,7 @@ test("native controls wait for their stylesheet and preserve cleanup while it lo
     release = resolve;
   });
   let requested = false;
-  await context.route(/\/controls(?:-[\w-]+)?\.css(?:\?.*)?$/, async (route) => {
+  await context.route(/\/player(?:-[\w-]+)?\.css(?:\?.*)?$/, async (route) => {
     if (!new URL(route.request().url()).searchParams.has("url")) {
       requested = true;
       await loading;
@@ -118,11 +116,11 @@ test("native controls wait for their stylesheet and preserve cleanup while it lo
   await page.getByRole("link", { name: "Close player" }).click();
   await expect(page.getByRole("heading", { level: 2, name: "New releases" })).toBeVisible();
   release();
-  await expect(page.locator("link[data-feedlr-shaka]")).toHaveAttribute(
+  await expect(page.locator("link[data-feedlr-player]")).toHaveAttribute(
     "data-feedlr-loaded",
     "true",
   );
-  await expect(page.locator("video,.shaka-controls-container")).toHaveCount(0);
+  await expect(page.locator("video,.feedlr-controls")).toHaveCount(0);
 });
 
 test("the podcast route loads its pinned runtime and genuine media adapter", async ({

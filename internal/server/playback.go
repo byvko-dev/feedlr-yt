@@ -26,7 +26,7 @@ import (
 
 type playbackBackend interface {
 	Resolve(context.Context, string, string) playback.Result
-	ResolveAudio(context.Context, string, string) playback.Result
+	ResolveAudioTrack(context.Context, string, string, playback.AudioTrack) playback.Result
 	Manifest(string, string) ([]byte, error)
 	Prefetch(string, string)
 	OpenMedia(context.Context, string, string, string, string, string) (*http.Response, error)
@@ -68,9 +68,9 @@ func registerPlaybackRoutes(app *fiber.App, service playbackBackend, db playback
 	app.Head("/api/videos/:id/storyboards/:index/thumbnail", authenticate, thumbnailRequests, chapters.storyboardThumbnail)
 	// These routes intentionally precede and bypass the generic API limiter and
 	// auth refresh. The service holds concurrency slots for the stream lifetime.
-	app.Get("/api/playback/:session/manifest.mpd", authenticate, routes.manifest)
-	app.Get("/api/playback/:session/media/:resource", authenticate, routes.media)
-	app.Head("/api/playback/:session/media/:resource", authenticate, routes.media)
+	app.Get("/api/playback/:session/manifest.m3u8", authenticate, playbackSameOrigin, routes.manifest)
+	app.Get("/api/playback/:session/media/:resource", authenticate, playbackSameOrigin, routes.media)
+	app.Head("/api/playback/:session/media/:resource", authenticate, playbackSameOrigin, routes.media)
 	// The video page asks for its details before the player starts. Resolving
 	// at the same time hides it behind page loading.
 	app.Get("/api/v1/media/:id", func(c fiber.Ctx) error {
@@ -91,7 +91,7 @@ func registerPlaybackRoutes(app *fiber.App, service playbackBackend, db playback
 				return
 			}
 			switch youtube.VideoType(video.Type) {
-			case youtube.VideoTypeLiveStream, youtube.VideoTypeUpcomingStream, youtube.VideoTypePodcastEpisode:
+			case youtube.VideoTypeUpcomingStream, youtube.VideoTypePodcastEpisode:
 				return
 			}
 			service.Prefetch(user, id)
@@ -153,8 +153,10 @@ func (r playbackRoutes) resolve(c fiber.Ctx) error {
 		return c.SendStatus(fiber.StatusBadRequest)
 	}
 	var request struct {
-		Mode      string `json:"mode"`
-		AudioOnly bool   `json:"audioOnly"`
+		Mode          string `json:"mode"`
+		AudioOnly     bool   `json:"audioOnly"`
+		AudioLanguage string `json:"audioLanguage"`
+		AudioName     string `json:"audioName"`
 	}
 	if len(c.Body()) > 1024 {
 		return c.SendStatus(fiber.StatusRequestEntityTooLarge)
@@ -189,20 +191,25 @@ func (r playbackRoutes) resolve(c fiber.Ctx) error {
 	}
 	if request.Mode != "iframe" {
 		switch youtube.VideoType(video.Type) {
-		case youtube.VideoTypeLiveStream, youtube.VideoTypeUpcomingStream:
+		case youtube.VideoTypeUpcomingStream:
 			result.Reason = "live_or_upcoming"
 		case youtube.VideoTypePodcastEpisode:
 			return c.SendStatus(fiber.StatusBadRequest)
 		default:
 			if request.AudioOnly {
-				result = r.service.ResolveAudio(ctx, user, id)
+				result = r.service.ResolveAudioTrack(ctx, user, id, playback.AudioTrack{Language: request.AudioLanguage, Name: request.AudioName})
 			} else {
 				result = r.service.Resolve(ctx, user, id)
 			}
 		}
 	}
 	metrics.ObservePlayback("selection", result.Reason)
-	return c.JSON(fiber.Map{"mode": result.Mode, "reason": result.Reason, "progress": progress, "manifestUrl": result.ManifestURL, "expiresAt": result.ExpiresAt, "audioOnly": result.AudioOnly, "qualities": result.Qualities})
+	payload := fiber.Map{"mode": result.Mode, "reason": result.Reason, "progress": progress, "manifestUrl": result.ManifestURL, "expiresAt": result.ExpiresAt, "audioOnly": result.AudioOnly, "qualities": result.Qualities, "isLive": result.IsLive}
+	if result.AudioOnly {
+		payload["audioTracks"] = result.AudioTracks
+		payload["selectedAudio"] = result.SelectedAudio
+	}
+	return c.JSON(payload)
 }
 
 func (r playbackRoutes) manifest(c fiber.Ctx) error {
@@ -210,7 +217,7 @@ func (r playbackRoutes) manifest(c fiber.Ctx) error {
 	if err != nil {
 		return playbackError(c, err)
 	}
-	c.Set("Content-Type", "application/dash+xml")
+	c.Set("Content-Type", playback.HLSContentType)
 	return c.Send(manifest)
 }
 
@@ -219,7 +226,11 @@ func (r playbackRoutes) media(c fiber.Ctx) error {
 	// client disconnect cancellation. The body owns this independent deadline;
 	// fasthttp closes it when streaming completes or a downstream write fails.
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	response, err := r.service.OpenMedia(ctx, c.Locals("playback_user").(string), c.Params("session"), c.Params("resource"), c.Method(), c.Get("Range"))
+	resource := c.Params("resource")
+	if token := c.Query("t"); token != "" {
+		resource += "?t=" + token
+	}
+	response, err := r.service.OpenMedia(ctx, c.Locals("playback_user").(string), c.Params("session"), resource, c.Method(), c.Get("Range"))
 	if err != nil {
 		cancel()
 		switch {

@@ -35,9 +35,11 @@ Core functionality is complete and working reliably. Implemented in this reposit
 Copy `.env.example` to `.env` and fill in the API credentials. Feedlr stores
 its data in Postgres; `docker compose up -d db` starts one that matches the
 example `DATABASE_URL`.
-Set `NATIVE_PLAYBACK_ENABLED="true"` to play videos natively. feedlr asks
-YouTube's player API for streams the way its visionOS app does and proxies them;
-it needs no other service.
+Set `NATIVE_PLAYBACK_ENABLED="true"` to play videos natively. Feedlr links
+youtube-tv-core through cgo to resolve public YouTube HLS streams without an
+account. It proxies playlists and media to hls.js under the viewer's session.
+Install Rust and a C compiler locally. `task core` builds the pinned library
+before standalone Go commands. The Docker build includes both toolchains.
 
 Run locally:
 

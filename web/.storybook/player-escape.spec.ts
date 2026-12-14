@@ -86,22 +86,26 @@ test("menus and playlist dialogs consume Escape before the podcast route", async
   await expect(page.getByRole("heading", { level: 2, name: "New releases" })).toBeVisible();
 });
 
-test("native Shaka menus consume Escape before closing video", async ({ page }, info) => {
+test("native settings and quality menus consume Escape before closing video", async ({
+  page,
+}, info) => {
   const viewport = info.project.name === "phone" ? "mobile" : "desktop";
   await ready(page, "video", `playback-screens--video-${viewport}`);
-  await page.locator(".shaka-overflow-menu-button").click();
-  const overflow = page.locator(".shaka-overflow-menu");
-  await expect(overflow).toBeVisible();
+  const settings = page.getByRole("button", { name: "More settings" });
+  const panel = page.locator('.feedlr-panel[role="dialog"]');
+  await settings.click();
+  await expect(panel).toBeVisible();
   await page.keyboard.press("Escape");
-  await expect(overflow).toBeHidden();
+  await expect(panel).toBeHidden();
   await expect(page.locator(".playback-video")).toBeVisible();
-  await page.locator(".shaka-overflow-menu-button").click();
-  await page.locator(".shaka-overflow-menu .shaka-resolution-button").click();
-  const resolutions = page.locator(".shaka-resolutions");
-  await expect(resolutions).toBeVisible();
+  await settings.click();
+  await panel.getByRole("button", { name: /Quality/ }).click();
+  await expect(panel.getByText(/360p/)).toBeVisible();
   await page.keyboard.press("Escape");
-  await expect(resolutions).toBeHidden();
+  await expect(panel).toBeHidden();
   await expect(page.locator(".playback-video")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("heading", { level: 2, name: "New releases" })).toBeVisible();
 });
 
 test("a native menu closing before the route key handler still owns its Escape", async ({
@@ -109,25 +113,22 @@ test("a native menu closing before the route key handler still owns its Escape",
 }, info) => {
   const viewport = info.project.name === "phone" ? "mobile" : "desktop";
   await ready(page, "video", `playback-screens--video-${viewport}`);
-  await page.locator(".shaka-overflow-menu-button").click();
-  const overflow = page.locator(".shaka-overflow-menu");
-  await expect(overflow).toBeVisible();
-  await page.evaluate(() => {
+  await page.getByRole("button", { name: "More settings" }).click();
+  const panel = page.locator(".feedlr-panel");
+  await expect(panel).toBeVisible();
+  await panel.evaluate((element) => {
     document.addEventListener(
       "keydown",
       (event) => {
-        if (event.key !== "Escape") {
-          return;
-        }
-        for (const menu of document.querySelectorAll(".shaka-overflow-menu,.shaka-settings-menu")) {
-          menu.classList.add("shaka-hidden");
+        if (event.key === "Escape") {
+          element.setAttribute("hidden", "");
         }
       },
       { capture: true, once: true },
     );
   });
   await page.keyboard.press("Escape");
-  await expect(overflow).toBeHidden();
+  await expect(panel).toBeHidden();
   await expect(page.locator(".playback-video")).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(page.getByRole("heading", { level: 2, name: "New releases" })).toBeVisible();

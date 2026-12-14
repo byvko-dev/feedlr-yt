@@ -11,6 +11,12 @@ RUN npm --prefix web ci
 COPY . ./
 RUN npm run build
 
+FROM rust:1.91.1-bookworm AS core-builder
+
+WORKDIR /workspace
+COPY scripts/build-youtube-tv-core.sh scripts/
+RUN scripts/build-youtube-tv-core.sh
+
 FROM golang:1.27.3-bookworm AS builder
 
 WORKDIR /workspace
@@ -21,6 +27,8 @@ RUN --mount=type=cache,target=$GOPATH/pkg/mod go mod download
 
 COPY . ./
 COPY --from=frontend-builder /workspace/assets /workspace/assets
+COPY --from=core-builder /workspace/third_party/youtube-tv-core/core/include third_party/youtube-tv-core/core/include
+COPY --from=core-builder /workspace/third_party/youtube-tv-core/core/target/release/libyoutube_tv_core.a third_party/youtube-tv-core/core/target/release/
 
 # build the final binary
 RUN --mount=type=cache,target=$GOPATH/pkg/mod CGO_ENABLED=1 GOOS=linux go build -ldflags='-s -w' -trimpath -o app .
