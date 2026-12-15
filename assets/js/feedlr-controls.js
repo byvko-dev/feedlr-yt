@@ -84,7 +84,6 @@
     const chapter = element(chapters, "span", "fp-chapter");
     element(row, "div", "fp-space");
     const speed = button(row, null, "1×", () => show("Playback speed", speed));
-    speed.setAttribute("aria-label", "Playback speed");
     speed.classList.add("fp-speed");
     const settings = button(row, "settings", "More settings", () => show("Settings", settings));
     if (document.pictureInPictureEnabled && !controller.audioOnly && !mobile) {
@@ -238,8 +237,10 @@
       live.textContent = atEdge ? "Live" : "Go live";
       chapters.hidden = !items.length;
       chapter.textContent = at(position)?.title || "Chapters";
+      chapters.setAttribute("aria-label", chapter.textContent === "Chapters" ? "Chapters" : `Chapters: ${chapter.textContent}`);
       if (video.paused) icon(play, "play", "Play"); else icon(play, "pause", "Pause");
       speed.textContent = `${video.playbackRate}×`;
+      speed.setAttribute("aria-label", `Playback speed: ${speed.textContent}`);
       volume.value = video.muted ? 0 : video.volume * 100;
     }
     function previewAt(seconds) {
