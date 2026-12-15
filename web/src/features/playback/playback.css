@@ -133,12 +133,6 @@
   object-fit: contain;
 }
 
-/* Shaka appends an ad clock beside its time control even without an ad.
-   Keep the empty disabled button out of the controls and accessibility tree. */
-.playback-video-engine .shaka-ad-info:empty {
-  display: none;
-}
-
 .playback-stage-loading {
   position: absolute;
   inset: 0;
@@ -575,17 +569,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .playback-video-engine path:has(animateTransform) {
-    display: none;
-  }
-
-  .playback-video-engine
-    :where(
-      .shaka-controls-container,
-      .shaka-bottom-controls,
-      .shaka-overflow-menu,
-      .shaka-settings-menu
-    ) {
+  .playback-video-engine :where(.feedlr-controls, .feedlr-panel) {
     transition: none;
   }
 }

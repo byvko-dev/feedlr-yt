@@ -1,12 +1,12 @@
 package playback
 
 import (
+	"bufio"
 	"context"
-	"encoding/binary"
 	"fmt"
 	"io"
 	"net/http"
-	"strconv"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -23,10 +23,13 @@ type healthState struct {
 	checking      chan struct{}
 }
 
-// available reports false only while a failed check holds the circuit open.
+// Available starts a background media probe on a cold or stale replica.
 // It never makes a viewer wait: an extraction is as slow as a check, so an
 // expired result starts a new check in the background instead.
-func (s *Service) available() bool {
+func (s *Service) Available() bool {
+	if s.config.ForceIframe {
+		return false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
@@ -143,61 +146,63 @@ func (s *Service) probe(ctx context.Context, id string, interior bool) error {
 	if err != nil {
 		return err
 	}
-	seen := map[string]bool{}
-	for _, res := range r.Resources {
-		if seen[res.Kind] {
-			continue
-		}
-		seen[res.Kind] = true
-		start := int64(0)
-		if interior {
-			// Mid-file: googlevideo once served only a stream's first MiB.
-			start = 65536
-			if u, _, err := mediaURL(res.URL); err == nil {
-				if size, err := strconv.ParseInt(u.Query().Get("clen"), 10, 64); err == nil && size/2 > start+65536 {
-					start = size / 2
-				}
-			}
-		}
-		response, err := s.request(ctx, http.MethodGet, res.URL, fmt.Sprintf("bytes=%d-%d", start, start+65535))
+	for _, playlist := range []string{r.selectAudio(AudioTrack{}).url, r.Video} {
+		child, err := s.request(ctx, http.MethodGet, playlist, "", r.Headers)
 		if err != nil {
 			return err
 		}
-		err = validateProbe(response, start)
+		base, _ := url.Parse(playlist)
+		var segment string
+		scan := bufio.NewScanner(io.LimitReader(child.Body, 1<<20))
+		if child.StatusCode == 200 && scan.Scan() && scan.Text() == "#EXTM3U" {
+			for scan.Scan() {
+				line := strings.TrimSpace(scan.Text())
+				if line == "" || strings.HasPrefix(line, "#") {
+					continue
+				}
+				second := segment != ""
+				segment = line
+				if !interior || second {
+					break
+				}
+			}
+		}
+		child.Body.Close()
+		u, _, err := mediaURL(base, segment)
+		if err != nil {
+			return err
+		}
+		response, err := s.request(ctx, http.MethodGet, u.String(), "", r.Headers)
+		if err != nil {
+			return err
+		}
+		err = validateProbe(response)
 		response.Body.Close()
 		if err != nil {
 			return err
 		}
-		if len(seen) == 2 {
-			return nil
-		}
 	}
-	return fmt.Errorf("missing probe streams")
+	return nil
 }
-func validateProbe(r *http.Response, start int64) error {
-	if r.StatusCode != http.StatusPartialContent || r.ContentLength != 65536 {
-		return fmt.Errorf("invalid partial response")
-	}
-	var first, last, total int64
-	cr := r.Header.Get("Content-Range")
-	if _, err := fmt.Sscanf(cr, "bytes %d-%d/%d", &first, &last, &total); err != nil || first != start || last != start+65535 || total <= last || cr != fmt.Sprintf("bytes %d-%d/%d", first, last, total) {
-		return fmt.Errorf("invalid content range")
+func validateProbe(r *http.Response) error {
+	if r.StatusCode != http.StatusOK {
+		return fmt.Errorf("invalid segment response")
 	}
 	mime := strings.SplitN(r.Header.Get("Content-Type"), ";", 2)[0]
 	if !strings.HasPrefix(mime, "audio/") && !strings.HasPrefix(mime, "video/") && mime != "application/octet-stream" {
 		return fmt.Errorf("invalid media content type")
 	}
-	data, err := io.ReadAll(io.LimitReader(r.Body, 65537))
-	if err != nil || len(data) != 65536 {
+	data, err := io.ReadAll(io.LimitReader(r.Body, 65536))
+	if err != nil || len(data) < 376 || (r.ContentLength >= 0 && int64(len(data)) != min(r.ContentLength, 65536)) {
 		return fmt.Errorf("incomplete probe bytes")
 	}
-	if start == 0 {
-		// ISO BMFF starts with a file type/segment box; WebM starts with EBML.
-		mp4 := string(data[4:8]) == "ftyp" || string(data[4:8]) == "styp"
-		webm := binary.BigEndian.Uint32(data[:4]) == 0x1a45dfa3
-		if !mp4 && !webm {
-			return fmt.Errorf("invalid media signature (%s)", strconv.Itoa(len(data)))
-		}
+	// Packed AAC with ID3 timestamps, MPEG-TS or fragmented MP4.
+	if string(data[:3]) == "ID3" || (data[0] == 0x47 && data[188] == 0x47) || (data[0] == 0xff && data[1]&0xf6 == 0xf0) {
+		return nil
 	}
-	return nil
+	switch string(data[4:8]) {
+	case "ftyp", "styp", "moof", "sidx":
+		return nil
+	}
+	return fmt.Errorf("invalid media signature")
 }

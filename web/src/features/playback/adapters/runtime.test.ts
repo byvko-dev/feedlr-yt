@@ -10,9 +10,6 @@ vi.mock("@/lib/api/client", () => ({ request: vi.fn() }));
 vi.mock("../../../../../assets/css/player.css?url", () => ({
   default: "/ui-assets/assets/player-fixture.css",
 }));
-vi.mock("../../../../../assets/vendor/controls.css?url", () => ({
-  default: "/ui-assets/assets/controls-fixture.css",
-}));
 vi.mock("@/lib/api/queries", () => ({
   keys: { all: ["feedlr"] },
   patchMedia: vi.fn((value) => value),
@@ -207,8 +204,8 @@ describe("player stylesheet recovery", () => {
         | Parameters<NonNullable<Window["FeedlrPlayer"]>["mount"]>[0]
         | undefined;
       expect(options?.assetURLs.playerStyle).toBe(next?.href);
-      expect(options?.assetURLs.shakaScript).toContain("shaka-player.ui");
-      expect(options?.assetURLs.shakaStyle).toContain("controls");
+      expect(options?.assetURLs.controlsScript).toContain("feedlr-controls.js");
+      expect(options?.assetURLs.hlsScript).toContain("hls.min.js");
       stop();
       await vi.waitFor(() => expect(queryClient.invalidateQueries).toHaveBeenCalled());
     });

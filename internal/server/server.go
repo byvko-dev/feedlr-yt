@@ -74,6 +74,11 @@ func newApp(db database.Client, ses *sessions.SessionClient, assets fs.FS, wa *w
 	}
 
 	playbackService := newPlaybackService(db)
+	server.Hooks().OnListen(func(fiber.ListenData) error {
+		// Probe this replica's egress before the first viewer needs it.
+		playbackService.Available()
+		return nil
+	})
 	registerPlaybackRoutes(server, playbackService, db, ses)
 	registerMediaAssets(server, db)
 	webapi.Register(server, db, ses, wa)

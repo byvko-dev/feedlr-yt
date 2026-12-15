@@ -1,5 +1,5 @@
 // Package playback resolves videos through YouTube's player API into
-// user-bound, short-lived same-origin DASH sessions. It never exposes extraction URLs to clients.
+// user-bound, short-lived same-origin HLS sessions. It never exposes extraction URLs to clients.
 package playback
 
 import (
@@ -28,16 +28,14 @@ var (
 	ErrInvalidRange    = errors.New("invalid byte range")
 	ErrInvalidManifest = errors.New("invalid playback manifest")
 	videoIDPattern     = regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`)
-	byteSpan           = regexp.MustCompile(`^[0-9]+-[0-9]+$`)
 	rangePattern       = regexp.MustCompile(`^bytes=(?:[0-9]+-[0-9]*|-[0-9]+)$`)
 	googleVideoHost    = regexp.MustCompile(`^[a-zA-Z0-9-]+\.googlevideo\.com$`)
 )
 
 type Config struct {
 	ForceIframe bool
-	// HTTPClient reaches googlevideo; APIClient reaches YouTube's player API.
+	// HTTPClient reaches googlevideo. The core owns player requests.
 	HTTPClient *http.Client
-	APIClient  *http.Client
 	// Observe must be safe for concurrent calls; events and reasons are bounded.
 	Observe func(event, reason string)
 	// Store shares sessions with other replicas, so a player's manifest and
@@ -51,12 +49,15 @@ type Store interface {
 	GetPlaybackSession(ctx context.Context, id string) (userID string, manifest, resources []byte, expiresAt time.Time, err error)
 }
 type Result struct {
-	Mode        string    `json:"mode"`
-	Reason      string    `json:"reason"`
-	ManifestURL string    `json:"manifestUrl,omitempty"`
-	ExpiresAt   time.Time `json:"expiresAt,omitzero"`
-	Qualities   []Quality `json:"qualities,omitempty"`
-	AudioOnly   bool      `json:"audioOnly,omitempty"`
+	Mode          string       `json:"mode"`
+	Reason        string       `json:"reason"`
+	ManifestURL   string       `json:"manifestUrl,omitempty"`
+	ExpiresAt     time.Time    `json:"expiresAt,omitzero"`
+	Qualities     []Quality    `json:"qualities,omitempty"`
+	AudioOnly     bool         `json:"audioOnly,omitempty"`
+	AudioTracks   []AudioTrack `json:"audioTracks,omitempty"`
+	SelectedAudio *AudioTrack  `json:"selectedAudio,omitempty"`
+	IsLive        bool         `json:"isLive"`
 }
 type Quality struct {
 	Width  int `json:"width"`
@@ -65,25 +66,25 @@ type Quality struct {
 type session struct {
 	UserID    string
 	Manifest  []byte
-	Resources []resource
+	Resources resources
 	ExpiresAt time.Time
 	Created   time.Time
 }
 type Service struct {
-	config       Config
-	api          *http.Client
-	visitor      visitor
-	client       *http.Client
-	ctx          context.Context
-	cancel       context.CancelFunc
-	now          func() time.Time
-	mu           sync.Mutex
-	sessions     map[string]*session
-	resolving    map[string]int
-	media        map[string]int
-	resolveCount int
-	mediaCount   int
-	flight       singleflight.Group
+	config        Config
+	coreBaseURL   string // loopback player fixture in tests
+	client        *http.Client
+	ctx           context.Context
+	cancel        context.CancelFunc
+	now           func() time.Time
+	mu            sync.Mutex
+	sessions      map[string]*session
+	resolving     map[string]int
+	media         map[string]int
+	resolveCount  int
+	mediaCount    int
+	playlistCount int
+	flight        singleflight.Group
 	// extracted keeps each video's resolution while its URLs stay usable, so
 	// reopening a video or renewing a session skips asking YouTube again.
 	extracted   map[string]*resolved
@@ -92,10 +93,7 @@ type Service struct {
 }
 
 func New(config Config) (*Service, error) {
-	s := &Service{config: config, api: config.APIClient, now: time.Now, sessions: map[string]*session{}, extracted: map[string]*resolved{}, resolving: map[string]int{}, media: map[string]int{}, extractions: make(chan struct{}, 8)}
-	if s.api == nil {
-		s.api = &http.Client{Timeout: 10 * time.Second}
-	}
+	s := &Service{config: config, now: time.Now, sessions: map[string]*session{}, extracted: map[string]*resolved{}, resolving: map[string]int{}, media: map[string]int{}, extractions: make(chan struct{}, 8)}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	if config.HTTPClient != nil {
 		c := *config.HTTPClient
@@ -120,17 +118,22 @@ func (s *Service) fallback(reason string) Result {
 }
 
 func (s *Service) Resolve(ctx context.Context, userID, videoID string) Result {
-	return s.resolve(ctx, userID, videoID, false)
+	return s.resolve(ctx, userID, videoID, nil)
 }
 
 // ResolveAudio creates an audio-only session: neither the manifest nor its
 // resource allowlist exposes a video stream. Shared health checks still probe
 // both audio and video, independently of the viewer's selected playback mode.
 func (s *Service) ResolveAudio(ctx context.Context, userID, videoID string) Result {
-	return s.resolve(ctx, userID, videoID, true)
+	return s.ResolveAudioTrack(ctx, userID, videoID, AudioTrack{})
 }
 
-func (s *Service) resolve(ctx context.Context, userID, videoID string, audioOnly bool) Result {
+// ResolveAudioTrack keeps the viewer's rendition when switching to audio only.
+func (s *Service) ResolveAudioTrack(ctx context.Context, userID, videoID string, track AudioTrack) Result {
+	return s.resolve(ctx, userID, videoID, &track)
+}
+
+func (s *Service) resolve(ctx context.Context, userID, videoID string, audio *AudioTrack) Result {
 	if userID == "" {
 		return s.fallback("guest")
 	}
@@ -160,7 +163,7 @@ func (s *Service) resolve(ctx context.Context, userID, videoID string, audioOnly
 		}
 		s.mu.Unlock()
 	}()
-	if !s.available() {
+	if !s.Available() {
 		return s.fallback("health_unavailable")
 	}
 	// Coalesce extraction, but create a different opaque session for each user.
@@ -187,16 +190,13 @@ func (s *Service) resolve(ctx context.Context, userID, videoID string, audioOnly
 	if !r.ExpiresAt.After(s.now().Add(2 * time.Minute)) {
 		return s.fallback("expired_urls")
 	}
-	qualities := r.qualities()
-	if audioOnly {
-		r = r.audioOnly()
-	}
 	var entropy [24]byte
 	if _, err := rand.Read(entropy[:]); err != nil {
 		return s.fallback("internal_error")
 	}
 	id := base64.RawURLEncoding.EncodeToString(entropy[:])
-	manifest, err := r.manifest(id)
+	result := Result{Mode: "native", Reason: "ready", ManifestURL: "/api/playback/" + id + "/manifest.m3u8", ExpiresAt: r.ExpiresAt, Qualities: r.Qualities, AudioOnly: audio != nil, IsLive: r.IsLive}
+	manifest, targets, err := r.manifest(audio, &result)
 	if err != nil {
 		return s.fallback("invalid_manifest")
 	}
@@ -224,10 +224,10 @@ func (s *Service) resolve(ctx context.Context, userID, videoID string, audioOnly
 		s.mu.Unlock()
 		return s.fallback("busy")
 	}
-	s.sessions[id] = &session{userID, manifest, r.Resources, r.ExpiresAt, s.now()}
+	s.sessions[id] = &session{userID, manifest, targets, r.ExpiresAt, s.now()}
 	s.mu.Unlock()
 	if s.config.Store != nil {
-		resources, err := json.Marshal(r.Resources)
+		resources, err := json.Marshal(targets)
 		if err == nil {
 			err = s.config.Store.SavePlaybackSession(ctx, id, userID, manifest, resources, r.ExpiresAt)
 		}
@@ -240,16 +240,19 @@ func (s *Service) resolve(ctx context.Context, userID, videoID string, audioOnly
 		}
 	}
 	s.observe("resolution", "native")
-	return Result{Mode: "native", Reason: "ready", ManifestURL: "/api/playback/" + id + "/manifest.mpd", ExpiresAt: r.ExpiresAt, Qualities: qualities, AudioOnly: audioOnly}
+	return result
 }
 
-// ResolveTimeout bounds one resolution: a visitor id and a player request,
-// usually together under half a second.
+// ResolveTimeout bounds the anonymous core call and the master playlist fetch.
 const ResolveTimeout = 8 * time.Second
 
 // cacheMargin keeps a cached resolution only while a new session from it
 // still lasts long enough to be worth playing before renewal.
 const cacheMargin = 30 * time.Minute
+
+// Re-check live status promptly when a broadcast becomes a replay, without
+// shortening the lifetime of any session already playing that broadcast.
+const liveCacheTTL = 30 * time.Second
 
 // Prefetch starts resolving a video for a signed-in viewer without creating a
 // session, so a following Resolve finds it cached or already in flight.
@@ -267,7 +270,7 @@ func (s *Service) extractShared(videoID string) (any, error) {
 	s.mu.Lock()
 	cached := s.extracted[videoID]
 	s.mu.Unlock()
-	if cached != nil && cached.ExpiresAt.After(s.now().Add(cacheMargin)) {
+	if cached != nil && cached.cacheUntil.After(s.now()) {
 		return cached, nil
 	}
 	select {
@@ -280,9 +283,14 @@ func (s *Service) extractShared(videoID string) (any, error) {
 	defer cancel()
 	r, err := s.extract(work, videoID)
 	if err == nil {
+		now := s.now()
+		r.cacheUntil = r.ExpiresAt.Add(-cacheMargin)
+		if r.IsLive && r.cacheUntil.After(now.Add(liveCacheTTL)) {
+			r.cacheUntil = now.Add(liveCacheTTL)
+		}
 		s.mu.Lock()
 		for id, v := range s.extracted {
-			if !v.ExpiresAt.After(s.now().Add(cacheMargin)) {
+			if !v.cacheUntil.After(now) {
 				delete(s.extracted, id)
 			}
 		}
@@ -295,12 +303,21 @@ func (s *Service) extractShared(videoID string) (any, error) {
 }
 
 // request fetches a signed googlevideo URL as the app it was issued for.
-func (s *Service) request(ctx context.Context, method, target, byteRange string) (*http.Response, error) {
+func (s *Service) request(ctx context.Context, method, target, byteRange string, headers map[string]string) (*http.Response, error) {
+	_, expiry, err := mediaURL(nil, target)
+	if err != nil {
+		return nil, err
+	}
+	if !expiry.IsZero() && !expiry.After(s.now()) {
+		return nil, ErrExpired
+	}
 	req, err := http.NewRequestWithContext(ctx, method, target, nil)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", visionOSAgent)
+	for name, value := range headers {
+		req.Header.Set(name, value)
+	}
 	req.Header.Set("Accept-Encoding", "identity")
 	if byteRange != "" {
 		req.Header.Set("Range", byteRange)
@@ -339,13 +356,14 @@ func (s *Service) load(id string) {
 	if err != nil {
 		return
 	}
-	var resources []resource
-	if err := json.Unmarshal(raw, &resources); err != nil {
+	var targets resources
+	if err := json.Unmarshal(raw, &targets); err != nil || len(targets.Key) != 32 {
 		return
 	}
 	s.mu.Lock()
 	if _, ok := s.sessions[id]; !ok && len(s.sessions) < 2048 {
-		s.sessions[id] = &session{userID, manifest, resources, expiresAt, s.now()}
+		// The route parameter may alias a reusable Fiber request buffer.
+		s.sessions[strings.Clone(id)] = &session{userID, manifest, targets, expiresAt, s.now()}
 	}
 	s.mu.Unlock()
 }
@@ -361,7 +379,11 @@ func (s *Service) Manifest(userID, id string) ([]byte, error) {
 	return append([]byte(nil), v.Manifest...), nil
 }
 
-// OpenMedia returns a streaming response. The caller MUST close Body, including
+// Bound the number of outstanding spools, including slow downstream clients.
+const maxPlaylists = 4
+
+// OpenMedia takes the resource filename including its opaque ?t= query.
+// It returns a streaming response. The caller MUST close Body, including
 // for HEAD and error HTTP statuses; Close cancels upstream work and frees a slot.
 func (s *Service) OpenMedia(ctx context.Context, userID, id, resourceID, method, byteRange string) (*http.Response, error) {
 	if method != http.MethodGet && method != http.MethodHead {
@@ -377,17 +399,16 @@ func (s *Service) OpenMedia(ctx context.Context, userID, id, resourceID, method,
 		s.mu.Unlock()
 		return nil, err
 	}
-	index, err := strconv.Atoi(resourceID)
-	if err != nil || index < 0 || index >= len(v.Resources) {
-		s.mu.Unlock()
-		return nil, ErrNotFound
-	}
-	if s.mediaCount >= 64 || s.media[userID] >= 8 {
+	path, _, _ := strings.Cut(resourceID, "?")
+	playlist := strings.HasSuffix(path, ".m3u8")
+	if s.mediaCount >= 64 || s.media[userID] >= 8 || (playlist && s.playlistCount >= maxPlaylists) {
 		s.mu.Unlock()
 		return nil, ErrBusy
 	}
-	target := v.Resources[index]
 	s.mediaCount++
+	if playlist {
+		s.playlistCount++
+	}
 	s.media[userID]++
 	s.mu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
@@ -395,13 +416,16 @@ func (s *Service) OpenMedia(ctx context.Context, userID, id, resourceID, method,
 		cancel()
 		s.mu.Lock()
 		s.mediaCount--
+		if playlist {
+			s.playlistCount--
+		}
 		s.media[userID]--
 		if s.media[userID] == 0 {
 			delete(s.media, userID)
 		}
 		s.mu.Unlock()
 	}
-	r, err := s.request(ctx, method, target.URL, byteRange)
+	r, err := s.openResource(ctx, v.Resources, resourceID, method, byteRange)
 	if err != nil {
 		release()
 		s.observe("media", "upstream_error")
@@ -414,6 +438,9 @@ func (s *Service) OpenMedia(ctx context.Context, userID, id, resourceID, method,
 		// Upstream diagnostic pages can contain signed URLs.
 		// Preserve the status (and a 416 Content-Range), never its error body.
 		r.Body.Close()
+		if r.StatusCode < 400 {
+			r.StatusCode = http.StatusBadGateway
+		}
 		const message = "Media unavailable\n"
 		r.Body = io.NopCloser(strings.NewReader(message))
 		r.ContentLength = int64(len(message))
@@ -422,7 +449,12 @@ func (s *Service) OpenMedia(ctx context.Context, userID, id, resourceID, method,
 		r.Header.Del("Location")
 		r.Header.Del("Set-Cookie")
 	}
-	r.Body = &releasedBody{ReadCloser: r.Body, release: release}
+	body := &releasedBody{ReadCloser: r.Body, release: release}
+	if playlist {
+		// Unlike an HTTP body, an open spool does not observe cancellation.
+		context.AfterFunc(ctx, func() { body.Close() })
+	}
+	r.Body = body
 	return r, nil
 }
 
@@ -432,4 +464,8 @@ type releasedBody struct {
 	release func()
 }
 
-func (b *releasedBody) Close() error { err := b.ReadCloser.Close(); b.once.Do(b.release); return err }
+func (b *releasedBody) Close() error {
+	var err error
+	b.once.Do(func() { err = b.ReadCloser.Close(); b.release() })
+	return err
+}

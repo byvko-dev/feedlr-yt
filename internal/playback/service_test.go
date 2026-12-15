@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -24,10 +23,13 @@ import (
 
 const testHost = "rr1---sn-test.googlevideo.com"
 
-// fakeYouTube stands in for YouTube's player API and for googlevideo, which serves an MP4
-// whose ftyp and moov end at byte 99 and whose sidx spans bytes 100-200.
+// The real Rust core calls the loopback player. Only Go's media transport is redirected.
 type fakeYouTube struct {
 	server       *httptest.Server
+	coreServer   *httptest.Server
+	sequence     atomic.Int64
+	replay       atomic.Bool
+	redirect     atomic.Bool
 	client       *http.Client
 	extractions  atomic.Int64
 	probes       atomic.Int64
@@ -55,13 +57,32 @@ func newFake(t *testing.T) *fakeYouTube {
 	t.Helper()
 	f := &fakeYouTube{disconnected: make(chan struct{}, 16)}
 	media := mp4Head()
+	f.coreServer = httptest.NewServer(http.HandlerFunc(f.player))
+	t.Cleanup(f.coreServer.Close)
 	f.server = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/youtubei/") {
-			f.player(w, r)
+		if r.Host != testHost || !strings.Contains(r.UserAgent(), "Safari") {
+			http.NotFound(w, r)
 			return
 		}
-		if r.Host != testHost || r.URL.Path != "/videoplayback" || r.Header.Get("User-Agent") != visionOSAgent {
+		switch r.URL.Path {
+		case "/master":
+			fmt.Fprint(w, `#EXTM3U
+#EXT-X-MEDIA:URI="audio.m3u8",TYPE=AUDIO,GROUP-ID="234",NAME="Default",DEFAULT=YES
+#EXT-X-STREAM-INF:BANDWIDTH=24000000,CODECS="vp09.00.51.08,mp4a.40.2",RESOLUTION=3840x2160,FRAME-RATE=60,AUDIO="234"
+video.m3u8
+`)
+			return
+		case "/video.m3u8", "/audio.m3u8":
+			kind := strings.TrimSuffix(r.URL.Path[1:], ".m3u8")
+			fmt.Fprintf(w, "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:%d\n#EXT-X-MAP:URI=\"/videoplayback?mime=%s/mp4\",BYTERANGE=\"100@0\"\n#EXTINF:5,\n%s\n", f.sequence.Add(1), kind, mediaFixtureURL(time.Now().Add(time.Hour).Unix(), kind+"/mp4", kind))
+			return
+		case "/videoplayback":
+		default:
 			http.NotFound(w, r)
+			return
+		}
+		if f.redirect.Load() {
+			http.Redirect(w, r, "https://example.invalid/", 302)
 			return
 		}
 		if r.URL.Query().Get("mime") == "video/mp4" {
@@ -71,19 +92,17 @@ func newFake(t *testing.T) *fakeYouTube {
 			http.Error(w, "unavailable "+r.URL.RawQuery, 503)
 			return
 		}
+		w.Header().Set("Content-Type", r.URL.Query().Get("mime"))
 		var first, last int64
 		if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &first, &last); err != nil {
-			first = 0
-			last = 65535
+			f.probes.Add(1)
+			w.Write(media[:65536])
+			return
 		}
 		if last < first {
 			w.WriteHeader(416)
 			return
 		}
-		if last-first == 65535 {
-			f.probes.Add(1)
-		}
-		w.Header().Set("Content-Type", r.URL.Query().Get("mime"))
 		w.Header().Set("Content-Length", strconv.FormatInt(last-first+1, 10))
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", first, last, len(media)))
 		w.Header().Set("Accept-Ranges", "bytes")
@@ -117,7 +136,7 @@ func mediaFixtureURL(exp int64, mime, id string) string {
 
 // player answers YouTube's player API for a video with one audio and one video stream.
 func (f *fakeYouTube) player(w http.ResponseWriter, r *http.Request) {
-	if r.Host != "www.youtube.com" || r.Header.Get("User-Agent") != visionOSAgent {
+	if r.Header.Get("Authorization") != "" {
 		http.NotFound(w, r)
 		return
 	}
@@ -144,52 +163,42 @@ func (f *fakeYouTube) player(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if f.invalid.Load() {
-		fmt.Fprint(w, `{"playabilityStatus":{"status":"OK"},"streamingData":{"adaptiveFormats":[{"bad"`)
+		fmt.Fprint(w, `{"playabilityStatus":{"status":"OK"},"streamingData":{"hlsManifestUrl":"https://example.org/bad"}}`)
 		return
 	}
 	exp := time.Now().Add(time.Hour).Unix()
 	if f.expired.Load() {
-		exp = time.Now().Add(-time.Minute).Unix()
+		exp -= 4000
 	}
-	ranges := func(f youtubeFormat) youtubeFormat {
-		f.InitRange, f.IndexRange, f.ApproxDuration = &range_{"0", "99"}, &range_{"100", "200"}, "60000"
-		return f
-	}
-	var p playerResponse
-	p.PlayabilityStatus.Status = "OK"
-	p.StreamingData.AdaptiveFormats = []youtubeFormat{
-		ranges(youtubeFormat{Itag: 140, URL: mediaFixtureURL(exp, "audio/mp4", "140"), MimeType: `audio/mp4; codecs="mp4a.40.2"`, Bitrate: 128000}),
-		ranges(youtubeFormat{Itag: 137, URL: mediaFixtureURL(exp, "video/mp4", "137"), MimeType: `video/mp4; codecs="avc1.640028"`, Bitrate: 1000000, Width: 1920, Height: 1080}),
-		// A stream without byte ranges cannot be described by SegmentBase.
-		{Itag: 136, URL: mediaFixtureURL(exp, "video/mp4", "136"), MimeType: `video/mp4; codecs="avc1.4d401f"`, Bitrate: 500000, Width: 1280, Height: 720},
-	}
-	_ = json.NewEncoder(w).Encode(p)
+	fmt.Fprintf(w, `{"playabilityStatus":{"status":"OK"},"videoDetails":{"isLive":%t},"streamingData":{"hlsManifestUrl":"https://%s/master?expire=%d"}}`, !f.replay.Load(), testHost, exp)
 }
 
-// parseManifest admits a manifest fixture the way extract admits YouTube's formats.
-func (s *Service) parseManifest(data []byte) (*resolved, error) {
-	var m mpd
-	if err := xml.Unmarshal(data, &m); err != nil {
-		return nil, err
-	}
-	if len(m.Periods) == 1 {
-		m.Periods[0] = m.Periods[0].withoutStableVolumeDuplicates()
-	}
-	return s.collect(m)
-}
-
-func fixtureManifest(exp int64) string {
-	return fmt.Sprintf(`<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT60S"><Period><AdaptationSet mimeType="audio/mp4"><Representation id="140" bandwidth="128000" codecs="mp4a.40.2"><BaseURL>https://`+testHost+`/videoplayback?expire=%d&amp;mime=audio/mp4&amp;secret=hidden</BaseURL><SegmentBase indexRange="100-200"><Initialization range="0-99"/></SegmentBase></Representation></AdaptationSet><AdaptationSet mimeType="video/mp4"><Representation id="137" bandwidth="1000000" codecs="avc1.640028" width="1920" height="1080"><BaseURL>https://`+testHost+`/videoplayback?expire=%d&amp;mime=video/mp4</BaseURL><SegmentBase indexRange="100-200"><Initialization range="0-99"/></SegmentBase></Representation></AdaptationSet></Period></MPD>`, exp, exp)
-}
 func newService(t *testing.T, f *fakeYouTube) *Service {
 	t.Helper()
-	s, err := New(Config{HTTPClient: f.client, APIClient: f.client})
+	s, err := New(Config{HTTPClient: f.client})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(s.Close)
+	s.coreBaseURL = f.coreServer.URL
 	return s
 }
+
+func childSegment(t *testing.T, s *Service, id, child string) string {
+	t.Helper()
+	r, err := s.OpenMedia(t.Context(), "user", id, child, "GET", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Body.Close()
+	data, err := io.ReadAll(r.Body)
+	if err != nil || r.Header.Get("Content-Type") != HLSContentType || strings.Contains(string(data), "videoplayback") || !strings.Contains(string(data), `#EXT-X-MAP:URI="s`) || !strings.Contains(string(data), `BYTERANGE="100@0"`) {
+		t.Fatalf("child: %v %s", err, data)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	return lines[len(lines)-1]
+}
+
 func resolvedSession(t *testing.T, s *Service) string {
 	t.Helper()
 	r := s.Resolve(context.Background(), "user", "dQw4w9WgXcQ")
@@ -210,16 +219,6 @@ func TestManifestRewriteAuthorizationAndRanges(t *testing.T) {
 	if strings.Contains(string(data), "googlevideo") || strings.Contains(string(data), "secret") || strings.Contains(string(data), "expire=") {
 		t.Fatal("upstream details leaked")
 	}
-	if strings.Count(string(data), `xmlns=`) != 1 {
-		t.Fatal("invalid duplicate XML namespace")
-	}
-	var m mpd
-	if err := xml.Unmarshal(data, &m); err != nil {
-		t.Fatal(err)
-	}
-	if len(m.Periods[0].Sets) != 2 {
-		t.Fatal("lost streams")
-	}
 	if _, err := s.Manifest("other", id); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("authorization: %v", err)
 	}
@@ -232,7 +231,8 @@ func TestManifestRewriteAuthorizationAndRanges(t *testing.T) {
 	if _, err := s.OpenMedia(context.Background(), "user", id, "0", "GET", "bytes=0-1,4-5"); !errors.Is(err, ErrInvalidRange) {
 		t.Fatalf("multi-range: %v", err)
 	}
-	r, err := s.OpenMedia(context.Background(), "user", id, "1", "GET", "bytes=100000-100127")
+	segment := childSegment(t, s, id, "1.m3u8")
+	r, err := s.OpenMedia(context.Background(), "user", id, segment, "GET", "bytes=100000-100127")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,7 +245,7 @@ func TestManifestRewriteAuthorizationAndRanges(t *testing.T) {
 		t.Fatal("range semantics changed")
 	}
 	f.fail.Store(true)
-	r, err = s.OpenMedia(context.Background(), "user", id, "1", "GET", "bytes=0-100")
+	r, err = s.OpenMedia(context.Background(), "user", id, segment, "GET", "bytes=0-100")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -259,29 +259,6 @@ func TestManifestRewriteAuthorizationAndRanges(t *testing.T) {
 	s.mu.Unlock()
 	if _, err := s.Manifest("user", id); !errors.Is(err, ErrExpired) {
 		t.Fatalf("expiry: %v", err)
-	}
-}
-
-func TestManifestRejectsUnsafeOrUnusableURLs(t *testing.T) {
-	f := newFake(t)
-	s := newService(t, f)
-	valid := fixtureManifest(time.Now().Add(time.Hour).Unix())
-	for name, bad := range map[string]string{
-		"plain HTTP":    strings.ReplaceAll(valid, "https://", "http://"),
-		"foreign host":  strings.ReplaceAll(valid, testHost, "169.254.169.254"),
-		"suffix attack": strings.ReplaceAll(valid, testHost, "googlevideo.com.attacker.test"),
-		"port":          strings.ReplaceAll(valid, testHost, testHost+":8443"),
-		"credentials":   strings.ReplaceAll(valid, testHost, "user@"+testHost),
-		"other path":    strings.ReplaceAll(valid, "/videoplayback", "/api/manifest"),
-		"no ranges":     strings.ReplaceAll(valid, `<SegmentBase indexRange="100-200"><Initialization range="0-99"/></SegmentBase>`, ""),
-		"dynamic":       strings.ReplaceAll(valid, `type="static"`, `type="dynamic"`),
-		"expired":       fixtureManifest(time.Now().Add(-time.Minute).Unix()),
-	} {
-		t.Run(name, func(t *testing.T) {
-			if _, err := s.parseManifest([]byte(bad)); err == nil {
-				t.Fatal("accepted invalid manifest")
-			}
-		})
 	}
 }
 
@@ -332,43 +309,21 @@ func TestHealthCoalescingCircuitRecoveryAndIndividualFailures(t *testing.T) {
 	}
 }
 
-func TestProbeRejectsFakeOrTruncatedMedia(t *testing.T) {
-	for _, tc := range []struct {
-		name, kind, cr, body string
-		status               int
-		length               int64
-	}{
-		{"html", "text/html", "bytes 0-65535/99999", strings.Repeat("x", 65536), 206, 65536},
-		{"fake media", "video/mp4", "bytes 0-65535/99999", strings.Repeat("x", 65536), 206, 65536},
-		{"ignored range", "video/mp4", "bytes 0-65535/99999", strings.Repeat("x", 65536), 200, 65536},
-		{"wrong range", "video/mp4", "bytes 1-65536/99999", strings.Repeat("x", 65536), 206, 65536},
-		{"truncated", "video/mp4", "bytes 0-65535/99999", "ftyp", 206, 65536},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r := &http.Response{StatusCode: tc.status, ContentLength: tc.length, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(tc.body))}
-			r.Header.Set("Content-Type", tc.kind)
-			r.Header.Set("Content-Range", tc.cr)
-			if validateProbe(r, 0) == nil {
-				t.Fatal("invalid probe accepted")
-			}
-		})
-	}
-}
-
 func TestStreamingCancellationAndConcurrency(t *testing.T) {
 	f := newFake(t)
 	s := newService(t, f)
 	id := resolvedSession(t, s)
+	segment := childSegment(t, s, id, "0.m3u8")
 	f.stall.Store(true)
 	var bodies []io.ReadCloser
 	for i := 0; i < 8; i++ {
-		r, err := s.OpenMedia(context.Background(), "user", id, "0", "GET", "bytes=0-65535")
+		r, err := s.OpenMedia(context.Background(), "user", id, segment, "GET", "bytes=0-65535")
 		if err != nil {
 			t.Fatal(err)
 		}
 		bodies = append(bodies, r.Body)
 	}
-	if _, err := s.OpenMedia(context.Background(), "user", id, "0", "GET", ""); !errors.Is(err, ErrBusy) {
+	if _, err := s.OpenMedia(context.Background(), "user", id, segment, "GET", ""); !errors.Is(err, ErrBusy) {
 		t.Fatalf("expected concurrency bound: %v", err)
 	}
 	for _, b := range bodies {
@@ -387,7 +342,7 @@ func TestStreamingCancellationAndConcurrency(t *testing.T) {
 		t.Fatalf("leaked media slots: %d", count)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	r, err := s.OpenMedia(ctx, "user", id, "0", "GET", "bytes=0-65535")
+	r, err := s.OpenMedia(ctx, "user", id, segment, "GET", "bytes=0-65535")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -396,6 +351,40 @@ func TestStreamingCancellationAndConcurrency(t *testing.T) {
 	r.Body.Close()
 	if err == nil {
 		t.Fatal("canceled context still reads")
+	}
+}
+
+func TestLiveCacheTransitionsToReplay(t *testing.T) {
+	f := newFake(t)
+	s := newService(t, f)
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	if !s.healthy(t.Context()) {
+		t.Fatal("health check failed")
+	}
+	resolve := func() Result {
+		r := s.Resolve(t.Context(), "user", "dQw4w9WgXcQ")
+		if r.Mode != "native" {
+			t.Fatal(r.Reason)
+		}
+		return r
+	}
+	live := resolve()
+	f.replay.Store(true)
+	if !live.IsLive || !resolve().IsLive {
+		t.Fatal("lost live result before TTL")
+	}
+	now = now.Add(liveCacheTTL)
+	if resolve().IsLive {
+		t.Fatal("stale live result after broadcast ended")
+	}
+	n := f.extractions.Load()
+	now = now.Add(liveCacheTTL)
+	if resolve().IsLive || f.extractions.Load() != n {
+		t.Fatal("VOD was not cached")
+	}
+	if _, err := s.Manifest("user", strings.Split(live.ManifestURL, "/")[3]); err != nil {
+		t.Fatalf("cache invalidated session: %v", err)
 	}
 }
 
@@ -412,6 +401,9 @@ func TestExpiredExtractionAndBypass(t *testing.T) {
 	s.config.ForceIframe = false
 	if f.extractions.Load() != 0 {
 		t.Fatal("bypass asked YouTube")
+	}
+	if !s.healthy(t.Context()) {
+		t.Fatal("health check failed")
 	}
 	resolvedSession(t, s)
 	n := f.extractions.Load()
@@ -434,12 +426,16 @@ func TestExpiredExtractionAndBypass(t *testing.T) {
 }
 
 func TestResolverHonorsCallerDeadline(t *testing.T) {
-	stall := &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) { <-r.Context().Done(); return nil, r.Context().Err() })}
-	s, err := New(Config{APIClient: stall, HTTPClient: stall})
+	release := make(chan struct{})
+	stall := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-release }))
+	defer stall.Close()
+	defer close(release)
+	s, err := New(Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
+	s.coreBaseURL = stall.URL
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
 	defer cancel()
 	start := time.Now()
@@ -450,99 +446,6 @@ func TestResolverHonorsCallerDeadline(t *testing.T) {
 		t.Fatal("caller deadline ignored")
 	}
 }
-
-func TestAudioOnlySessionNeverExposesVideoMedia(t *testing.T) {
-	f := newFake(t)
-	s := newService(t, f)
-	// The shared health check and extraction read video streams regardless of
-	// playback mode; only the viewer's session must not reach them.
-	videoID := resolvedSession(t, s)
-	r := s.ResolveAudio(context.Background(), "user", "dQw4w9WgXcQ")
-	if r.Mode != "native" || !r.AudioOnly {
-		t.Fatalf("audio resolution: %+v", r)
-	}
-	s.healthy(context.Background())
-	videoRequests := f.videoMedia.Load()
-	if len(r.Qualities) != 1 || r.Qualities[0] != (Quality{Width: 1920, Height: 1080}) {
-		t.Fatalf("missing video choices: %+v", r.Qualities)
-	}
-	id := strings.Split(r.ManifestURL, "/")[3]
-	data, err := s.Manifest("user", id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var m mpd
-	if err := xml.Unmarshal(data, &m); err != nil {
-		t.Fatal(err)
-	}
-	if len(m.Periods) != 1 || len(m.Periods[0].Sets) != 1 || m.Periods[0].Sets[0].MIME != "audio/mp4" {
-		t.Fatalf("audio manifest contains video: %s", data)
-	}
-	if got := m.Periods[0].Sets[0].Representations[0].BaseURL; got != "/api/playback/"+id+"/media/0" {
-		t.Fatalf("incorrect audio resource mapping: %s", got)
-	}
-	response, err := s.OpenMedia(context.Background(), "user", id, "0", "GET", "bytes=0-65535")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = io.Copy(io.Discard, response.Body)
-	response.Body.Close()
-	if err != nil || response.Header.Get("Content-Type") != "audio/mp4" {
-		t.Fatalf("audio resource mismatch: %v", err)
-	}
-	if _, err := s.OpenMedia(context.Background(), "user", id, "1", "GET", "bytes=0-65535"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("audio session exposed video resource: %v", err)
-	}
-	if f.videoMedia.Load() != videoRequests {
-		t.Fatal("audio playback transferred video bytes")
-	}
-	// Filtering one session must not remove video from existing sessions.
-	videoData, err := s.Manifest("user", videoID)
-	if err != nil || !strings.Contains(string(videoData), "video/mp4") {
-		t.Fatal("audio filtering changed a video session")
-	}
-}
-
-func TestAudioFilteringRemapsInterleavedResourcesWithoutMutatingExtraction(t *testing.T) {
-	f := newFake(t)
-	s := newService(t, f)
-	r, err := s.parseManifest([]byte(fixtureManifest(time.Now().Add(time.Hour).Unix())))
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Exercise video-first input and distinct codecs sharing one resolution.
-	audio, video := r.MPD.Periods[0].Sets[0], r.MPD.Periods[0].Sets[1]
-	audioResource, videoResource := r.Resources[0], r.Resources[1]
-	low := video
-	low.Representations = append([]representation(nil), video.Representations...)
-	low.Representations[0].Width, low.Representations[0].Height = 640, 360
-	r.MPD.Periods[0].Sets = []adaptation{low, video, audio, video, audio}
-	r.Resources = []resource{videoResource, videoResource, audioResource, videoResource, audioResource}
-	qualities := r.qualities()
-	if len(qualities) != 2 || qualities[0].Height != 1080 || qualities[1].Height != 360 {
-		t.Fatalf("incorrect distinct ordered qualities: %+v", qualities)
-	}
-	only := r.audioOnly()
-	if len(only.Resources) != 2 || len(only.MPD.Periods[0].Sets) != 2 {
-		t.Fatal("audio tracks lost")
-	}
-	data, err := only.manifest("test-session")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i, res := range only.Resources {
-		if res.Kind != "audio" || res.URL != audioResource.URL || !strings.Contains(string(data), fmt.Sprintf("/api/playback/test-session/media/%d", i)) {
-			t.Fatal("audio resource incorrectly remapped")
-		}
-	}
-	if len(r.Resources) != 5 || len(r.MPD.Periods[0].Sets) != 5 || r.Resources[0].Kind != "video" {
-		t.Fatal("shared extraction mutated")
-	}
-}
-
-type roundTrip func(*http.Request) (*http.Response, error)
-
-func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 type memoryStore struct {
 	mu       sync.Mutex
@@ -576,11 +479,12 @@ func TestSharedStoreServesSessionsOnOtherReplicas(t *testing.T) {
 	store := &memoryStore{sessions: map[string][4]any{}}
 	replicas := make([]*Service, 2)
 	for i := range replicas {
-		s, err := New(Config{HTTPClient: f.client, APIClient: f.client, Store: store})
+		s, err := New(Config{HTTPClient: f.client, Store: store})
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(s.Close)
+		s.coreBaseURL = f.coreServer.URL
 		replicas[i] = s
 	}
 	id := resolvedSession(t, replicas[0])
@@ -595,7 +499,8 @@ func TestSharedStoreServesSessionsOnOtherReplicas(t *testing.T) {
 	if _, err := replicas[1].Manifest("other", id); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("other replica skipped authorization: %v", err)
 	}
-	r, err := replicas[1].OpenMedia(context.Background(), "user", id, "1", "GET", "bytes=0-127")
+	segment := childSegment(t, replicas[0], id, "1.m3u8")
+	r, err := replicas[1].OpenMedia(context.Background(), "user", id, segment, "GET", "bytes=0-127")
 	if err != nil {
 		t.Fatal(err)
 	}

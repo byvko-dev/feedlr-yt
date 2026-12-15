@@ -10,12 +10,18 @@ vars:
     sh: git rev-parse --short HEAD || echo "unknown"
 
 tasks:
+  core:
+    desc: Build the Rust playback library
+    cmds:
+      - scripts/build-youtube-tv-core.sh
+
   dev:
     desc: Run Go hot reload and React hot updates; open the Go URL
     cmds:
       - npm run dev
 
   dev:go:
+    deps: [core]
     desc: Run Go hot reload with React served by a separate Vite process
     env:
       FEEDLR_VITE_URL: '{{.FEEDLR_VITE_URL | default "http://127.0.0.1:5173"}}'
@@ -28,6 +34,7 @@ tasks:
       - npm run dev:web
 
   test:
+    deps: [core]
     desc: Run player runtime, frontend unit, and Go tests (Go database tests need FEEDLR_TEST_DATABASE_URL)
     cmds:
       - npm test
@@ -77,6 +84,7 @@ tasks:
       - task: generate
 
   build:fast:
+    deps: [core]
     desc: Build the application from existing generated Go and frontend assets
     env:
       BUILD_MODE: true

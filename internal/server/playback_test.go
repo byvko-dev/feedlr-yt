@@ -25,11 +25,13 @@ type fakePlayback struct {
 
 func (f *fakePlayback) Resolve(context.Context, string, string) playback.Result {
 	f.resolves++
-	return playback.Result{Mode: "native", Reason: "ready", ManifestURL: "/api/playback/token/manifest.mpd"}
+	return playback.Result{Mode: "native", Reason: "ready", ManifestURL: "/api/playback/token/manifest.m3u8"}
 }
-func (f *fakePlayback) ResolveAudio(ctx context.Context, user, video string) playback.Result {
+func (f *fakePlayback) ResolveAudioTrack(ctx context.Context, user, video string, track playback.AudioTrack) playback.Result {
 	result := f.Resolve(ctx, user, video)
 	result.AudioOnly = true
+	result.AudioTracks = []playback.AudioTrack{track}
+	result.SelectedAudio = &track
 	return result
 }
 func (f *fakePlayback) Prefetch(string, string) {}
@@ -37,7 +39,7 @@ func (f *fakePlayback) Manifest(user, session string) ([]byte, error) {
 	if user != "owner" {
 		return nil, playback.ErrForbidden
 	}
-	return []byte("<MPD/>"), nil
+	return []byte("#EXTM3U\n"), nil
 }
 func (f *fakePlayback) OpenMedia(ctx context.Context, user, session, resource, method, byteRange string) (*http.Response, error) {
 	return f.open(ctx, user, session, resource, method, byteRange)
@@ -93,7 +95,7 @@ func TestPlaybackResolutionUsesFreshProgressAndManualBypass(t *testing.T) {
 	if service.resolves != 0 {
 		t.Fatal("manual iframe resolved native playback")
 	}
-	db.kind = "live_stream"
+	db.kind = "upcoming_stream"
 	req := httptest.NewRequest("POST", "/api/videos/abcdefghijk/playback", nil)
 	res, err := app.Test(req)
 	if err != nil {
@@ -102,14 +104,39 @@ func TestPlaybackResolutionUsesFreshProgressAndManualBypass(t *testing.T) {
 	defer res.Body.Close()
 	body, _ := io.ReadAll(res.Body)
 	if !strings.Contains(string(body), "live_or_upcoming") || service.resolves != 0 {
-		t.Fatalf("live resolved native playback: %s", body)
+		t.Fatalf("upcoming resolved native playback: %s", body)
+	}
+	db.kind = "live_stream"
+	res, err = app.Test(httptest.NewRequest("POST", "/api/videos/abcdefghijk/playback", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	body, _ = io.ReadAll(res.Body)
+	if !strings.Contains(string(body), "manifest.m3u8") || service.resolves != 1 {
+		t.Fatalf("live skipped native playback: %s", body)
+	}
+}
+
+func TestPlaybackAudioRenditionResponse(t *testing.T) {
+	app := playbackTestApp(playbackRoutes{&fakePlayback{}, &fakePlaybackDB{kind: "video"}})
+	req := httptest.NewRequest("POST", "/api/videos/abcdefghijk/playback", strings.NewReader(`{"audioOnly":true,"audioLanguage":"es","audioName":"Spanish"}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := app.Test(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(body), `"audioTracks":[{"lang":"es","name":"Spanish"}]`) || !strings.Contains(string(body), `"selectedAudio":{"lang":"es","name":"Spanish"}`) {
+		t.Fatalf("audio response: %s", body)
 	}
 }
 
 func TestPlaybackRoutesRequireAuthentication(t *testing.T) {
 	app := fiber.New()
 	registerPlaybackRoutes(app, &fakePlayback{}, &fakePlaybackDB{}, nil)
-	for _, path := range []string{"/api/playback/token/manifest.mpd", "/api/playback/token/media/0"} {
+	for _, path := range []string{"/api/playback/token/manifest.m3u8", "/api/playback/token/media/0"} {
 		res, err := app.Test(httptest.NewRequest("GET", path, nil))
 		if err != nil {
 			t.Fatal(err)
@@ -133,13 +160,13 @@ func TestNativeStreamPreservesRangesAndCloses(t *testing.T) {
 	var requestContext context.Context
 	service := &fakePlayback{open: func(ctx context.Context, user, session, resource, method, byteRange string) (*http.Response, error) {
 		requestContext = ctx
-		if user != "owner" || session != "token" || resource != "0" || byteRange != "bytes=4-7" {
+		if user != "owner" || session != "token" || resource != "s42?t=opaque_1" || byteRange != "bytes=4-7" {
 			t.Errorf("incorrect forwarding")
 		}
 		return &http.Response{StatusCode: 206, ContentLength: 4, Header: http.Header{"Content-Type": {"video/mp4"}, "Content-Range": {"bytes 4-7/10"}, "Accept-Ranges": {"bytes"}}, Body: body}, nil
 	}}
 	app := playbackTestApp(playbackRoutes{service, nil})
-	req := httptest.NewRequest("GET", "/api/playback/token/media/0", nil)
+	req := httptest.NewRequest("GET", "/api/playback/token/media/s42?t=opaque_1", nil)
 	req.Header.Set("Range", "bytes=4-7")
 	res, err := app.Test(req)
 	if err != nil {

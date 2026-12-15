@@ -2,10 +2,10 @@ import { request } from "@/lib/api/client";
 import { keys, patchMedia, queryClient } from "@/lib/api/queries";
 import type { MediaDetail, PodcastSegment } from "@/lib/api/types";
 import playerStyleURL from "../../../../../assets/css/player.css?url";
+import controlsScriptURL from "../../../../../assets/js/feedlr-controls.js?url";
 import videoRuntimeURL from "../../../../../assets/js/feedlr-player.js?url";
 import podcastRuntimeURL from "../../../../../assets/js/feedlr-podcast-player.js?url";
-import shakaStyleURL from "../../../../../assets/vendor/controls.css?url";
-import shakaRuntimeURL from "../../../../../assets/vendor/shaka-player.ui.js?url";
+import hlsScriptURL from "../../../../../assets/vendor/hls.min.js?url";
 
 export interface VideoSnapshot {
   position: number;
@@ -82,7 +82,7 @@ interface PodcastRuntime extends RuntimeStore<PodcastSnapshot>, PodcastActions {
 interface VideoOptions {
   root: HTMLElement;
   externalUI: true;
-  assetURLs: { playerStyle: string; shakaStyle: string; shakaScript: string };
+  assetURLs: { playerStyle: string; controlsScript: string; hlsScript: string };
   channel: string;
   video: string;
   progress: number;
@@ -182,7 +182,7 @@ function loadPlayerStyle(): Promise<void> {
   return playerStyle;
 }
 
-// A replacement never mounts while Shaka is still destroying its predecessor.
+// A replacement never mounts while the previous player is still being destroyed.
 let lifecycle: Promise<void> = Promise.resolve();
 function serialize(operation: () => Promise<void> | void) {
   const next = lifecycle.then(operation);
@@ -370,8 +370,8 @@ export class VideoSession
       externalUI: true,
       assetURLs: {
         playerStyle: playerStyleURL,
-        shakaStyle: shakaStyleURL,
-        shakaScript: shakaRuntimeURL,
+        controlsScript: controlsScriptURL,
+        hlsScript: hlsScriptURL,
       },
       channel: this.detail.item.channel.id,
       video: this.detail.item.id,

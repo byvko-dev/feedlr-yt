@@ -11,10 +11,14 @@ import { Button } from "@/components/ui";
 import type { MediaDetail } from "@/lib/api/types";
 import { playbackFixture, podcastFixture } from "./fixtures";
 import audioURL from "./preview/audio.m4a";
-import manifest from "./preview/manifest.mpd?raw";
 import "@/app/app.css";
 
-const dashAssets = import.meta.glob<string>("./preview/*.m4s", {
+const playlists = import.meta.glob<string>("./preview/*.m3u8", {
+  eager: true,
+  query: "?raw",
+  import: "default",
+});
+const segments = import.meta.glob<string>("./preview/*.m4s", {
   eager: true,
   query: "?url",
   import: "default",
@@ -130,28 +134,56 @@ function screen(kind: "youtube" | "podcast", viewport: "desktop" | "phone"): Sto
       msw: {
         handlers: [
           http.get("/api/v1/media/:id", () => HttpResponse.json(detail)),
-          http.get(
-            "/api/preview/manifest.mpd",
-            () =>
-              new HttpResponse(manifest, { headers: { "Content-Type": "application/dash+xml" } }),
-          ),
           http.all("/api/preview/audio.m4a", ({ request }) =>
             localMedia(request, audioURL, "audio/mp4"),
           ),
           http.all("/api/preview/:file", ({ request, params }) => {
-            const source = dashAssets[`./preview/${params.file}`];
+            const path = `./preview/${params.file}`;
+            const playlist = playlists[path];
+            if (playlist) {
+              return new HttpResponse(playlist, {
+                headers: { "Content-Type": "application/vnd.apple.mpegurl" },
+              });
+            }
+            const source = segments[path];
             return source ? localMedia(request, source) : new HttpResponse(null, { status: 404 });
           }),
           http.all("https://www.youtube.com/*", () => HttpResponse.error()),
-          http.post("/api/videos/:id/playback", () =>
-            HttpResponse.json({
+          http.post("/api/videos/:id/playback", async ({ request }) => {
+            const {
+              audioOnly = false,
+              audioLanguage,
+              audioName,
+            } = (await request.json()) as {
+              audioOnly?: boolean;
+              audioLanguage?: string;
+              audioName?: string;
+            };
+            const audioTracks = [
+              { lang: "en", name: "English" },
+              { lang: "es", name: "Spanish" },
+            ] as const;
+            const selectedAudio =
+              audioTracks.find(
+                (track) =>
+                  (!audioLanguage || track.lang === audioLanguage) &&
+                  (!audioName || track.name === audioName),
+              ) ?? audioTracks[0];
+            const audioPlaylist = selectedAudio.lang === "es" ? "alternate" : "audio";
+            return HttpResponse.json({
               mode: "native",
-              manifestUrl: "/api/preview/manifest.mpd",
+              manifestUrl: `/api/preview/${audioOnly ? audioPlaylist : "master"}.m3u8`,
               expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
-              qualities: [360],
+              qualities: [
+                { width: 640, height: 360 },
+                { width: 320, height: 180 },
+              ],
+              audioOnly,
+              audioTracks,
+              selectedAudio: audioOnly ? selectedAudio : undefined,
               progress: 12,
-            }),
-          ),
+            });
+          }),
           http.get("/api/videos/:id/chapters", () => HttpResponse.json({ chapters: [] })),
           http.post(
             "/api/videos/:id/playback/events",

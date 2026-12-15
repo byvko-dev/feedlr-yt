@@ -1,5 +1,6 @@
 tmp
 .git
+.amp
 .vscode
 **/.DS_Store
 node_modules
@@ -24,3 +25,4 @@ scratch
 
 .env
 .env.*
+third_party/youtube-tv-core

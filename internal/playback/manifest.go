@@ -1,274 +1,351 @@
 package playback
 
 import (
+	"bufio"
+	"bytes"
 	"cmp"
-	"encoding/xml"
-	"errors"
-	"fmt"
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"encoding/base64"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 )
 
-// The static, single-file SegmentBase profile built from YouTube's formats.
-// Clients only ever see same-origin media URLs rewritten per session.
-type mpd struct {
-	XMLName   xml.Name `xml:"MPD"`
-	XMLNS     string   `xml:"xmlns,attr"`
-	Type      string   `xml:"type,attr"`
-	Duration  string   `xml:"mediaPresentationDuration,attr"`
-	MinBuffer string   `xml:"minBufferTime,attr,omitempty"`
-	Profiles  string   `xml:"profiles,attr,omitempty"`
-	Periods   []period `xml:"Period"`
-}
-type period struct {
-	Sets []adaptation `xml:"AdaptationSet"`
-}
-type adaptation struct {
-	ID              string           `xml:"id,attr,omitempty"`
-	MIME            string           `xml:"mimeType,attr"`
-	ContentType     string           `xml:"contentType,attr,omitempty"`
-	Lang            string           `xml:"lang,attr,omitempty"`
-	Codecs          string           `xml:"codecs,attr,omitempty"`
-	Roles           []role           `xml:"Role"`
-	Label           string           `xml:"Label,omitempty"`
-	Representations []representation `xml:"Representation"`
-}
-type role struct {
-	Scheme string `xml:"schemeIdUri,attr"`
-	Value  string `xml:"value,attr"`
-}
-type representation struct {
-	ID        string       `xml:"id,attr"`
-	Bandwidth int64        `xml:"bandwidth,attr"`
-	Codecs    string       `xml:"codecs,attr,omitempty"`
-	MIME      string       `xml:"mimeType,attr,omitempty"`
-	Width     int          `xml:"width,attr,omitempty"`
-	Height    int          `xml:"height,attr,omitempty"`
-	FrameRate string       `xml:"frameRate,attr,omitempty"`
-	Sampling  string       `xml:"audioSamplingRate,attr,omitempty"`
-	Channels  *role        `xml:"AudioChannelConfiguration,omitempty"`
-	BaseURL   string       `xml:"BaseURL"`
-	Segment   *segmentBase `xml:"SegmentBase"`
-}
-type segmentBase struct {
-	IndexRange      string         `xml:"indexRange,attr"`
-	IndexRangeExact string         `xml:"indexRangeExact,attr,omitempty"`
-	Initialization  initialization `xml:"Initialization"`
-}
-type initialization struct {
-	Range string `xml:"range,attr"`
-}
-type resource struct {
-	URL  string
-	Kind string
-}
+const HLSContentType = "application/vnd.apple.mpegurl"
+
 type resolved struct {
-	MPD       mpd
-	Resources []resource
-	ExpiresAt time.Time
+	Master     []byte
+	Targets    map[string]string
+	Headers    map[string]string
+	Audio      []rendition
+	Video      string
+	Qualities  []Quality
+	IsLive     bool
+	ExpiresAt  time.Time
+	cacheUntil time.Time
 }
 
-type audioTrackKey struct {
-	ID, Language, MIME, Codec string
-	VoiceBoost                bool
+// Only the master allowlist and a fresh session key go into Postgres. A child
+// can contain thousands of URLs, or change on each live reload. Its encrypted
+// references work on any replica without persisting or re-fetching the list.
+type resources struct {
+	Targets map[string]string
+	Headers map[string]string
+	Key     []byte
 }
 
-// Audio representations are named itag[-trackID][-drc][-vb]. Track IDs
-// distinguish recordings in the same language; itags distinguish encodings.
-// DRC and Voice Boost share a DASH role, so that role cannot identify DRC.
-func (a adaptation) audioTrack(rep representation) (key audioTrackKey, drc, ok bool) {
-	key.MIME = rep.MIME
-	if key.MIME == "" {
-		key.MIME = a.MIME
-	}
-	if !strings.HasPrefix(key.MIME, "audio/") {
-		return key, false, false
-	}
-	key.Codec = rep.Codecs
-	if key.Codec == "" {
-		key.Codec = a.Codecs
-	}
-	// A regular track in another codec must not displace a stable-volume
-	// encoding that may be the only one the browser can decode.
-	id, vb := strings.CutSuffix(rep.ID, "-vb")
-	id, drc = strings.CutSuffix(id, "-drc")
-	if drc && !slices.Contains(a.Roles, role{Scheme: "urn:mpeg:dash:role:2011", Value: "enhanced-audio-intelligibility"}) {
-		// An unfamiliar ID ending in -drc is not sufficient evidence to drop it.
-		return key, false, false
-	}
-	itag, trackID, named := strings.Cut(id, "-")
-	n, err := strconv.Atoi(itag)
-	if err != nil || n <= 0 || (named && trackID == "") {
-		return key, false, false
-	}
-	key.ID, key.Language, key.VoiceBoost = trackID, a.Lang, vb
-	return key, drc, true
+type AudioTrack struct {
+	Language string `json:"lang"`
+	Name     string `json:"name"`
 }
 
-func (p period) withoutStableVolumeDuplicates() period {
-	regular := make(map[audioTrackKey]bool)
-	for _, a := range p.Sets {
-		for _, rep := range a.Representations {
-			if key, drc, ok := a.audioTrack(rep); ok && !drc {
-				regular[key] = true
-			}
+type rendition struct {
+	AudioTrack
+	url                 string
+	original, preferred bool
+}
+
+// YouTube repeats recordings across bitrate groups. The original can be
+// last and marked DEFAULT=NO even when every other recording is a dub.
+func (r *resolved) selectAudio(want AudioTrack) rendition {
+	best, selected := -1, rendition{}
+	for _, a := range r.Audio {
+		score := 0
+		if a.preferred {
+			score = 1
+		}
+		if a.original {
+			score = 2
+		}
+		if want != (AudioTrack{}) && (want.Language == "" || want.Language == a.Language) && (want.Name == "" || want.Name == a.Name) {
+			score += 3
+		}
+		if score >= best {
+			best, selected = score, a
 		}
 	}
-	var filtered period
-	for _, a := range p.Sets {
-		kept := a
-		kept.Representations = nil
-		stableOnly := true
-		for _, rep := range a.Representations {
-			key, drc, ok := a.audioTrack(rep)
-			if ok && drc && regular[key] {
-				continue
-			}
-			stableOnly = stableOnly && ok && drc
-			kept.Representations = append(kept.Representations, rep)
+	return selected
+}
+
+func (r *resolved) manifest(audio *AudioTrack, result *Result) ([]byte, resources, error) {
+	res := resources{Targets: r.Targets, Headers: r.Headers, Key: make([]byte, 32)}
+	rand.Read(res.Key)
+	if audio == nil {
+		return r.Master, res, nil
+	}
+	selected := r.selectAudio(*audio)
+	if selected.url == "" {
+		return nil, resources{}, ErrInvalidManifest
+	}
+	result.SelectedAudio = &selected.AudioTrack
+	for _, a := range r.Audio {
+		if !slices.Contains(result.AudioTracks, a.AudioTrack) {
+			result.AudioTracks = append(result.AudioTracks, a.AudioTrack)
 		}
-		if len(kept.Representations) == 0 {
+	}
+	res.Targets = map[string]string{"0.m3u8": selected.url}
+	return []byte("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=160000\nmedia/0.m3u8\n"), res, nil
+}
+
+var resolution = regexp.MustCompile(`[:,]RESOLUTION=([0-9]+)x([0-9]+)(?:,|$)`)
+var mediaAttribute = regexp.MustCompile(`[:,]([A-Z0-9-]+)=("[^"]*"|[^,"]+)`)
+
+func (r *resolved) parseMaster(base *url.URL, body io.Reader) error {
+	r.Targets = make(map[string]string)
+	var master bytes.Buffer
+	err := rewrite(&master, body, 1<<20, func(tag, raw string, playlist bool, _ uint64) (string, error) {
+		u, expiry, err := mediaURL(base, raw)
+		if err != nil || len(r.Targets) >= 512 {
+			return "", ErrInvalidManifest
+		}
+		if !expiry.IsZero() && expiry.Before(r.ExpiresAt) {
+			r.ExpiresAt = expiry
+		}
+		target := u.String()
+		if strings.HasPrefix(tag, "#EXT-X-MEDIA:") {
+			attrs := map[string]string{}
+			for _, m := range mediaAttribute.FindAllStringSubmatch(tag, -1) {
+				attrs[m[1]] = strings.Trim(m[2], `"`)
+			}
+			if attrs["TYPE"] == "AUDIO" {
+				r.Audio = append(r.Audio, rendition{
+					AudioTrack: AudioTrack{Language: attrs["LANGUAGE"], Name: attrs["NAME"]}, url: target,
+					original:  strings.Contains(strings.ToLower(attrs["NAME"]), "original") || strings.HasSuffix(attrs["YT-EXT-AUDIO-CONTENT-ID"], ".4"),
+					preferred: attrs["DEFAULT"] == "YES",
+				})
+			}
+		}
+		if strings.HasPrefix(tag, "#EXT-X-STREAM-INF:") {
+			if r.Video == "" {
+				r.Video = target
+			}
+			if match := resolution.FindStringSubmatch(tag); match != nil {
+				w, _ := strconv.Atoi(match[1])
+				h, _ := strconv.Atoi(match[2])
+				q := Quality{w, h}
+				if w > 0 && h > 0 && !slices.Contains(r.Qualities, q) {
+					r.Qualities = append(r.Qualities, q)
+				}
+			}
+		}
+		local := strconv.Itoa(len(r.Targets))
+		if playlist {
+			local += ".m3u8"
+		}
+		r.Targets[local] = target
+		return "media/" + local, nil
+	})
+	if err != nil || r.Video == "" {
+		return ErrInvalidManifest
+	}
+	r.Master = master.Bytes()
+	slices.SortFunc(r.Qualities, func(a, b Quality) int { return cmp.Or(cmp.Compare(b.Height, a.Height), cmp.Compare(b.Width, a.Width)) })
+	return nil
+}
+
+// Preserve timing, byte ranges, codec metadata and rendition groups. URI
+// attributes are quoted strings, not comma-separated fields (e.g. CODECS).
+var uriAttribute = regexp.MustCompile(`[:,]URI="([^"\r\n]+)"`)
+
+func rewrite(dst io.Writer, body io.Reader, limit int64, replace func(tag, raw string, playlist bool, sequence uint64) (string, error)) error {
+	input := &io.LimitedReader{R: body, N: limit + 1}
+	scan := bufio.NewScanner(input)
+	if !scan.Scan() || scan.Text() != "#EXTM3U" {
+		return ErrInvalidManifest
+	}
+	out := bufio.NewWriterSize(dst, 64<<10)
+	out.WriteString("#EXTM3U\n")
+	var sequence uint64
+	var written int64 = 8
+	var variant string
+	for scan.Scan() {
+		line := strings.TrimSpace(scan.Text())
+		if line == "" {
 			continue
 		}
-		if stableOnly {
-			// Preserve the recording's label (including original/dub/description)
-			// while removing the volume-processing suffix.
-			kept.Label = strings.TrimSuffix(kept.Label, " (Stable Volume)")
-		}
-		filtered.Sets = append(filtered.Sets, kept)
-	}
-	return filtered
-}
-
-// qualities reports the complete video's dimensions even for audio-only
-// sessions, so the browser can offer switching back to a video resolution.
-func (r *resolved) qualities() []Quality {
-	var qualities []Quality
-	seen := make(map[Quality]bool)
-	i := 0
-	for _, p := range r.MPD.Periods {
-		for _, a := range p.Sets {
-			for _, rep := range a.Representations {
-				quality := Quality{Width: rep.Width, Height: rep.Height}
-				if r.Resources[i].Kind == "video" && quality.Width > 0 && quality.Height > 0 && !seen[quality] {
-					qualities = append(qualities, quality)
-					seen[quality] = true
-				}
-				i++
-			}
-		}
-	}
-	slices.SortFunc(qualities, func(a, b Quality) int {
-		if a.Height != b.Height {
-			if a.Height > b.Height {
-				return -1
-			}
-			return 1
-		}
-		if a.Width > b.Width {
-			return -1
-		}
-		if a.Width < b.Width {
-			return 1
-		}
-		return 0
-	})
-	return qualities
-}
-
-func (r *resolved) audioOnly() *resolved {
-	// Extraction results are shared by concurrent video/audio resolutions.
-	// Allocate each changed slice rather than modifying that shared result.
-	filtered := &resolved{MPD: r.MPD, ExpiresAt: r.ExpiresAt}
-	filtered.MPD.Periods = make([]period, 0, len(r.MPD.Periods))
-	i := 0
-	for _, p := range r.MPD.Periods {
-		var audioPeriod period
-		for _, a := range p.Sets {
-			audioSet := a
-			audioSet.Representations = nil
-			for _, rep := range a.Representations {
-				res := r.Resources[i]
-				i++
-				if res.Kind != "audio" {
-					continue
-				}
-				audioSet.Representations = append(audioSet.Representations, rep)
-				filtered.Resources = append(filtered.Resources, res)
-			}
-			if len(audioSet.Representations) > 0 {
-				audioSet.ContentType = "audio"
-				if !strings.HasPrefix(audioSet.MIME, "audio/") {
-					audioSet.MIME = audioSet.Representations[0].MIME
-				}
-				audioPeriod.Sets = append(audioPeriod.Sets, audioSet)
-			}
-		}
-		filtered.MPD.Periods = append(filtered.MPD.Periods, audioPeriod)
-	}
-	return filtered
-}
-
-// collect builds the media allowlist from a manifest whose representations
-// all have segment ranges, in manifest order, and finds the earliest expiry.
-func (s *Service) collect(m mpd) (*resolved, error) {
-	if m.Type != "static" || len(m.Periods) != 1 || m.Duration == "" {
-		return nil, errors.New("nonstatic manifest")
-	}
-	r := &resolved{MPD: m}
-	kinds := map[string]bool{}
-	for _, a := range m.Periods[0].Sets {
-		for _, rep := range a.Representations {
-			kind, _, _ := strings.Cut(cmp.Or(rep.MIME, a.MIME), "/")
-			if kind != "audio" && kind != "video" {
-				return nil, errors.New("unsupported media type")
-			}
-			if rep.Segment == nil || !byteSpan.MatchString(rep.Segment.IndexRange) || !byteSpan.MatchString(rep.Segment.Initialization.Range) || rep.Bandwidth <= 0 || (rep.Codecs == "" && a.Codecs == "") {
-				return nil, errors.New("invalid representation")
-			}
-			u, expires, err := mediaURL(strings.TrimSpace(rep.BaseURL))
+		if !strings.HasPrefix(line, "#") {
+			local, err := replace(variant, line, variant != "", sequence)
 			if err != nil {
-				return nil, err
+				return err
 			}
-			if !expires.After(s.now().Add(2 * time.Minute)) {
-				return nil, ErrExpired
+			sequence++
+			variant = ""
+			line = local
+		} else if !strings.HasPrefix(line, "#EXT") {
+			continue
+		} else {
+			tag, value, _ := strings.Cut(line, ":")
+			switch tag {
+			case "#EXT-X-STREAM-INF":
+				variant = line
+			case "#EXT-X-MEDIA-SEQUENCE":
+				first, err := strconv.ParseUint(value, 10, 64)
+				if err != nil {
+					return ErrInvalidManifest
+				}
+				sequence = first
+			case "#EXT-X-SERVER-CONTROL", "#EXT-X-PART-INF", "#EXT-X-PART", "#EXT-X-PRELOAD-HINT", "#EXT-X-RENDITION-REPORT":
+				// We always request a full, non-blocking playlist. Advertise only complete segments.
+				continue
+			case "#EXT-X-SKIP", "#EXT-X-DEFINE", "#EXT-X-CONTENT-STEERING":
+				return ErrInvalidManifest
 			}
-			if r.ExpiresAt.IsZero() || expires.Before(r.ExpiresAt) {
-				r.ExpiresAt = expires
+			if strings.Contains(line, "URI=") {
+				match := uriAttribute.FindStringSubmatchIndex(line)
+				if match == nil || strings.Count(line, "URI=") != 1 {
+					return ErrInvalidManifest
+				}
+				playlist := tag == "#EXT-X-MEDIA" || tag == "#EXT-X-I-FRAME-STREAM-INF" || tag == "#EXT-X-IMAGE-STREAM-INF"
+				local, err := replace(line, line[match[2]:match[3]], playlist, sequence)
+				if err != nil {
+					return err
+				}
+				line = line[:match[2]] + local + line[match[3]:]
 			}
-			r.Resources = append(r.Resources, resource{URL: u.String(), Kind: kind})
-			kinds[kind] = true
-			if len(r.Resources) > 200 {
-				return nil, errors.New("too many representations")
+			if strings.Contains(line, "//") || strings.ContainsAny(line, "\r\x00") {
+				return ErrInvalidManifest
 			}
 		}
+		written += int64(len(line) + 1)
+		if written > 2*limit {
+			return ErrInvalidManifest
+		}
+		if _, err := out.WriteString(line); err != nil {
+			return err
+		}
+		if err := out.WriteByte('\n'); err != nil {
+			return err
+		}
 	}
-	if !kinds["audio"] || !kinds["video"] {
-		return nil, errors.New("audio or video missing")
+	if err := scan.Err(); err != nil {
+		return err
 	}
-	return r, nil
+	if input.N <= 0 || variant != "" {
+		return ErrInvalidManifest
+	}
+	return out.Flush()
 }
 
-func (r *resolved) manifest(sessionID string) ([]byte, error) {
-	// A fresh decode keeps concurrent session rewrites isolated.
-	data, err := xml.Marshal(r.MPD)
+func (s *Service) openResource(ctx context.Context, res resources, id, method, byteRange string) (*http.Response, error) {
+	block, err := aes.NewCipher(res.Key)
+	if err != nil {
+		return nil, ErrNotFound
+	}
+	aead, err := cipher.NewGCMWithRandomNonce(block)
 	if err != nil {
 		return nil, err
 	}
-	var m mpd
-	if err := xml.Unmarshal(data, &m); err != nil {
+	path, encrypted, sealed := strings.Cut(id, "?t=")
+	playlist := strings.HasSuffix(path, ".m3u8")
+	target := res.Targets[id]
+	if sealed {
+		data, err := base64.RawURLEncoding.Strict().DecodeString(encrypted)
+		if err != nil {
+			return nil, ErrNotFound
+		}
+		plain, err := aead.Open(nil, nil, data, []byte(path))
+		if err != nil {
+			return nil, ErrNotFound
+		}
+		target = string(plain)
+	}
+	if target == "" {
+		return nil, ErrNotFound
+	}
+	if !playlist {
+		resp, err := s.request(ctx, method, target, byteRange, res.Headers)
+		if err != nil {
+			return nil, err
+		}
+		// Never expose raw signed URLs or active documents as a binary resource.
+		mime := strings.ToLower(resp.Header.Get("Content-Type"))
+		if resp.StatusCode < 300 && (strings.Contains(mime, "mpegurl") || strings.Contains(mime, "html")) {
+			resp.Body.Close()
+			return nil, ErrInvalidManifest
+		}
+		return resp, nil
+	}
+	if byteRange != "" {
+		return nil, ErrInvalidRange
+	}
+	// Always GET even for HEAD: the rewritten content length differs. Never
+	// serve a cached live playlist, nor forward upstream validators for it.
+	resp, err := s.request(ctx, http.MethodGet, target, "", res.Headers)
+	if err != nil || resp.StatusCode >= 300 {
+		return resp, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, ErrInvalidManifest
+	}
+	// Validate the whole playlist before committing a response. Unlink now so
+	// errors, disconnects and process exit all reclaim the spool on close.
+	body, err := os.CreateTemp("", "feedlr-hls-*")
+	if err != nil {
 		return nil, err
 	}
-	i := 0
-	for p := range m.Periods {
-		for a := range m.Periods[p].Sets {
-			for v := range m.Periods[p].Sets[a].Representations {
-				m.Periods[p].Sets[a].Representations[v].BaseURL = fmt.Sprintf("/api/playback/%s/media/%d", sessionID, i)
-				i++
-			}
-		}
+	if err := os.Remove(body.Name()); err != nil {
+		body.Close()
+		return nil, err
 	}
-	return xml.Marshal(m)
+	defer func() {
+		if body != nil {
+			body.Close()
+		}
+	}()
+	base, _ := url.Parse(target)
+	err = rewrite(body, resp.Body, 32<<20, func(tag, raw string, child bool, sequence uint64) (string, error) {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		u, _, err := mediaURL(base, raw)
+		if err != nil {
+			return "", err
+		}
+		// hls.js compares overlapping fragment paths without their queries. Bind
+		// a fresh randomized ciphertext to that path even if the CDN URL rotates.
+		local := "s" + strconv.FormatUint(sequence, 10)
+		if tag != "" {
+			local += "-ref"
+		}
+		if child {
+			local += ".m3u8"
+		}
+		data := aead.Seal(nil, nil, []byte(u.String()), []byte(local))
+		local += "?t=" + base64.RawURLEncoding.EncodeToString(data)
+		// Leave at least half of Fiber's 8 KiB read buffer for request headers.
+		if len(local) > 4000 {
+			return "", ErrInvalidManifest
+		}
+		return local, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	size, err := body.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := body.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	response := &http.Response{
+		StatusCode:    http.StatusOK,
+		Header:        http.Header{"Content-Type": {HLSContentType}, "Content-Length": {strconv.FormatInt(size, 10)}},
+		ContentLength: size, Body: body,
+	}
+	body = nil // ownership transferred to OpenMedia
+	return response, nil
 }

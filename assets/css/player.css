@@ -1,151 +1,106 @@
-.feedlr-video-page,
-.feedlr-video-page #main {
-    background-color: #000;
-}
-
-/* Match Shaka 5.2.12's buffering spinner before its lazy assets arrive. */
-.feedlr-player-loading {
-    position: absolute;
-    inset: 0;
-    z-index: 20;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    background: #000;
-    color: #fff;
-}
-
-.feedlr-player-loading.hidden {
-    display: none;
-}
-
-.feedlr-player-spinner {
-    width: 50px;
-    height: 50px;
-    flex: 0 0 auto;
-}
-
-.feedlr-player-spinner svg {
-    display: block;
-    width: 50px;
-    height: 50px;
-}
-
-.feedlr-youtube-menu-button > svg {
-    flex: none;
-    width: var(--shaka-icon-size-sm, 24px);
-    height: var(--shaka-icon-size-sm, 24px);
-    margin-inline-end: 10px;
-}
-
-/* Tint the native chapter track without changing its geometry or separators. */
-.feedlr-sponsor-markers {
-    position: absolute;
-    inset: 0;
-    pointer-events: none;
-    border-radius: inherit;
-    overflow: hidden;
-}
-
-.feedlr-sponsor-markers > span {
-    position: absolute;
-    inset-block: 0;
-    background: color-mix(in oklab, var(--color-accent, #b6a1cd) 22%, transparent);
-}
-
-.shaka-controls-button-panel .feedlr-current-chapter {
-    flex: 0 1 auto;
-    width: auto;
-    min-width: 0;
-    max-width: min(32vw, 360px);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    font-size: var(--shaka-font-size-sm, 12px);
-    text-align: start;
-    color: rgba(255, 255, 255, 0.8);
-}
-
-.feedlr-current-chapter[hidden] {
-    display: none;
-}
-
-.feedlr-current-chapter:disabled {
-    opacity: 0.8;
-    cursor: default;
-}
-
-.shaka-chapters .shaka-chapter-item {
-    position: relative;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) max-content;
-    column-gap: 10px;
-}
-
-.shaka-chapters .shaka-chapter {
-    grid-column: 1;
-    grid-row: 1;
-    margin: 0;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-}
-
-.shaka-chapters:has(.shaka-chapter-thumbnail) .shaka-chapter-item {
-    grid-template-columns: 60px minmax(0, 1fr) max-content;
-    grid-template-rows: minmax(34px, auto);
-}
-
-.shaka-chapters:has(.shaka-chapter-thumbnail) .shaka-chapter {
-    grid-column: 2;
-}
-
-.shaka-chapters .shaka-chapter-thumbnail {
-    grid-column: 1;
-    grid-row: 1;
-}
-
-/* Sprite sheets must retain their natural size before Shaka scales and crops
-   them. Tailwind's image max-width would squeeze the entire sheet into a tile. */
-.shaka-chapter-thumbnail img,
-.shaka-player-ui-thumbnail-image {
-    max-width: none;
-}
-
-.shaka-chapter-item[data-sponsor="true"]::before {
-    content: "";
-    position: absolute;
-    inset-inline-start: 4px;
-    top: calc(50% - 2px);
-    width: 4px;
-    height: 4px;
-    border-radius: 50%;
-    background: color-mix(in oklab, var(--color-accent, #b6a1cd) 40%, transparent);
-}
-
-.shaka-chapter-item[aria-current="true"] {
-    background: rgba(255, 255, 255, 0.08);
-}
-
-.shaka-chapters .shaka-chapter-item::after {
-    content: attr(data-time);
-    grid-column: 2;
-    grid-row: 1;
-    color: rgba(255, 255, 255, 0.5);
-    font-size: var(--shaka-font-size-sm, 12px);
+.feedlr-stage {
+    --fp-accent: var(--color-accent, #d4b4ff);
+    --fp-pad: clamp(12px, 3vw, 42px);
+    --fp-glass: rgb(23 23 28 / 90%);
+    color: white;
+    font: 500 14px/1.4 system-ui, sans-serif;
     font-variant-numeric: tabular-nums;
+    user-select: none;
+    overflow: hidden;
+    touch-action: manipulation;
+    container-type: size;
 }
-
-.shaka-chapters:has(.shaka-chapter-thumbnail) .shaka-chapter-item::after {
-    grid-column: 3;
+.feedlr-stage [hidden] { display: none; }
+.feedlr-stage * { box-sizing: border-box; }
+.feedlr-controls {
+    position: absolute;
+    inset: auto 0 0;
+    padding: 84px var(--fp-pad) max(16px, env(safe-area-inset-bottom));
+    background: linear-gradient(transparent, rgb(0 0 0 / 55%) 48%, rgb(0 0 0 / 86%));
+    transition: opacity .22s;
+    pointer-events: none;
 }
-
-@media (max-width: 480px) {
-    .shaka-controls-button-panel .feedlr-current-chapter {
-        max-width: 28vw;
-        margin-inline: 2px;
-        padding-inline: 2px;
-    }
+.fp-idle { cursor: none; }
+.fp-idle .feedlr-controls { opacity: 0; }
+.fp-heading { display: grid; gap: 2px; text-shadow: 0 1px 5px #0009; }
+.playback-video-stage:not(:fullscreen) .fp-heading { display: none; }
+.fp-channel { color: #fffc; font-size: clamp(13px, 1.5cqw, 20px); }
+.fp-title { font-size: clamp(17px, 2.2cqw, 32px); letter-spacing: -.025em; font-weight: 620; }
+.fp-title, .fp-channel, .fp-chapter, .fp-stamp, .fp-detail { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fp-row, .fp-button, .fp-panel-title { display: flex; align-items: center; gap: 10px; }
+.fp-row, .fp-rail { pointer-events: auto; }
+.fp-idle .fp-row, .fp-idle .fp-rail { pointer-events: none; }
+.fp-space { flex: 1; }
+.fp-button {
+    font: inherit;
+    color: inherit;
+    border: 0;
+    border-radius: 24px;
+    background: rgb(255 255 255 / 14%);
+    backdrop-filter: blur(20px);
+    min-width: 40px;
+    min-height: 40px;
+    padding: 0 10px;
+    justify-content: center;
+    cursor: pointer;
+    transition: background-color .16s, color .16s;
+}
+.fp-button svg { width: 20px; height: 20px; flex: none; }
+.fp-button:has(.fp-chapter) { max-width: 34%; padding-inline-end: 16px; }
+.fp-clock { white-space: nowrap; margin: 0 6px; }
+.fp-live { text-transform: uppercase; font-size: 12px; letter-spacing: .05em; }
+.fp-live::before { content: ''; width: 8px; height: 8px; border-radius: 50%; background: #aaa; }
+.fp-live.at-edge::before { background: #ff5757; }
+.fp-volume { accent-color: white; width: clamp(56px, 10cqw, 120px); cursor: pointer; margin: 0 6px 0 0; }
+.fp-rail { position: relative; display: grid; align-items: center; height: 34px; margin-block: 3px; }
+.fp-rail::before, .fp-markers { position: absolute; width: 100%; height: 5px; border-radius: 8px; overflow: hidden; }
+.fp-rail::before { content: ''; background: linear-gradient(to right, var(--fp-accent) var(--played), #fff9 var(--played) var(--buffered), #fff5 var(--buffered)); }
+.fp-rail:is(:hover,:focus-within) :is(.fp-markers), .fp-rail:is(:hover,:focus-within)::before { height: 8px; }
+.fp-markers span { position: absolute; inset-block: 0; border-left: 2px solid #111c; }
+.fp-sponsor { background: #6ce8ab; }
+.feedlr-seek { appearance: none; position: relative; width: 100%; margin: 0; height: 100%; background: transparent; cursor: pointer; touch-action: none; }
+.feedlr-seek::-webkit-slider-thumb { appearance: none; width: 15px; height: 15px; background: white; border-radius: 50%; box-shadow: 0 1px 5px #0005; }
+.feedlr-seek::-moz-range-thumb { width: 15px; height: 15px; background: white; border-radius: 50%; border: 0; }
+.feedlr-stage :focus-visible { outline: 2px solid white; outline-offset: 2px; }
+.fp-preview, .fp-chip, .feedlr-panel {
+    position: absolute;
+    background: var(--fp-glass);
+    backdrop-filter: blur(28px) saturate(150%);
+    box-shadow: inset 0 0 0 1px #fff2, 0 8px 32px #0004;
+    border-radius: 18px;
+}
+.fp-preview { bottom: 100%; transform: translateX(-50%); width: max-content; max-width: 180px; padding: 5px; pointer-events: none; }
+.fp-image { width: 170px; aspect-ratio: 16 / 9; border-radius: 13px; background-size: cover; background-position: center; }
+.fp-stamp { display: block; text-align: center; font-size: 12px; padding: 4px 8px; }
+.fp-chip { top: 50%; left: 50%; transform: translate(-50%, -50%); padding: 10px 18px; pointer-events: none; }
+.feedlr-panel { right: var(--fp-pad); bottom: 94px; padding: 8px; max-height: calc(100% - 108px); width: min(318px, 94%); overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.feedlr-panel[aria-label=Chapters] { left: var(--fp-pad); width: min(430px, 94%); }
+.fp-panel-title { padding: 4px 12px 8px; min-height: 36px; font-size: 16px; }
+.fp-panel-title:has(button) { padding-left: 0; }
+.feedlr-panel > button { width: 100%; justify-content: flex-start; padding: 9px 12px; border-radius: 12px; background: transparent; backdrop-filter: none; text-align: left; }
+.feedlr-panel [aria-current] { background: #ffffff20; }
+.feedlr-panel [aria-current]::after { content: '✓'; margin-left: auto; }
+.feedlr-panel .fp-image { order: -1; width: 68px; flex: none; border-radius: 6px; }
+.fp-detail { opacity: .74; margin-left: auto; max-width: 65%; }
+.fp-label { overflow-wrap: anywhere; }
+.fp-button:is(:hover,:focus-visible) { color: #15141b; background: white; }
+.feedlr-stage:has(.feedlr-panel:not([hidden]), .fp-preview:not([hidden])) .fp-heading { visibility: hidden; }
+@container (width < 650px) {
+    .fp-row { gap: 4px; font-size: 12px; }
+    .fp-chapter, .fp-volume { display: none; }
+    .fp-button:has(.fp-chapter) { padding: 0 10px; }
+    .fp-clock { margin: 0 2px; }
+    .fp-heading { gap: 0; }
+    .feedlr-controls { padding-top: 38px; }
+}
+@container (height < 340px) {
+    .feedlr-controls { padding-bottom: 6px; }
+    .fp-heading { display: none; }
+    .feedlr-panel { bottom: 54px; max-height: calc(100% - 60px); }
+    .fp-preview .fp-image { width: 110px; margin: auto; }
+}
+@media (prefers-reduced-motion: reduce) {
+    .feedlr-controls, .fp-button { transition: none; }
 }
 
 .feedlr-audio-visual {
