@@ -7,6 +7,7 @@
 }
 
 .playback-video {
+  position: relative;
   height: 100dvh;
   overflow: clip;
   background: #000;
@@ -91,6 +92,33 @@
 
 .playback-podcast .playback-channel {
   font-size: 0.875rem;
+}
+
+.playback-video:has(.feedlr-stage) .playback-toolbar {
+  position: absolute;
+  inset: 0 0 auto;
+  padding-top: max(0.5rem, env(safe-area-inset-top));
+  border-bottom: 0;
+  background: linear-gradient(#000d, #0009 75%, transparent);
+  text-shadow: 0 1px 4px #000;
+  transition: opacity var(--motion-overlay);
+  pointer-events: none;
+}
+
+.playback-video:has(.feedlr-stage) .playback-toolbar :is(a, button) {
+  pointer-events: auto;
+}
+
+.playback-video:has(.feedlr-stage) .playback-channel {
+  color: #fffd;
+}
+
+.playback-video:has(.fp-idle) .playback-toolbar:not(:has(:focus-visible, [aria-expanded="true"])) {
+  opacity: 0;
+
+  & :is(a, button) {
+    pointer-events: none;
+  }
 }
 
 .playback-actions {

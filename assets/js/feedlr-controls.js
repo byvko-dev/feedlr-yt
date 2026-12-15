@@ -5,8 +5,9 @@
   const icons = {
     play: "M6 4v16l13-8z",
     pause: "M6 4h4v16H6zM14 4h4v16h-4z",
-    sound: "M3 9h4l5-4v14l-5-4H3zM16 9q3 3 0 6M19 6q6 6 0 12",
-    muted: "M3 9h4l5-4v14l-5-4H3zM16 9l6 6m0-6-6 6",
+    rewind: "M3 8V3m0 5h5M3 8a10 10 0 1 1 0 9M7 11l2-1v6m4-4a2 2 0 0 1 4 0v2a2 2 0 0 1-4 0z",
+    forward: "M21 8V3m0 5h-5m5 0a10 10 0 1 0 0 9M7 11l2-1v6m4-4a2 2 0 0 1 4 0v2a2 2 0 0 1-4 0z",
+    close: "M6 6l12 12M6 18L18 6",
     settings: "M3 7h4m6 0h8M3 17h8m6 0h4M7 7a3 3 0 1 0 6 0 3 3 0 1 0-6 0M11 17a3 3 0 1 0 6 0 3 3 0 1 0-6 0",
     expand: "M4 10V5h5m6 0h5v5M4 14v5h5m6 0h5v-5",
     shrink: "M9 5v5H4m16 0h-5V5M9 19v-5H4m16 0h-5v5",
@@ -57,9 +58,8 @@
     panel.hidden = true;
     const chip = element(box, "div", "fp-chip");
     chip.hidden = true;
-    const heading = element(bar, "div", "fp-heading");
-    element(heading, "span", "fp-channel", controller.options.channelTitle);
-    element(heading, "strong", "fp-title", controller.options.title);
+    chip.textContent = "Buffering…";
+    box.classList.toggle("fp-touch", mobile);
     const rail = element(bar, "div", "fp-rail");
     const markers = element(rail, "div", "fp-markers");
     const seek = slider(rail, "feedlr-seek", "Seek");
@@ -70,22 +70,27 @@
     const stamp = element(bubble, "span", "fp-stamp");
     const row = element(bar, "div", "fp-row");
     const toggle = () => video.paused ? controller.playVideo() : controller.pauseVideo();
-    const play = button(row, "play", "Play", toggle);
+    const transport = mobile ? element(bar, "div", "fp-transport") : row;
+    if (mobile) button(transport, "rewind", "Back 10 seconds", () => controller.seekBy(-10));
+    const play = button(transport, "play", "Play", toggle);
+    if (mobile) button(transport, "forward", "Forward 10 seconds", () => controller.seekBy(10));
+    const volume = slider(row, "fp-volume", "Volume");
+    volume.hidden = mobile;
+    volume.oninput = () => { video.muted = false; controller.setVolume(Number(volume.value)); };
     const clock = element(row, "span", "fp-clock");
     const live = button(row, null, "Live", () => controller.seekTo(hls?.liveSyncPosition ?? end));
     live.classList.add("fp-live");
     const chapters = button(row, "chapters", "Chapters", () => show("Chapters", chapters));
     const chapter = element(chapters, "span", "fp-chapter");
     element(row, "div", "fp-space");
-    let lastVolume = video.volume || 1;
-    const mute = button(row, "sound", "Mute", () => {
-      video.muted = video.volume > 0 && !video.muted;
-      if (!video.volume) controller.setVolume(lastVolume * 100);
-    });
-    const volume = slider(row, "fp-volume", "Volume");
-    mute.hidden = volume.hidden = mobile;
-    volume.oninput = () => { video.muted = false; controller.setVolume(Number(volume.value)); };
+    const speed = button(row, null, "1×", () => show("Playback speed", speed));
+    speed.setAttribute("aria-label", "Playback speed");
+    speed.classList.add("fp-speed");
     const settings = button(row, "settings", "More settings", () => show("Settings", settings));
+    if (document.pictureInPictureEnabled && !controller.audioOnly && !mobile) {
+      const pip = button(row, "pip", "Picture-in-Picture", pictureInPicture);
+      pip.classList.add("fp-pip");
+    }
     const screen = button(row, "expand", "Full screen", fullscreen);
     const api = `/api/videos/${encodeURIComponent(controller.options.video)}`;
     let items = [], start = 0, end = 0, dragging = false, opener;
@@ -93,6 +98,7 @@
 
     function reveal() {
       box.classList.remove("fp-idle");
+      if (mobile) clearTimeout(tap);
       clearTimeout(idle);
       if (!video.paused && panel.hidden && !dragging) idle = setTimeout(() => {
         if (!bar.matches(":focus-visible, :has(:focus-visible)")) box.classList.add("fp-idle");
@@ -101,9 +107,15 @@
     async function fullscreen() {
       try {
         if (document.fullscreenElement) await document.exitFullscreen();
-        else if (box.requestFullscreen) await (box.closest(".playback-video-stage") ?? box).requestFullscreen();
+        else if (box.requestFullscreen) await (box.closest(".playback-video") ?? box).requestFullscreen();
         else video.webkitEnterFullscreen();
       } catch { controller.notice("Fullscreen is unavailable"); }
+    }
+    async function pictureInPicture() {
+      try {
+        if (document.pictureInPictureElement) await document.exitPictureInPicture();
+        else await video.requestPictureInPicture();
+      } catch { controller.notice("Picture-in-Picture is unavailable"); }
     }
     function close() {
       panel.hidden = true;
@@ -112,7 +124,7 @@
       reveal();
     }
     function show(title, anchor) {
-      if (!panel.hidden && anchor) { close(); return; }
+      if (!panel.hidden && anchor && anchor === opener) { close(); return; }
       if (anchor) opener = anchor;
       panel.hidden = false;
       panel.setAttribute("aria-label", title);
@@ -121,6 +133,7 @@
       const header = element(panel, "div", "fp-panel-title");
       if (title !== "Settings" && opener === settings) button(header, "back", "Back", () => show("Settings"));
       element(header, "strong", "", title);
+      button(header, "close", "Close panel", close);
       const choose = (label, action, selected, detail) => {
         const b = button(panel, null, "", () => { close(); action(); });
         if (selected) b.setAttribute("aria-current", "true");
@@ -138,16 +151,10 @@
       const selected = controller.audioOnly ? tracks.findIndex(t => t.name === controller.selectedAudio?.name && t.lang === controller.selectedAudio?.lang) : hls?.audioTrack;
       switch (title) {
         case "Settings":
-          if (items.length) option("Chapters", "");
           if (tracks.length > 1) option("Audio", tracks[selected]?.name ?? "");
           option("Quality", controller.audioOnly ? "Audio only" : `${!hls || hls.autoLevelEnabled ? "Auto " : ""}${height ? qualityLabel(height) : ""}`);
-          option("Playback speed", `${video.playbackRate}×`);
-          if (document.pictureInPictureEnabled && !controller.audioOnly) choose("Picture-in-Picture", async () => {
-            try {
-              if (document.pictureInPictureElement) await document.exitPictureInPicture();
-              else await video.requestPictureInPicture();
-            } catch { controller.notice("Picture-in-Picture is unavailable"); }
-          });
+          if (!speed.offsetWidth) option("Playback speed", video.playbackRate === 1 ? "Normal" : `${video.playbackRate}×`);
+          if (document.pictureInPictureEnabled && !controller.audioOnly && !row.querySelector(".fp-pip")?.offsetWidth) choose("Picture-in-Picture", pictureInPicture);
           choose("Use YouTube player", () => controller.switchPlayer("iframe", controller.snapshot(), "manual_switch"));
           break;
         case "Quality":
@@ -222,15 +229,17 @@
       rail.style.setProperty("--played", percent(position));
       const buffered = video.buffered;
       rail.style.setProperty("--buffered", percent(buffered.length ? buffered.end(buffered.length - 1) : 0));
+      const atEdge = (hls?.liveSyncPosition ?? end) - position < 5;
+      clock.hidden = controller.live && atEdge;
       clock.textContent = controller.live ? `−${time(end - position)}` : `${time(position)} / ${time(end)}`;
       seek.setAttribute("aria-valuetext", clock.textContent);
       live.hidden = !controller.live;
-      live.classList.toggle("at-edge", end - position < 20);
+      live.classList.toggle("at-edge", atEdge);
+      live.textContent = atEdge ? "Live" : "Go live";
       chapters.hidden = !items.length;
       chapter.textContent = at(position)?.title || "Chapters";
       if (video.paused) icon(play, "play", "Play"); else icon(play, "pause", "Pause");
-      if (video.muted || !video.volume) icon(mute, "muted", "Unmute"); else icon(mute, "sound", "Mute");
-      if (video.volume > 0) lastVolume = video.volume;
+      speed.textContent = `${video.playbackRate}×`;
       volume.value = video.muted ? 0 : video.volume * 100;
     }
     function previewAt(seconds) {
@@ -239,7 +248,8 @@
       stamp.textContent = [controller.live ? `−${time(end - seconds)}` : time(seconds), at(seconds)?.title].filter(Boolean).join(" · ");
       preview(image, seconds);
     }
-    on(seek, "pointermove", event => {
+    if (!mobile) on(seek, "pointermove", event => {
+      if (event.pointerType === "touch") return;
       const rect = seek.getBoundingClientRect();
       if (end > start) previewAt(start + Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)) * (end - start));
     });
@@ -251,10 +261,12 @@
       if (event.key === "Escape" && !panel.hidden) { event.preventDefault(); close(); }
       if (event.target === seek && [" ", "Enter"].includes(event.key)) { event.preventDefault(); toggle(); }
     });
-    on(document, "fullscreenchange", () => {
+    function updateFullscreen() {
       if (document.fullscreenElement) icon(screen, "shrink", "Exit full screen"); else icon(screen, "expand", "Full screen");
-    });
-    on(box, "pointermove", reveal);
+    }
+    updateFullscreen();
+    on(document, "fullscreenchange", updateFullscreen);
+    if (!mobile) on(box, "pointermove", event => { if (event.pointerType !== "touch") reveal(); });
     on(box, "focusin", reveal);
     on(video, "click", event => {
       if (!panel.hidden) { close(); return; }
@@ -263,23 +275,41 @@
         if (event.detail === 2) fullscreen(); else tap = setTimeout(toggle, 220);
       } else {
         if (event.timeStamp - lastTap < 330 && lastTap) {
+          clearTimeout(tap);
           controller.seekBy(event.offsetX < video.clientWidth / 2 ? -10 : 10);
           lastTap = 0;
-        } else lastTap = event.timeStamp;
-        reveal();
+          reveal();
+        } else {
+          lastTap = event.timeStamp;
+          // Don't put a button under the second tap of a double-tap seek.
+          clearTimeout(idle);
+          tap = setTimeout(() => {
+            if (box.classList.contains("fp-idle")) reveal();
+            else box.classList.add("fp-idle");
+          }, 330);
+        }
       }
     });
     on(video, "durationchange", () => setData(controller.chapters, controller.options.segments));
-    for (const event of ["timeupdate", "volumechange", "progress", "seeked"]) on(video, event, update);
-    for (const event of ["play", "pause", "playing", "seeking"]) on(video, event, () => {
+    if (mobile) on(video, "resize", () => {
+      if (video.videoWidth) box.style.setProperty("--half-picture", `${50 * video.videoHeight / video.videoWidth}cqw`);
+    });
+    function clearWaiting() {
       clearTimeout(waiting);
       chip.hidden = true;
+    }
+    for (const event of ["timeupdate", "volumechange", "progress", "seeked", "ratechange"]) on(video, event, update);
+    for (const event of ["play", "pause", "playing", "seeking", "ended"]) on(video, event, () => {
+      clearWaiting();
       reveal();
       update();
     });
+    // A seek can finish without another playing event. The media clock wins.
+    on(video, "timeupdate", () => { if (!video.seeking && video.readyState >= 3) clearWaiting(); });
+    on(video, "canplay", clearWaiting);
     on(video, "waiting", () => {
       clearTimeout(waiting);
-      waiting = setTimeout(() => { chip.textContent = "Buffering…"; chip.hidden = false; }, 600);
+      waiting = setTimeout(() => { chip.hidden = video.paused || video.ended || video.readyState >= 3; }, 600);
     });
     if (navigator.mediaSession && global.MediaMetadata) {
       navigator.mediaSession.metadata = new MediaMetadata({ title: controller.options.title, artist: controller.options.channelTitle,

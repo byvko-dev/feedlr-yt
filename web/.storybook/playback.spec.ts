@@ -36,14 +36,14 @@ for (const kind of ["video", "podcast"] as const) {
           height: window.innerHeight,
           scrollWidth: document.documentElement.scrollWidth,
           scrollHeight: document.documentElement.scrollHeight,
-          background: getComputedStyle(toolbar).backgroundColor,
+          background: getComputedStyle(toolbar).background,
         };
       });
       expect(geometry.header.x).toBe(0);
       expect(geometry.header.y).toBe(0);
       expect(geometry.header.width).toBe(geometry.width);
       expect(geometry.header.height).toBeLessThanOrEqual(68);
-      expect(geometry.background).toBe("rgb(0, 0, 0)");
+      expect(geometry.background).toContain(kind === "video" ? "linear-gradient" : "rgb(0, 0, 0)");
       expect(
         Math.abs(
           geometry.identity.y +
@@ -63,7 +63,28 @@ for (const kind of ["video", "podcast"] as const) {
         expect(stage?.height).toBeGreaterThanOrEqual(geometry.height - geometry.header.height - 1);
         expect(geometry.scrollHeight).toBeLessThanOrEqual(geometry.height);
         await expect(page.locator(".feedlr-controls")).toHaveCount(1);
-        await page.mouse.move(geometry.width / 2, geometry.height - 40);
+        if (viewport === "mobile") {
+          const forward = page.getByRole("button", { name: "Forward 10 seconds" });
+          await expect(forward).toBeInViewport();
+          const position = () => media.evaluate((v: HTMLVideoElement) => v.currentTime);
+          const before = await position();
+          await forward.tap();
+          await expect.poll(position).toBeCloseTo(before + 10, 1);
+          if (size === "landscape") {
+            await page.touchscreen.tap(120, 150);
+            await expect(page.locator(".fp-idle")).toBeVisible();
+            // A second tap over the hidden Play button must still seek.
+            await page.touchscreen.tap(427, 195);
+            await page.touchscreen.tap(427, 195);
+            await expect.poll(position).toBeCloseTo(before + 20, 1);
+            await expect(media).toHaveJSProperty("paused", true);
+          }
+          await expect(page.locator(".fp-preview")).toBeHidden();
+          await expect(page.getByRole("slider", { name: "Volume" })).toBeHidden();
+        } else {
+          await expect(page.getByRole("slider", { name: "Volume" })).toBeInViewport();
+          await expect(page.getByRole("button", { name: /mute/i })).toHaveCount(0);
+        }
         await expect(page.getByRole("button", { name: "More settings" })).toBeInViewport();
       } else {
         const controls = await page.locator(".playback-podcast-controls").boundingBox();
@@ -120,7 +141,11 @@ test("HLS playback advances through quality, audio only, language and Auto switc
   const video = page.locator("video");
   const button = (name: string | RegExp) => page.getByRole("button", { name, exact: true });
   const choose = async (menu: RegExp, item: string) => {
-    await page.locator(".feedlr-stage").hover();
+    if (viewport === "desktop") {
+      await page.locator(".feedlr-stage").hover();
+    } else if (await page.locator(".fp-idle").isVisible()) {
+      await video.tap();
+    }
     await button("More settings").click();
     await button(menu).click();
     await button(item).click();
@@ -143,6 +168,19 @@ test("HLS playback advances through quality, audio only, language and Auto switc
     .poll(() => video.evaluate((v: HTMLVideoElement) => v.videoHeight))
     .toBeGreaterThan(0);
   await video.evaluate((v: HTMLVideoElement) => v.play());
+  // A delayed waiting event after a seek must not leave a chip over moving video.
+  await video.evaluate((v: HTMLVideoElement) => {
+    v.currentTime = 1;
+  });
+  await expectPlaying(180, 360);
+  const start = await video.evaluate((v: HTMLVideoElement) => {
+    v.dispatchEvent(new Event("waiting"));
+    return v.currentTime;
+  });
+  await expect
+    .poll(() => video.evaluate((v: HTMLVideoElement) => v.currentTime))
+    .toBeGreaterThan(start + 0.8);
+  await expect(page.getByText("Buffering…")).toBeHidden();
   await choose(/^Quality/, "360p");
   await expectPlaying(360);
   await choose(/^Quality/, "180p");
