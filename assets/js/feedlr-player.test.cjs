@@ -607,6 +607,44 @@ test('TV action appears for an online paired screen and waits for a ready player
   h.controller.cleanup();
 });
 
+test('Safari app switch resumes interrupted playback but respects explicit pauses', async () => {
+  const manifest = deferred();
+  const h = harness({ mobile: true, autoMount: false, hlsLoads: [manifest.promise] });
+  const actions = new Map();
+  h.win.navigator.audioSession = { type: 'auto' };
+  h.win.navigator.mediaSession = { setActionHandler: (name, handler) => actions.set(name, handler) };
+  const controller = h.win.FeedlrPlayer.mount(h.options);
+  await settle();
+  actions.get('pause')();
+  manifest.resolve();
+  await controller.start;
+  const video = controller.adapter.video;
+  assert.equal(video.paused, true);
+  actions.get('play')();
+  const visibility = hidden => {
+    h.doc.hidden = hidden;
+    h.doc.dispatchEvent(h.event('visibilitychange'));
+  };
+  assert.equal(h.win.navigator.audioSession.type, 'playback');
+  video.pause();
+  visibility(true);
+  assert.equal(video.paused, false);
+  actions.get('pause')();
+  visibility(false);
+  assert.equal(video.paused, true);
+  actions.get('play')();
+  assert.equal(video.paused, false);
+  controller.pauseVideo();
+  // Already queued when the user pressed Pause.
+  video.dispatchEvent(h.event('playing'));
+  video.dispatchEvent(h.event('pause'));
+  visibility(true);
+  assert.equal(video.paused, true);
+  await controller.cleanup();
+  assert.equal(actions.get('play'), null);
+  assert.equal(h.win.navigator.audioSession.type, 'auto');
+});
+
 test('TV polling pauses when hidden or offline and refreshes on visibility, pageshow and reconnect', async () => {
   const h = harness();
   await h.controller.start;

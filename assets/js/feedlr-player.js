@@ -609,12 +609,59 @@
       this.live = Boolean(resolution.isLive);
       const pending = { ...this.state };
       if (this.live) delete pending.position;
+      const { audioSession, mediaSession } = global.navigator;
+      // Safari can pause the video just before it reports the app switch.
+      // Retry once at that boundary, never after a control or lock-screen pause.
+      let playing = false, interruptedAt = -Infinity;
+      if (this.deviceVolume && audioSession) {
+        on("playing", () => {
+          if (video.paused || video.ended) return;
+          playing = true;
+          interruptedAt = -Infinity;
+        });
+        on("pause", () => {
+          if (playing && !document.hidden && !video.ended) interruptedAt = performance.now();
+          playing = false;
+        });
+        document.addEventListener("visibilitychange", () => {
+          if (document.hidden && performance.now() - interruptedAt < 1000 && video.paused && !video.ended) {
+            interruptedAt = -Infinity;
+            this.playVideo();
+          }
+        }, { signal });
+      }
+      if (audioSession) {
+        const previous = audioSession.type;
+        audioSession.type = "playback";
+        signal.addEventListener("abort", () => { audioSession.type = previous; }, { once: true });
+      }
+      if (mediaSession) {
+        const actions = {
+          play: () => this.playVideo(), pause: () => this.pauseVideo(),
+          seekbackward: ({ seekOffset = 10 }) => this.seekBy(-seekOffset),
+          seekforward: ({ seekOffset = 10 }) => this.seekBy(seekOffset),
+          seekto: ({ seekTime }) => this.seekTo(seekTime),
+        };
+        for (const [name, handler] of Object.entries(actions)) {
+          try { mediaSession.setActionHandler(name, handler); }
+          catch { continue; } // Safari versions differ in supported seek actions.
+          signal.addEventListener("abort", () => mediaSession.setActionHandler(name, null), { once: true });
+        }
+        on("play", () => { mediaSession.playbackState = "playing"; });
+        on("pause", () => { mediaSession.playbackState = "paused"; });
+        signal.addEventListener("abort", () => { mediaSession.playbackState = "none"; }, { once: true });
+      }
       const timeline = global.FeedlrControls.mount(this, box, video, player, signal);
       this.adapter = {
         video, player, waveform, timeline,
         snapshot: () => restoredState({ position: video.currentTime, playing: !video.paused && !video.ended, volume: video.volume * 100, muted: video.muted, rate: video.playbackRate }, pending, video.seeking),
         play: () => { pending.playing = true; return this.playNative(video, pending); },
-        pause: () => { pending.playing = false; video.pause(); },
+        pause: () => {
+          playing = false;
+          interruptedAt = -Infinity;
+          pending.playing = this.state.playing = false;
+          video.pause();
+        },
         seek: time => {
           pending.position = clamp(time, ...playbackWindow(video, player, this.live));
           video.currentTime = pending.position;
@@ -849,7 +896,7 @@
         if (reason) { this.nativeError(new Error(reason)); return; }
         this.checkRenewal();
       }
-      if (this.ready && state.playing && !this.live) {
+      if (this.ready && state.playing && !this.live && !this.adapter.video?.seeking) {
         const segment = this.sponsors.find((item) => state.position >= item.start && state.position < item.end);
         if (segment) { this.adapter.seek(segment.end); this.notice("SponsorBlock skipped a video segment"); }
       }
@@ -881,8 +928,9 @@
     hotkey(event) {
       const seek = ["ArrowLeft", "ArrowRight"].includes(event.key);
       const seekBar = seek && event.target?.classList?.contains("feedlr-seek");
+      const barArrow = event.key.startsWith("Arrow") && event.target?.matches?.(".feedlr-controls button");
       if (this.disposed || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey ||
-          (!seekBar && event.target?.closest?.("input,textarea,select,button,a,summary,dialog,[role=dialog],[role=menu],[role=tablist],.ui-action-menu,[contenteditable=true]"))) return;
+          (!seekBar && !barArrow && event.target?.closest?.("input,textarea,select,button,a,summary,dialog,[role=dialog],[role=menu],[role=tablist],.ui-action-menu,[contenteditable=true]"))) return;
       if (event.key === "Escape") {
         if (this.options.externalUI) return;
         event.preventDefault();
