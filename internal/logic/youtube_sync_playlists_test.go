@@ -6,17 +6,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
-	"time"
+	"testing/synctest"
 
 	"github.com/aarondl/null/v9"
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/database/models"
+	"github.com/matryer/is"
 	"google.golang.org/api/option"
 	ytv3 "google.golang.org/api/youtube/v3"
 )
@@ -25,7 +24,7 @@ type playlistSyncDB struct {
 	database.Client
 	playlists  []*models.Playlist
 	watchLater *models.Playlist
-	items      map[string][]*models.PlaylistItem
+	videoIDs   map[string][]string
 	states     map[string]*models.YoutubeSyncTarget
 	feedID     string
 }
@@ -41,8 +40,12 @@ func (db *playlistSyncDB) GetPlaylistBySlug(context.Context, string, string) (*m
 	return db.watchLater, nil
 }
 
-func (db *playlistSyncDB) GetPlaylistItems(_ context.Context, id string, _ ...database.PlaylistItemQuery) ([]*models.PlaylistItem, error) {
-	return db.items[id], nil
+func (db *playlistSyncDB) GetPlaylistExportVideoIDs(_ context.Context, playlist *models.Playlist) ([]string, error) {
+	ids, exists := db.videoIDs[playlist.ID]
+	if !exists {
+		return nil, sql.ErrNoRows
+	}
+	return ids, nil
 }
 
 func (db *playlistSyncDB) ListYouTubeSyncTargets(context.Context, string) ([]*models.YoutubeSyncTarget, error) {
@@ -65,31 +68,25 @@ func (db *playlistSyncDB) UpdateYouTubeSyncPlaylistID(_ context.Context, _, id s
 	return nil
 }
 
-func syncTestItem(id, kind string) *models.PlaylistItem {
-	item := &models.PlaylistItem{VideoID: id}
-	item.R = item.R.NewStruct()
-	item.R.Video = &models.Video{ID: id, Type: kind}
-	return item
-}
-
 type playlistSyncAPI struct {
-	t          *testing.T
-	playlists  map[string][]*ytv3.PlaylistItem
-	metadata   map[string]*ytv3.Playlist
-	writes     int
-	serial     int
-	pages      int
-	failInsert bool
-	failPage   bool
+	t           *testing.T
+	playlists   map[string][]*ytv3.PlaylistItem
+	metadata    map[string]*ytv3.Playlist
+	writes      int
+	serial      int
+	pages       int
+	failInsert  string
+	missingOnce bool
+	failPage    bool
 }
 
 func (api *playlistSyncAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	r.URL.Path = strings.TrimPrefix(r.URL.Path, "/youtube/v3")
+	path := strings.TrimPrefix(r.URL.Path, "/youtube/v3")
 	if r.Method != http.MethodGet {
 		api.writes++
 	}
-	if r.URL.Path == "/playlists" {
+	if path == "/playlists" {
 		var p ytv3.Playlist
 		if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
 			api.t.Error(err)
@@ -106,7 +103,7 @@ func (api *playlistSyncAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(p)
 		return
 	}
-	if r.URL.Path != "/playlistItems" {
+	if path != "/playlistItems" {
 		api.t.Errorf("unexpected path %s", r.URL.Path)
 		http.NotFound(w, r)
 		return
@@ -114,7 +111,9 @@ func (api *playlistSyncAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		id := r.URL.Query().Get("playlistId")
 		items, ok := api.playlists[id]
-		if !ok {
+		api.pages++
+		if !ok || api.missingOnce {
+			api.missingOnce = false
 			http.Error(w, `{"error":{"code":404,"message":"missing","errors":[{"reason":"playlistNotFound"}]}}`, 404)
 			return
 		}
@@ -128,7 +127,6 @@ func (api *playlistSyncAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if end < len(items) {
 			result.NextPageToken = strconv.Itoa(end)
 		}
-		api.pages++
 		json.NewEncoder(w).Encode(result)
 		return
 	}
@@ -147,20 +145,24 @@ func (api *playlistSyncAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		api.t.Errorf("unknown deleted item %s", id)
 		return
 	}
-	var item ytv3.PlaylistItem
+	// An omitted position would append, even when the client meant zero.
+	item := ytv3.PlaylistItem{Snippet: &ytv3.PlaylistItemSnippet{Position: -1}}
 	if err := json.NewDecoder(r.Body).Decode(&item); err != nil {
 		api.t.Error(err)
 	}
-	if api.failInsert && r.Method == http.MethodPost {
+	if r.Method == http.MethodPost && item.Snippet.ResourceId.VideoId == api.failInsert {
 		http.Error(w, `{"error":{"code":403,"message":"failed insert"}}`, 403)
 		return
 	}
 	id := item.Snippet.PlaylistId
-	items := api.playlists[id]
+	items, ok := api.playlists[id]
+	if !ok {
+		api.t.Fatalf("unknown playlist %q", id)
+	}
 	if r.Method == http.MethodPut {
 		i := slices.IndexFunc(items, func(v *ytv3.PlaylistItem) bool { return v.Id == item.Id })
-		if i < 0 {
-			api.t.Error("unknown moved item")
+		if i < 0 || items[i].Snippet.ResourceId.VideoId != item.Snippet.ResourceId.VideoId {
+			api.t.Error("moved item does not match video")
 			return
 		}
 		items = slices.Delete(items, i, i+1)
@@ -169,7 +171,7 @@ func (api *playlistSyncAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		item.Id = fmt.Sprintf("item-%d", api.serial)
 	}
 	position := int(item.Snippet.Position)
-	if position > len(items) {
+	if position < 0 || position > len(items) {
 		api.t.Errorf("invalid position %d in %d items", position, len(items))
 		http.Error(w, `{"error":{"code":400}}`, 400)
 		return
@@ -188,149 +190,210 @@ func (api *playlistSyncAPI) positions(id string) {
 func newPlaylistSyncAPI(t *testing.T) (*playlistSyncAPI, *ytv3.Service) {
 	t.Helper()
 	api := &playlistSyncAPI{t: t, playlists: make(map[string][]*ytv3.PlaylistItem), metadata: make(map[string]*ytv3.Playlist)}
-	server := httptest.NewServer(api)
-	t.Cleanup(server.Close)
-	service, err := ytv3.NewService(context.Background(), option.WithEndpoint(server.URL+"/"), option.WithHTTPClient(server.Client()))
+	service, err := ytv3.NewService(t.Context(), option.WithHTTPClient(&http.Client{Transport: youtubeTransport{api}}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	return api, service
 }
 
+func (api *playlistSyncAPI) videos(id string) []string {
+	api.t.Helper()
+	items, ok := api.playlists[id]
+	if !ok {
+		api.t.Fatalf("missing playlist %q", id)
+	}
+	var ids []string
+	for _, item := range items {
+		if item.Snippet == nil || item.Snippet.ResourceId == nil {
+			api.t.Fatalf("unavailable item %s left in %s", item.Id, id)
+		}
+		ids = append(ids, item.Snippet.ResourceId.VideoId)
+	}
+	return ids
+}
+
 func TestSyncAllPlaylistsConvergesWithinSharedBudget(t *testing.T) {
 	api, service := newPlaylistSyncAPI(t)
 	api.playlists["existing-feed"] = nil
-	db := &playlistSyncDB{
-		playlists:  []*models.Playlist{{ID: "local", Name: "Learning"}, {ID: "import", Name: "Imported", YoutubePlaylistID: null.StringFrom("original")}},
-		watchLater: &models.Playlist{ID: "later", Name: "Watch Later", Slug: WatchLaterSlug, System: true},
-		items:      map[string][]*models.PlaylistItem{"later": {syncTestItem("later-video", "video")}, "import": {syncTestItem("import-video", "video")}},
-		states:     make(map[string]*models.YoutubeSyncTarget),
-	}
+	local := &models.Playlist{ID: "local", Name: "Learning"}
 	var desired []string
 	for i := range 65 {
-		id := fmt.Sprintf("video-%02d", i)
-		desired = append(desired, id)
-		db.items["local"] = append(db.items["local"], syncTestItem(id, "video"))
+		desired = append(desired, fmt.Sprintf("video-%02d", i))
 	}
-	db.items["local"] = append(db.items["local"], syncTestItem("podcast", "podcast_episode"))
+	db := &playlistSyncDB{
+		playlists: []*models.Playlist{local, {
+			ID: "import", Name: "Imported", YoutubePlaylistID: null.StringFrom("original"),
+		}},
+		watchLater: &models.Playlist{ID: "later", Name: "Watch Later", Slug: WatchLaterSlug, System: true},
+		videoIDs: map[string][]string{
+			"local":  slices.Clone(desired),
+			"import": {"import-video"},
+			"later":  {"later-video"},
+		},
+		states: make(map[string]*models.YoutubeSyncTarget),
+	}
 	s := &YouTubeSyncService{db: db, maxExpensiveCallsPerSync: 4}
 	account := &models.YoutubeSyncAccount{ID: "account", UserID: "user", PlaylistID: null.StringFrom("existing-feed")}
-	for range 30 {
-		before := api.writes
-		if err := s.syncPlaylists(context.Background(), service, account, []string{"feed-video"}); err != nil {
-			t.Fatal(err)
-		}
-		if api.writes-before > 4 {
-			t.Fatal("per-user budget exceeded")
-		}
-	}
-	assertVideos := func(source string, want []string) {
+	is := is.New(t)
+	converge := func(feed ...string) {
 		t.Helper()
-		state := db.states[source]
-		if state == nil {
-			t.Fatalf("no destination for %s", source)
+		for range 30 {
+			before := api.writes
+			is.NoErr(s.syncPlaylists(t.Context(), service, account, feed))
+			is.True(api.writes-before <= 4)
+			if api.writes == before {
+				return
+			}
 		}
-		var got []string
-		for _, item := range api.playlists[state.PlaylistID] {
-			got = append(got, item.Snippet.ResourceId.VideoId)
-		}
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("%s: got %v, want %v", source, got, want)
-		}
+		t.Fatal("playlists never reached a write-free sync")
 	}
-	assertVideos("feed", []string{"feed-video"})
-	assertVideos("playlist:local", desired)
-	assertVideos("playlist:later", []string{"later-video"})
-	assertVideos("playlist:import", []string{"import-video"})
-	if db.states["feed"].PlaylistID != "existing-feed" {
-		t.Fatal("existing feed was replaced")
-	}
-	if _, exists := api.playlists["original"]; exists {
-		t.Fatal("import source was used as an export")
-	}
-	if len(api.metadata) != 3 {
-		t.Fatalf("expected three new playlists, got %d", len(api.metadata))
-	}
-	before := api.writes
-	if err := s.syncPlaylists(context.Background(), service, account, []string{"feed-video"}); err != nil {
-		t.Fatal(err)
-	}
-	if api.writes != before {
-		t.Fatal("unchanged playlists caused writes")
-	}
+	converge("feed-video")
+	is.Equal(len(db.states), 4)
+	is.Equal(db.states["feed"].PlaylistID, "existing-feed")
+	is.Equal(api.videos("existing-feed"), []string{"feed-video"})
+	remote := db.states["playlist:local"].PlaylistID
+	is.Equal(api.videos(remote), desired)
+	is.Equal(api.videos(db.states["playlist:later"].PlaylistID), []string{"later-video"})
+	is.Equal(api.videos(db.states["playlist:import"].PlaylistID), []string{"import-video"})
+	_, imported := api.playlists["original"]
+	is.True(!imported)
+	is.Equal(len(api.metadata), 3)
 
 	// Reordering an existing list and renaming it must converge without duplicates.
-	slices.Reverse(db.items["local"])
+	slices.Reverse(db.videoIDs[local.ID])
 	slices.Reverse(desired)
-	db.playlists[0].Name = "Renamed"
-	for range 20 {
-		if err := s.syncPlaylists(context.Background(), service, account, []string{"feed-video"}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	assertVideos("playlist:local", desired)
-	if api.metadata[db.states["playlist:local"].PlaylistID].Snippet.Title != "Feedlr: Renamed" {
-		t.Fatal("rename was not synced")
-	}
+	local.Name = "Renamed"
+	converge("feed-video")
+	is.Equal(api.videos(remote), desired)
+	is.Equal(api.metadata[remote].Snippet.Title, "Feedlr: Renamed")
 	// Emptying a playlist removes all pages of remote items over multiple runs.
-	db.items["local"] = nil
-	for range 20 {
-		if err := s.syncPlaylists(context.Background(), service, account, nil); err != nil {
-			t.Fatal(err)
+	db.videoIDs[local.ID] = nil
+	converge()
+	is.Equal(len(api.videos(remote)), 0)
+	is.Equal(len(api.videos("existing-feed")), 0)
+}
+
+func TestSyncSkipsPlaylistsDeletedAfterEnumeration(t *testing.T) {
+	api, service := newPlaylistSyncAPI(t)
+	api.playlists["remote"] = nil
+	db := &playlistSyncDB{
+		playlists: []*models.Playlist{{ID: "new"}, {ID: "existing"}},
+		videoIDs:  map[string][]string{"new": {"a"}, "existing": {"b"}},
+		states: map[string]*models.YoutubeSyncTarget{
+			"playlist:existing": {SourceID: "playlist:existing", PlaylistID: "remote"},
+		},
+	}
+	s := &YouTubeSyncService{db: db}
+	account := &models.YoutubeSyncAccount{ID: "account", UserID: "user"}
+	sources, err := s.playlistSources(t.Context(), account, nil)
+	is := is.New(t)
+	is.NoErr(err)
+	is.Equal(len(sources), 3)
+	db.playlists = nil
+	clear(db.videoIDs)
+	budget := 4
+	for _, source := range sources {
+		if source.playlist != nil {
+			is.NoErr(s.syncPlaylistSource(t.Context(), service, account, source, &budget))
 		}
 	}
-	assertVideos("playlist:local", nil)
-	assertVideos("feed", nil)
+	is.Equal(api.pages, 0)
+	is.Equal(api.writes, 0)
+	is.Equal(budget, 4)
 }
 
 func TestSyncPlaylistFailuresAndRecovery(t *testing.T) {
-	api, service := newPlaylistSyncAPI(t)
-	db := &playlistSyncDB{states: make(map[string]*models.YoutubeSyncTarget)}
-	s := &YouTubeSyncService{db: db}
-	account := &models.YoutubeSyncAccount{ID: "account", UserID: "user"}
-	state := &models.YoutubeSyncTarget{AccountID: "account", SourceID: "feed", PlaylistID: "deleted"}
-	source := youtubePlaylistSource{state: state, title: youtubeSyncPlaylistName, description: youtubeSyncPlaylistDescription, feed: []string{"a", "b", "c"}}
-	budget := 1
-	if err := s.syncPlaylistSource(context.Background(), service, account, source, &budget); err != nil {
-		t.Fatal(err)
-	}
-	if budget != 0 || state.PlaylistID == "deleted" || db.feedID != state.PlaylistID {
-		t.Fatal("deleted destination was not recreated and persisted within budget")
-	}
-	api.failInsert = true
-	budget = 4
-	before := api.writes
-	if err := s.syncPlaylistSource(context.Background(), service, account, source, &budget); err == nil {
-		t.Fatal("expected insert error")
-	}
-	if api.writes-before != 1 || budget != 3 {
-		t.Fatal("must stop after failed insert and count the attempted write")
+	synctest.Test(t, func(t *testing.T) {
+		is := is.New(t)
+		api, service := newPlaylistSyncAPI(t)
+		db := &playlistSyncDB{states: make(map[string]*models.YoutubeSyncTarget)}
+		s := &YouTubeSyncService{db: db, maxExpensiveCallsPerSync: 1}
+		account := &models.YoutubeSyncAccount{ID: "account", UserID: "user", PlaylistID: null.StringFrom("feed-id")}
+		desired := []string{"a", "b", "c"}
+		run := func() error { return s.syncPlaylists(t.Context(), service, account, desired) }
+
+		api.playlists["feed-id"] = nil
+		api.missingOnce = true
+		is.NoErr(run())
+		is.Equal(api.videos("feed-id"), []string{"a"})
+		is.Equal(len(api.metadata), 0) // A transient 404 must not create a duplicate.
+		delete(api.playlists, "feed-id")
+		is.NoErr(run())
+		is.Equal(api.writes, 2)
+		is.Equal(db.states["feed"].PlaylistID, db.feedID)
+		is.Equal(len(api.videos(db.feedID)), 0)
+
+		// The first insert sticks. Stop at the second and charge both attempts.
+		api.failInsert = "b"
+		s.maxExpensiveCallsPerSync = 4
+		budget := 4
+		sources, err := s.playlistSources(t.Context(), account, desired)
+		is.NoErr(err)
+		err = s.syncPlaylistSource(t.Context(), service, account, sources[0], &budget)
+		is.True(err != nil && strings.Contains(err.Error(), "failed insert"))
+		is.Equal(budget, 2)
+		is.Equal(api.writes, 4)
+		is.Equal(api.videos(db.feedID), []string{"c"})
+		api.failInsert = ""
+		is.NoErr(run())
+		is.Equal(api.videos(db.feedID), desired)
+		is.Equal(api.writes, 6)
+	})
+}
+
+func TestSyncPlaylistRepairsRemoteEdits(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		remote, want []string
+	}{
+		{"split budget", []string{"b", "x", "y"}, []string{"a", "b", "c"}},
+		{"borrow unused delete", []string{"x"}, []string{"a", "b", "c"}},
+		{"fill gap", []string{"a", "d"}, []string{"a", "b", "c", "d"}},
+		{"append", []string{"a", "b"}, []string{"a", "b", "c", "d"}},
+		{"duplicate and unavailable", []string{"", "b", "b", "c"}, []string{"a", "b", "c", "d"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api, service := newPlaylistSyncAPI(t)
+			for i, id := range tc.remote {
+				snippet := &ytv3.PlaylistItemSnippet{Position: int64(i)}
+				if id != "" {
+					snippet.ResourceId = &ytv3.ResourceId{VideoId: id}
+				}
+				api.playlists["remote"] = append(api.playlists["remote"], &ytv3.PlaylistItem{Id: strconv.Itoa(i), Snippet: snippet})
+			}
+			s := &YouTubeSyncService{db: &playlistSyncDB{states: make(map[string]*models.YoutubeSyncTarget)}, maxExpensiveCallsPerSync: 4}
+			account := &models.YoutubeSyncAccount{PlaylistID: null.StringFrom("remote")}
+			is := is.New(t)
+			is.NoErr(s.syncPlaylists(t.Context(), service, account, []string{"a", "b", "c", "d"}))
+			is.Equal(api.videos("remote"), tc.want)
+		})
 	}
 }
 
-func TestListPlaylistItemsDiscardsPartialPagesOnError(t *testing.T) {
+func TestSyncPlaylistSkipsIncompleteRemoteAndGivesOtherSourcesATurn(t *testing.T) {
 	api, service := newPlaylistSyncAPI(t)
 	for i := range 55 {
-		api.playlists["large"] = append(api.playlists["large"], &ytv3.PlaylistItem{Id: strconv.Itoa(i)})
+		api.playlists["large"] = append(api.playlists["large"], &ytv3.PlaylistItem{Id: strconv.Itoa(i), Snippet: &ytv3.PlaylistItemSnippet{Position: int64(i)}})
 	}
 	api.failPage = true
-	items, err := listPlaylistItems(context.Background(), service, "large", 50)
-	if err == nil || len(items) != 0 {
-		t.Fatal("must not reconcile against incomplete remote contents")
-	}
-}
-
-func TestPlaylistSourcesFairnessAndIsolation(t *testing.T) {
 	db := &playlistSyncDB{
 		playlists: []*models.Playlist{{ID: "new", Name: "New"}},
-		states:    map[string]*models.YoutubeSyncTarget{"feed": {AccountID: "account", SourceID: "feed", LastAttemptAt: time.Now()}},
+		videoIDs:  map[string][]string{"new": {"first"}},
+		states:    make(map[string]*models.YoutubeSyncTarget),
 	}
-	s := &YouTubeSyncService{db: db}
-	sources, err := s.playlistSources(context.Background(), &models.YoutubeSyncAccount{ID: "account"}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(sources) != 2 || sources[0].state.SourceID != "playlist:new" {
-		t.Fatal("unattempted playlists must get a turn before the feed")
-	}
+	s := &YouTubeSyncService{db: db, maxExpensiveCallsPerSync: 2}
+	account := &models.YoutubeSyncAccount{PlaylistID: null.StringFrom("large")}
+	is := is.New(t)
+	is.True(s.syncPlaylists(t.Context(), service, account, nil) != nil)
+	is.Equal(len(api.playlists["large"]), 55)
+	is.Equal(api.videos(db.states["playlist:new"].PlaylistID), []string{"first"})
+	api.failPage = false
+	db.playlists = append(db.playlists, &models.Playlist{ID: "later"})
+	db.videoIDs["later"] = []string{"second"}
+	is.NoErr(s.syncPlaylists(t.Context(), service, account, nil))
+	is.Equal(api.videos(db.states["playlist:later"].PlaylistID), []string{"second"})
+	is.Equal(len(api.playlists["large"]), 55)
+	is.NoErr(s.syncPlaylists(t.Context(), service, account, nil))
+	is.Equal(len(api.playlists["large"]), 53)
 }

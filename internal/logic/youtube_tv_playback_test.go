@@ -2,385 +2,311 @@ package logic
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"net/http"
-	"net/http/httptest"
-	"sync"
+	"net/url"
+	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aarondl/null/v9"
+	"github.com/cufee/feedlr-yt/internal/api/sponsorblock"
 	"github.com/cufee/feedlr-yt/internal/api/youtube/lounge"
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/database/models"
+	"github.com/matryer/is"
 )
 
+const tvVideo = "abc-DEF_123"
+
 type tvPlaybackHarness struct {
-	store    *tvMetadataTestStore
-	service  *YouTubeTVSyncService
-	runtime  *tvSyncRuntime
-	account  *database.YouTubeTVSyncAccount
-	session  *lounge.Session
-	mu       sync.Mutex
-	commands []string
+	*tvSyncConnection
+	t             *testing.T
+	store         *tvMetadataTestStore
+	service       *YouTubeTVSyncService
+	account       *database.YouTubeTVSyncAccount
+	commands      []url.Values
+	commandStatus int
 }
 
-func newTVPlaybackHarness(t *testing.T, saved int, commandStatus int) *tvPlaybackHarness {
+func newTVPlaybackHarness(t *testing.T, saved int64) *tvPlaybackHarness {
 	t.Helper()
-	h := &tvPlaybackHarness{store: newTVMetadataTestStore(), runtime: newTVSyncRuntime(false, nil), account: &database.YouTubeTVSyncAccount{UserID: "user"}, session: &lounge.Session{SID: "sid", GSessionID: "gsid"}}
-	h.store.videos["video"] = &models.Video{ID: "video"}
-	h.store.mockTVSyncStore.account = h.account
-	h.store.views["user:video"] = &models.View{UserID: "user", VideoID: "video", Progress: int64(saved)}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = r.ParseForm()
-		h.mu.Lock()
-		h.commands = append(h.commands, r.FormValue("req0__sc"))
-		h.mu.Unlock()
-		w.WriteHeader(commandStatus)
-	}))
-	t.Cleanup(server.Close)
-	h.service = &YouTubeTVSyncService{db: h.store, lounge: lounge.NewClientWithBaseURL(server.Client(), server.URL)}
+	h := &tvPlaybackHarness{t: t, commandStatus: http.StatusOK}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		is.New(t).NoErr(r.ParseForm())
+		h.commands = append(h.commands, r.PostForm)
+		w.WriteHeader(h.commandStatus)
+	})
+	h.service, h.store = newTVSession(t, &http.Client{Transport: youtubeTransport{handler}}, "https://tv.invalid")
+	h.store.account.ConnectionState = tvSyncStateConnected
+	account := *h.store.account // The worker holds a snapshot, not a live database row.
+	h.account = &account
+	h.store.videos[tvVideo] = &models.Video{ID: tvVideo}
+	h.store.views["user:"+tvVideo] = &models.View{UserID: "user", VideoID: tvVideo, Progress: saved}
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	h.tvSyncConnection = &tvSyncConnection{ctx: ctx, cancel: cancel, session: &lounge.Session{ScreenID: "screen", SID: "sid", GSessionID: "gsid"}, runtime: newTVSyncRuntime(false, nil)}
+	h.runtime.screenOnline = true
+	h.service.registerTVConnection("user", h.tvSyncConnection)
 	return h
 }
 
-func (h *tvPlaybackHarness) event(t *testing.T, kind string, fields map[string]any) {
-	t.Helper()
-	if err := h.service.processEvent(context.Background(), h.account, h.session, h.runtime, lounge.Event{Type: kind, Args: []any{fields}}); err != nil {
-		t.Fatal(err)
+func (h *tvPlaybackHarness) event(kind string, fields map[string]any) {
+	h.t.Helper()
+	err := h.service.processEvent(h.ctx, h.account, h.session, h.runtime, lounge.Event{Type: kind, Args: []any{fields}})
+	if err != nil {
+		h.t.Fatal(err)
 	}
 }
 
-func (h *tvPlaybackHarness) expectProgress(t *testing.T, want int64) {
-	t.Helper()
-	views, err := h.store.GetUserViews(context.Background(), "user", "video")
-	if err != nil || len(views) != 1 {
-		t.Fatalf("views: %v %v", views, err)
-	}
-	if got := views[0].Progress; got != want {
-		t.Errorf("saved progress = %d; want %d", got, want)
+func (h *tvPlaybackHarness) playing(second int) {
+	h.t.Helper()
+	h.event("nowPlaying", map[string]any{"videoId": tvVideo, "currentTime": second, "state": "1"})
+}
+
+func (h *tvPlaybackHarness) expectProgress(want int64) {
+	h.t.Helper()
+	if got := h.store.views["user:"+tvVideo]; got == nil || got.Progress != want {
+		h.t.Fatalf("saved view = %+v, want progress %d", got, want)
 	}
 }
 
-// Each case asserts preservation of progress or completion of a resume/flush.
-func TestTVPlayback(t *testing.T) {
-	t.Run("EmptyNowPlayingAfterHoursUsesPreviousVideo", func(t *testing.T) {
-		h := newTVPlaybackHarness(t, 1200, http.StatusOK)
-		h.event(t, "nowPlaying", map[string]any{"videoId": "video", "currentTime": 1200, "state": "1"})
-		h.runtime.videoRuntime("video").lastProgressWrite = time.Now().Add(-3 * time.Hour)
-		h.event(t, "nowPlaying", map[string]any{"videoId": "", "currentTime": 0})
-		h.expectProgress(t, 1200)
-		video, state := h.runtime.currentPlaybackSnapshot()
-		if video != "" || state != "" {
-			t.Fatalf("empty snapshot retained video=%q state=%q", video, state)
+func (h *tvPlaybackHarness) expectCommands(want ...string) {
+	h.t.Helper()
+	var got []string
+	for _, form := range h.commands {
+		command := form.Get("req0__sc")
+		if command == "seekTo" {
+			command += " " + form.Get("req0_newTime")
 		}
-	})
-	t.Run("MissingStateOverridesKnownUnstartedState", func(t *testing.T) {
-		h := newTVPlaybackHarness(t, 1200, http.StatusOK)
-		h.runtime.setCurrentVideo("video")
-		h.runtime.setCurrentPlaybackState("-1")
-		h.runtime.videoRuntime("video").lastState = "-1"
-		h.event(t, "onStateChange", map[string]any{"currentTime": 0})
-		h.expectProgress(t, 1200)
-	})
-	t.Run("ReconnectSuppressionAcceptsSecondZero", func(t *testing.T) {
-		h := newTVPlaybackHarness(t, 1200, http.StatusOK)
-		h.account.LastVideoID = null.StringFrom("video")
-		h.account.LastDisconnectAt = null.TimeFrom(time.Now().Add(-30 * time.Second))
-		for range 2 {
-			h.event(t, "nowPlaying", map[string]any{"videoId": "video", "currentTime": 0, "state": "1"})
-		}
-		h.expectProgress(t, 1200)
-	})
-	for _, tc := range []struct {
-		name   string
-		status int
-	}{{"SuccessfulSeekFollowedByPreSeekZero", http.StatusOK}, {"FailedSeekConsumesResumeAndNextZero", http.StatusInternalServerError}} {
-		t.Run(tc.name, func(t *testing.T) {
-			h := newTVPlaybackHarness(t, 1200, tc.status)
-			for range 2 {
-				h.event(t, "nowPlaying", map[string]any{"videoId": "video", "currentTime": 0, "state": "1"})
+		got = append(got, command)
+	}
+	if !slices.Equal(got, want) {
+		h.t.Fatalf("commands %q, want %q", got, want)
+	}
+}
+
+func TestTVPlaybackSponsorSkipsAndProgressThrottle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		is := is.New(t)
+		h := newTVPlaybackHarness(t, 0)
+		h.runtime = newTVSyncRuntime(true, []sponsorblock.Category{sponsorblock.Sponsor})
+		loads := 0
+		h.service.sponsor = sponsorblock.NewClient("https://sb.invalid", youtubeTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			loads++
+			is.Equal(r.URL.Query().Get("videoID"), tvVideo)
+			is.Equal(r.URL.Query()["category"], []string{"sponsor"})
+			if loads > 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
 			}
-			h.expectProgress(t, 1200)
-			h.mu.Lock()
-			defer h.mu.Unlock()
-			t.Logf("commands=%v, resumeApplied=%v", h.commands, h.runtime.resumeAppliedForCurrentVideo())
-		})
-	}
-	t.Run("VideoAndPositionInSeparateEventsSkipResume", func(t *testing.T) {
-		h := newTVPlaybackHarness(t, 1200, http.StatusOK)
-		h.event(t, "onStateChange", map[string]any{"videoId": "video", "state": "1"})
-		h.event(t, "nowPlaying", map[string]any{"videoId": "video", "currentTime": 0, "state": "1"})
-		h.expectProgress(t, 1200)
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		if len(h.commands) != 2 || h.commands[0] != "getNowPlaying" || h.commands[1] != "seekTo" {
-			t.Fatalf("unexpected startup commands: %v", h.commands)
-		}
-	})
-	t.Run("CachedVideoEndInsideWriteIntervalIsDropped", func(t *testing.T) {
-		h := newTVPlaybackHarness(t, 295, http.StatusOK)
-		h.runtime.setCurrentVideo("video")
-		h.runtime.setCurrentPlaybackState("1")
-		h.runtime.markResumeAppliedForCurrentVideo()
-		h.runtime.videoRuntime("video").lastState = "1"
-		h.runtime.videoRuntime("video").lastProgressWrite = time.Now()
-		h.event(t, "onStateChange", map[string]any{"videoId": "video", "currentTime": 300, "duration": 300, "state": "0"})
-		h.expectProgress(t, 300)
-		t.Logf("active video after dropped final progress=%q", h.runtime.currentVideo())
-	})
-	t.Run("EndedSnapshotStillTriggersResumeSeek", func(t *testing.T) {
-		h := newTVPlaybackHarness(t, 1200, http.StatusOK)
-		h.event(t, "nowPlaying", map[string]any{"videoId": "video", "currentTime": 0, "state": "0"})
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		if len(h.commands) != 0 {
-			t.Errorf("commands for ended playback=%v; want none", h.commands)
-		}
-		if h.runtime.currentVideo() != "" {
-			t.Errorf("ended video was not cleared")
-		}
+			w.Write([]byte(`[{"segment":[35,38]},{"segment":[19.5,30]},{"segment":[10,20]}]`))
+		})})
+		h.playing(5)
+		h.expectProgress(5)
+		h.commandStatus = http.StatusInternalServerError
+		h.playing(10)
+		h.commandStatus = http.StatusOK
+		h.playing(11) // Retry the failed seek to the end of the merged segment.
+		h.playing(35) // A second skip must wait for the cooldown.
+		h.expectCommands("seekTo 30.000", "seekTo 30.000")
+		time.Sleep(9 * time.Second)
+		h.playing(12) // Rewinding into a skipped segment must not loop.
+		h.playing(36)
+		h.expectCommands("seekTo 30.000", "seekTo 30.000", "seekTo 38.000")
+		h.expectProgress(5)
+		time.Sleep(time.Second)
+		h.playing(39)
+		h.expectProgress(39)
+		is.Equal(loads, 1)
+		h.event("nowPlaying", map[string]any{"videoId": ""})
+		h.playing(45) // A fresh playback still saves progress during an outage.
+		is.Equal(loads, 2)
+		h.expectProgress(45)
 	})
 }
 
-type tvPlaybackReadFailure struct{ *mockTVSyncStore }
-
-func (s *tvPlaybackReadFailure) GetYouTubeTVSyncAccountByUserID(context.Context, string) (*database.YouTubeTVSyncAccount, error) {
-	return nil, fmt.Errorf("database temporarily unavailable")
-}
-
-func TestTVPlaybackTokenRefreshReadErrorMustNotPanic(t *testing.T) {
-	crypto := newYouTubeSyncCrypto("review-secret")
-	token, err := crypto.Encrypt([]byte("expired"), "user")
-	if err != nil {
-		t.Fatal(err)
+func TestTVPlaybackWaitsForCompletePlayingSnapshot(t *testing.T) {
+	h := newTVPlaybackHarness(t, 1200)
+	for _, state := range []string{"-1", "1081", "2", "0"} {
+		h.event("nowPlaying", map[string]any{"videoId": tvVideo, "state": state, "currentTime": 5})
+		h.event("onStateChange", map[string]any{"currentTime": 6})
+		h.expectProgress(1200)
+		h.expectCommands()
 	}
-	account := &database.YouTubeTVSyncAccount{UserID: "user", ScreenID: "screen", LoungeTokenEnc: token, EncSecretHash: crypto.secretHash}
-	store := &tvPlaybackReadFailure{&mockTVSyncStore{account: account}}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/pairing/get_lounge_token_batch" {
-			_, _ = fmt.Fprint(w, `{"screens":[{"screenId":"screen","loungeToken":"fresh"}]}`)
-			return
-		}
-		w.WriteHeader(http.StatusUnauthorized)
-	}))
-	defer server.Close()
-	s := &YouTubeTVSyncService{db: store, crypto: crypto, lounge: lounge.NewClientWithBaseURL(server.Client(), server.URL)}
-	defer func() {
-		if p := recover(); p != nil {
-			t.Errorf("token refresh database failure panics instead of returning error: %v", p)
-		}
-	}()
-	if err := s.connectAndRunOnce(context.Background(), account); err == nil {
-		t.Error("expected database error")
-	}
-}
-
-func TestTVPlaybackInitialBindPlaybackIsNotLost(t *testing.T) {
-	crypto := newYouTubeSyncCrypto("review-secret")
-	token, err := crypto.Encrypt([]byte("valid"), "user")
-	if err != nil {
-		t.Fatal(err)
-	}
-	account := &database.YouTubeTVSyncAccount{UserID: "user", ScreenID: "screen", LoungeTokenEnc: token, EncSecretHash: crypto.secretHash}
-	store := &mockTVSyncStore{account: account}
-	var mu sync.Mutex
-	var subscribeAID string
-	var commands int
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost && r.URL.Query().Get("RID") == "1" {
-			chunk := `[[1,["c","sid"]],[2,["S","gsid"]],[3,["nowPlaying",{"videoId":"video","currentTime":"1200","state":"1"}]]]`
-			_, _ = fmt.Fprintf(w, "%d\n%s\n", len(chunk)+1, chunk)
-			return
-		}
-		if r.Method == http.MethodGet {
-			mu.Lock()
-			subscribeAID = r.URL.Query().Get("AID")
-			mu.Unlock()
-			chunk := `[[4,["noop"]]]`
-			_, _ = fmt.Fprintf(w, "%d\n%s\n", len(chunk)+1, chunk)
-			w.(http.Flusher).Flush()
-			<-r.Context().Done()
-			return
-		}
-		mu.Lock()
-		commands++
-		mu.Unlock()
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer server.Close()
-	s := &YouTubeTVSyncService{db: store, crypto: crypto, lounge: lounge.NewClientWithBaseURL(server.Client(), server.URL), noEventTimeout: 50 * time.Millisecond, watchdogPollInterval: 5 * time.Millisecond, nowPlayingPollInterval: 5 * time.Millisecond}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	_ = s.connectAndRunOnce(ctx, account)
-	updated, err := store.GetYouTubeTVSyncAccountByUserID(context.Background(), "user")
-	if err != nil {
-		t.Fatal(err)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if !updated.LastVideoID.Valid {
-		t.Errorf("initial playback was lost: LastVideoID missing, AID=%s, refresh commands=%d", subscribeAID, commands)
-	}
+	is.New(t).Equal(h.runtime.currentVideo(), "")
+	h.event("onStateChange", map[string]any{"videoId": tvVideo, "state": "1"})
+	h.expectCommands("getNowPlaying")
+	h.playing(0)
+	h.expectCommands("getNowPlaying", "seekTo 1200.000")
+	h.expectProgress(1200)
 }
 
 func TestTVPlaybackConfirmedResumeAllowsRewindAndRestart(t *testing.T) {
-	h := newTVPlaybackHarness(t, 1200, http.StatusOK)
-	playing := func(second int) {
-		h.event(t, "nowPlaying", map[string]any{"videoId": "video", "currentTime": second, "state": "1"})
-	}
-	playing(0)
-	playing(0)
-	h.expectProgress(t, 1200)
-	if h.runtime.resumeAppliedForCurrentVideo() {
-		t.Fatal("HTTP success was treated as playback confirmation")
-	}
-	playing(1201)
-	h.expectProgress(t, 1201)
-	playing(30) // A deliberate backward seek inside the write interval.
-	h.event(t, "onStateChange", map[string]any{"state": "2"})
-	h.expectProgress(t, 30)
-	playing(0) // A restart does not persist a teardown-like zero.
-	h.expectProgress(t, 30)
-	playing(1)
-	h.event(t, "onStateChange", map[string]any{"state": "2", "currentTime": 2})
-	h.expectProgress(t, 2)
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if len(h.commands) != 1 || h.commands[0] != "seekTo" {
-		t.Fatalf("resume was repeated after confirmation: %v", h.commands)
-	}
+	h := newTVPlaybackHarness(t, 1200)
+	h.playing(0)
+	h.playing(0)
+	h.playing(3) // HTTP success alone does not confirm a seek.
+	h.expectProgress(1200)
+	h.playing(1201)
+	h.expectProgress(1201)
+	h.playing(30)
+	h.event("onStateChange", map[string]any{"state": "2"})
+	h.expectProgress(30)
+	h.playing(0)
+	h.expectProgress(30)
+	h.playing(1)
+	h.event("onStateChange", map[string]any{"state": "2", "currentTime": 2})
+	h.expectProgress(2)
+	h.expectCommands("seekTo 1200.000")
 }
 
 func TestTVPlaybackReconnectWaitsForAdvanceThenResumes(t *testing.T) {
-	h := newTVPlaybackHarness(t, 1200, http.StatusOK)
-	h.account.LastVideoID = null.StringFrom("video")
+	h := newTVPlaybackHarness(t, 1200)
+	h.account.LastVideoID = null.StringFrom(tvVideo)
 	h.account.LastDisconnectAt = null.TimeFrom(time.Now())
 	for range 3 {
-		h.event(t, "nowPlaying", map[string]any{"videoId": "video", "currentTime": 0, "state": "1"})
+		h.playing(0)
 	}
-	h.expectProgress(t, 1200)
-	h.event(t, "nowPlaying", map[string]any{"videoId": "video", "currentTime": 1, "state": "1"})
-	h.expectProgress(t, 1200)
-	h.event(t, "onStateChange", map[string]any{"currentTime": 1202, "state": "2"})
-	h.expectProgress(t, 1202)
-	if !h.runtime.resumeAppliedForCurrentVideo() {
-		t.Fatal("paused target did not confirm resume")
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if len(h.commands) != 2 || h.commands[0] != "getNowPlaying" || h.commands[1] != "seekTo" {
-		t.Fatalf("unexpected reconnect commands: %v", h.commands)
+	h.expectCommands("getNowPlaying")
+	h.playing(1)
+	h.expectProgress(1200)
+	h.expectCommands("getNowPlaying", "seekTo 1200.000")
+	h.event("onStateChange", map[string]any{"currentTime": 1202, "state": "2"})
+	h.expectProgress(1202)
+}
+
+func TestTVPlaybackResumeWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name, previous string
+		age            time.Duration
+		second         int
+		seek           bool
+	}{
+		{"different video", "other", time.Second, 10, true},
+		{"old disconnect", tvVideo, 3 * time.Minute, 90, true},
+		{"already playing", tvVideo, time.Second, 91, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTVPlaybackHarness(t, 1200)
+			h.account.LastVideoID = null.StringFrom(tc.previous)
+			h.account.LastDisconnectAt = null.TimeFrom(time.Now().Add(-tc.age))
+			h.playing(tc.second)
+			if tc.seek {
+				h.expectCommands("seekTo 1200.000")
+				h.expectProgress(1200)
+			} else {
+				h.expectCommands()
+				h.expectProgress(int64(tc.second))
+			}
+		})
 	}
 }
 
 func TestTVPlaybackResumeRetriesAreBoundedAndRecover(t *testing.T) {
-	h := newTVPlaybackHarness(t, 1200, http.StatusInternalServerError)
-	playing := func(second int) {
-		h.event(t, "nowPlaying", map[string]any{"videoId": "video", "currentTime": second, "state": "1"})
-	}
-	playing(0)
-	for range 5 {
-		h.runtime.videoRuntime("video").lastResumeAttempt = time.Now().Add(-tvSyncResumeRetryInterval)
-		playing(0)
-	}
-	h.expectProgress(t, 1200)
-	h.mu.Lock()
-	if len(h.commands) != tvSyncResumeMaxAttempts {
-		t.Errorf("resume commands=%d, want %d", len(h.commands), tvSyncResumeMaxAttempts)
-	}
-	h.mu.Unlock()
-	h.runtime.videoRuntime("video").resumeStartedAt = time.Now().Add(-tvSyncResumeConfirmationTimeout)
-	playing(0)
-	h.expectProgress(t, 1200)
-	playing(5) // The TV ignored the command but is now demonstrably playing.
-	h.expectProgress(t, 5)
+	synctest.Test(t, func(t *testing.T) {
+		h := newTVPlaybackHarness(t, 1200)
+		h.commandStatus = http.StatusInternalServerError
+		h.playing(0)
+		for second := 1; second <= 30; second++ {
+			time.Sleep(time.Second)
+			h.playing(0)
+			h.expectProgress(1200)
+			if got, want := len(h.commands), min(3, 1+second/5); got != want {
+				t.Fatalf("at %ds got %d resume attempts, want %d", second, got, want)
+			}
+		}
+		h.expectCommands("seekTo 1200.000", "seekTo 1200.000", "seekTo 1200.000")
+		h.playing(5) // After timeout only advancing playback can override the target.
+		h.expectProgress(5)
+	})
 }
 
 func TestTVPlaybackFlushesOnVideoChangeAndDisconnect(t *testing.T) {
-	for _, ending := range []string{"empty", "new", "disconnect", "ended-zero"} {
+	for _, ending := range []string{"empty", "new", "disconnect", "ended-zero", "completed"} {
 		t.Run(ending, func(t *testing.T) {
-			h := newTVPlaybackHarness(t, 1200, http.StatusOK)
-			h.event(t, "nowPlaying", map[string]any{"videoId": "video", "currentTime": 1200, "state": "1"})
-			h.event(t, "onStateChange", map[string]any{"currentTime": 1205})
-			h.expectProgress(t, 1200)
+			h := newTVPlaybackHarness(t, 1200)
+			h.playing(1200)
+			h.event("onStateChange", map[string]any{"currentTime": 1205})
+			h.expectProgress(1200)
+			var video, state string
+			want := int64(1205)
 			switch ending {
 			case "empty":
-				h.event(t, "nowPlaying", map[string]any{})
+				h.event("nowPlaying", map[string]any{})
 			case "new":
-				h.event(t, "nowPlaying", map[string]any{"videoId": "another-video", "state": "-1"})
+				video, state = "another-video", "-1"
+				h.event("nowPlaying", map[string]any{"videoId": video, "state": state})
 			case "ended-zero":
-				h.event(t, "onStateChange", map[string]any{"currentTime": 0, "state": "0"})
+				h.event("onStateChange", map[string]any{"currentTime": 0, "state": "0"})
+			case "completed":
+				want = 1210
+				h.event("onStateChange", map[string]any{"currentTime": 1212.9, "duration": 1210, "state": "0"})
 			case "disconnect":
-				if err := h.service.processEvent(context.Background(), h.account, h.session, h.runtime, lounge.Event{Type: "loungeScreenDisconnected"}); err == nil {
-					t.Fatal("expected disconnect")
-				}
+				err := h.service.processEvent(h.ctx, h.account, h.session, h.runtime, lounge.Event{Type: "loungeScreenDisconnected"})
+				is.New(t).True(err != nil)
 			}
-			h.expectProgress(t, 1205)
+			h.expectProgress(want)
+			id, current := h.runtime.currentPlaybackSnapshot()
+			if id != video || current != state || h.runtime.resumeAppliedForCurrentVideo() {
+				t.Fatalf("%s retained playback: video=%q state=%q resume=%t", ending, id, current, h.runtime.resumeAppliedForCurrentVideo())
+			}
 		})
 	}
 }
 
-func TestTVPlaybackHeartbeatsDoNotRefreshPlaybackOrAllowUnownedDeltas(t *testing.T) {
-	h := newTVPlaybackHarness(t, 1200, http.StatusOK)
-	h.event(t, "nowPlaying", map[string]any{"videoId": "video", "currentTime": 1200, "state": "1"})
-	h.runtime.lastPlaybackAt = time.Now().Add(-3 * time.Hour)
-	h.runtime.markEvent(time.Now())
-	h.event(t, "noop", nil)
-	h.event(t, "onStateChange", map[string]any{"currentTime": 20})
-	h.event(t, "nowPlaying", map[string]any{"videoId": "video", "currentTime": 1200, "state": "1"})
-	if h.runtime.playbackFresh(time.Now()) {
-		t.Fatal("heartbeat or frozen snapshot refreshed stale playback")
-	}
-	h.expectProgress(t, 1200)
+func TestTVPlaybackSameVideoResumesAfterHoursIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newTVPlaybackHarness(t, 1200)
+		h.playing(1200)
+		h.playing(0)
+		time.Sleep(3 * time.Hour)
+		h.event("noop", nil)
+		h.event("onStateChange", map[string]any{"currentTime": 20})
+		h.playing(0)
+		is.New(t).True(!h.runtime.playbackFresh(time.Now()))
+		h.expectCommands()
+		h.expectProgress(1200)
+		h.playing(1)
+		h.expectCommands("getNowPlaying")
+		h.playing(2)
+		h.expectCommands("getNowPlaying", "seekTo 1200.000")
+		h.expectProgress(1200)
+		h.playing(1201)
+		h.expectProgress(1201)
+	})
 }
 
 func TestTVPlaybackUnchangedPausedSnapshotDoesNotOverwriteWebProgress(t *testing.T) {
-	h := newTVPlaybackHarness(t, 1200, http.StatusOK)
-	h.event(t, "nowPlaying", map[string]any{"videoId": "video", "currentTime": 1200, "state": "1"})
-	h.event(t, "onStateChange", map[string]any{"currentTime": 1200, "state": "2"})
-	if _, err := UpdateViewProgress(context.Background(), h.store, "user", "video", 1500); err != nil {
-		t.Fatal(err)
-	}
-	h.runtime.videoRuntime("video").lastProgressWrite = time.Now().Add(-time.Minute)
-	h.event(t, "nowPlaying", map[string]any{"videoId": "video", "currentTime": 1200, "state": "2"})
-	h.expectProgress(t, 1500)
+	synctest.Test(t, func(t *testing.T) {
+		h := newTVPlaybackHarness(t, 1200)
+		h.playing(1200)
+		h.event("onStateChange", map[string]any{"currentTime": 1200, "state": "2"})
+		webProgress := 1500
+		_, err := h.store.PatchViewState(t.Context(), "user", tvVideo, database.ViewStatePatch{Progress: &webProgress})
+		is.New(t).NoErr(err)
+		time.Sleep(20 * time.Second)
+		h.event("nowPlaying", map[string]any{"videoId": tvVideo, "currentTime": 1200, "state": "2"})
+		h.expectProgress(1500)
+	})
 }
 
 type tvPlaybackViewReadFailure struct{ *tvMetadataTestStore }
 
 func (s *tvPlaybackViewReadFailure) GetUserViews(context.Context, string, ...string) ([]*models.View, error) {
-	return nil, fmt.Errorf("read unavailable")
+	return nil, errors.New("read unavailable")
 }
 
 func TestTVPlaybackResumeReadFailurePreservesProgressAndRetries(t *testing.T) {
-	h := newTVPlaybackHarness(t, 1200, http.StatusOK)
+	h := newTVPlaybackHarness(t, 1200)
 	h.service.db = &tvPlaybackViewReadFailure{h.store}
-	h.event(t, "nowPlaying", map[string]any{"videoId": "video", "currentTime": 5, "state": "1"})
-	h.expectProgress(t, 1200)
+	h.playing(5)
+	h.expectProgress(1200)
+	h.expectCommands()
 	h.service.db = h.store
-	h.event(t, "nowPlaying", map[string]any{"videoId": "video", "currentTime": 6, "state": "1"})
-	h.event(t, "nowPlaying", map[string]any{"videoId": "video", "currentTime": 1201, "state": "1"})
-	h.expectProgress(t, 1201)
-}
-
-func TestTVPlaybackSameVideoResumesAfterHoursIdle(t *testing.T) {
-	h := newTVPlaybackHarness(t, 1200, http.StatusOK)
-	playing := func(second int) {
-		h.event(t, "nowPlaying", map[string]any{"videoId": "video", "currentTime": second, "state": "1"})
-	}
-	playing(1200)
-	playing(0) // Teardown snapshot without a disconnect event.
-	h.runtime.lastPlaybackAt = time.Now().Add(-3 * time.Hour)
-	playing(0) // Frozen background snapshots cannot trigger another seek.
-	h.expectProgress(t, 1200)
-	playing(1) // TV starts the same video hours later.
-	playing(2)
-	h.expectProgress(t, 1200)
-	playing(1201)
-	h.expectProgress(t, 1201)
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if len(h.commands) != 2 || h.commands[0] != "getNowPlaying" || h.commands[1] != "seekTo" {
-		t.Fatalf("same-video resume failed: %v", h.commands)
-	}
+	h.playing(6)
+	h.expectCommands("seekTo 1200.000")
+	h.playing(1201)
+	h.expectProgress(1201)
 }

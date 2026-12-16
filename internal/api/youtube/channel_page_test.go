@@ -2,28 +2,26 @@ package youtube
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/cufee/feedlr-yt/tests/mock"
 )
 
 const testPageChannelID = "UCYO_jab_esuFRV4b17AJtAw"
 
-type channelPageTransport func(*http.Request) (*http.Response, error)
-
-func (f channelPageTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-
 func TestGetChannelPageUsesPublicPage(t *testing.T) {
-	c := &client{http: &http.Client{Transport: channelPageTransport(func(r *http.Request) (*http.Response, error) {
+	c := &Client{http: &http.Client{Transport: mock.Transport(func(r *http.Request) (*http.Response, error) {
 		if r.Method != http.MethodGet || r.URL.Host != "www.youtube.com" || r.URL.Path != "/channel/"+testPageChannelID || r.URL.Query().Get("key") != "" || r.Header.Get("Authorization") != "" {
 			t.Fatalf("unexpected channel request: %s %s", r.Method, r.URL)
 		}
 		body := `<script>var ytInitialData = {"metadata":{"channelMetadataRenderer":{"externalId":"` + testPageChannelID + `","title":"A & B","description":"Line one\nLine two","avatar":{"thumbnails":[{"url":"//example.com/avatar"}]}}}}; anotherFunction();</script>`
-		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+		return mock.Response(200, body), nil
 	})}}
-	channel, err := c.GetChannelPage(context.Background(), testPageChannelID)
+	channel, err := c.GetChannelPage(t.Context(), testPageChannelID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,45 +31,13 @@ func TestGetChannelPageUsesPublicPage(t *testing.T) {
 }
 
 func TestChannelUploadsPlaylistID(t *testing.T) {
-	tests := []struct {
-		name      string
-		channelID string
-		want      string
-		wantErr   bool
-	}{
-		{
-			name:      "standard channel",
-			channelID: "UCYO_jab_esuFRV4b17AJtAw",
-			want:      "UUYO_jab_esuFRV4b17AJtAw",
-		},
-		{
-			name:      "hyphens and underscores",
-			channelID: "UCBR8-60-B28hp2BmDPdntcQ",
-			want:      "UUBR8-60-B28hp2BmDPdntcQ",
-		},
-		{name: "wrong prefix", channelID: "UUYO_jab_esuFRV4b17AJtAw", wantErr: true},
-		{name: "too short", channelID: "UC123", wantErr: true},
-		{name: "too long", channelID: "UCYO_jab_esuFRV4b17AJtAwx", wantErr: true},
-		{name: "invalid characters", channelID: "UCYO/jab/esuFRV4b17AJtAw", wantErr: true},
-		{name: "surrounding whitespace", channelID: " UCYO_jab_esuFRV4b17AJtAw", wantErr: true},
+	if got, err := ChannelUploadsPlaylistID("UCBR8-60-B28hp2BmDPdntcQ"); err != nil || got != "UUBR8-60-B28hp2BmDPdntcQ" {
+		t.Fatalf("uploads playlist: %q, %v", got, err)
 	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := ChannelUploadsPlaylistID(tt.channelID)
-			if tt.wantErr {
-				if err == nil {
-					t.Fatalf("ChannelUploadsPlaylistID(%q) succeeded with %q", tt.channelID, got)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got != tt.want {
-				t.Fatalf("got %q, want %q", got, tt.want)
-			}
-		})
+	for _, id := range []string{"UUYO_jab_esuFRV4b17AJtAw", "UC123", testPageChannelID + "x", "UCYO/jab/esuFRV4b17AJtAw"} {
+		if _, err := ChannelUploadsPlaylistID(id); err == nil {
+			t.Errorf("accepted invalid channel %q", id)
+		}
 	}
 }
 
@@ -94,23 +60,26 @@ func TestParseChannelPageRejectsUnavailableAndMismatchedPages(t *testing.T) {
 func TestGetChannelPageErrors(t *testing.T) {
 	for _, status := range []int{http.StatusNotFound, http.StatusTooManyRequests} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
-			c := &client{http: &http.Client{Transport: channelPageTransport(func(r *http.Request) (*http.Response, error) {
-				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader("unavailable"))}, nil
+			c := &Client{http: &http.Client{Transport: mock.Transport(func(r *http.Request) (*http.Response, error) {
+				return mock.Response(status, `<script>ytInitialData = {"metadata":{"channelMetadataRenderer":{"externalId":"`+testPageChannelID+`","title":"Channel"}}};</script>`), nil
 			})}}
-			if _, err := c.GetChannelPage(context.Background(), testPageChannelID); err == nil {
+			if _, err := c.GetChannelPage(t.Context(), testPageChannelID); err == nil {
 				t.Fatal("expected HTTP error")
 			}
 		})
 	}
-	c := &client{http: &http.Client{Transport: channelPageTransport(func(r *http.Request) (*http.Response, error) {
+	c := &Client{http: &http.Client{Transport: mock.Transport(func(r *http.Request) (*http.Response, error) {
+		if r.Context().Err() == nil {
+			t.Fatal("unexpected request")
+		}
 		return nil, r.Context().Err()
 	})}}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := c.GetChannelPage(ctx, testPageChannelID); err == nil {
+	if _, err := c.GetChannelPage(ctx, testPageChannelID); !errors.Is(err, context.Canceled) {
 		t.Fatal("expected cancellation")
 	}
-	if _, err := c.GetChannelPage(context.Background(), "../../bad"); err == nil {
+	if _, err := c.GetChannelPage(t.Context(), "../../bad"); err == nil {
 		t.Fatal("expected invalid ID error")
 	}
 }

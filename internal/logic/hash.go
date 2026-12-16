@@ -2,15 +2,10 @@ package logic
 
 import (
 	"crypto/sha256"
-	"fmt"
+	"encoding/hex"
 )
 
-/*
-returns a sha256 hash of the input string
-*/
 func HashString(input string) string {
-	hash := sha256.New()
-	hash.Write([]byte(input))
-	sum := hash.Sum(nil)
-	return fmt.Sprintf("%x", sum)
+	sum := sha256.Sum256([]byte(input))
+	return hex.EncodeToString(sum[:])
 }

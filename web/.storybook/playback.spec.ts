@@ -134,34 +134,44 @@ for (const kind of ["video", "podcast"] as const) {
 
 test("HLS playback advances through quality, audio only, language and Auto switches", async ({
   page,
-}, testInfo) => {
+  isMobile,
+}) => {
   test.setTimeout(60_000);
-  const viewport = testInfo.project.name === "phone" ? "mobile" : "desktop";
+  const viewport = isMobile ? "mobile" : "desktop";
   await page.goto(`/iframe.html?id=playback-screens--video-${viewport}&viewMode=story`);
   const video = page.locator("video");
   const button = (name: string | RegExp) => page.getByRole("button", { name, exact: true });
+  // Controls can go idle during actionability checks, even after a visible frame.
+  if (isMobile) {
+    await page.addLocatorHandler(page.locator(".fp-idle"), () => video.tap());
+  }
   const choose = async (menu: RegExp, item: string) => {
-    if (viewport === "desktop") {
+    if (!isMobile) {
       await page.locator(".feedlr-stage").hover();
-    } else if (await page.locator(".fp-idle").isVisible()) {
-      await video.tap();
     }
-    await button("More settings").click();
-    await button(menu).click();
-    await button(item).click();
+    const press = isMobile ? "tap" : "click";
+    await button("More settings")[press]();
+    await button(menu)[press]();
+    await button(item)[press]();
   };
+  const advancePast = (time: number) =>
+    page.waitForFunction(
+      (target) => (document.querySelector("video")?.currentTime ?? 0) > target,
+      time,
+      { timeout: 15_000 },
+    );
   const expectPlaying = async (...heights: number[]) => {
-    await expect
-      .poll(() =>
-        video.evaluate(
-          (v: HTMLVideoElement, expected) =>
-            v.readyState >= 2 && !v.paused && !v.seeking && expected.includes(v.videoHeight),
-          heights,
-        ),
-      )
-      .toBe(true);
-    const position = () => video.evaluate((v: HTMLVideoElement) => v.currentTime);
-    await expect.poll(position).toBeGreaterThan((await position()) + 0.3);
+    await page.waitForFunction(
+      (expected) => {
+        const v = document.querySelector("video");
+        return (
+          v && v.readyState >= 2 && !v.paused && !v.seeking && expected.includes(v.videoHeight)
+        );
+      },
+      heights,
+      { timeout: 15_000 },
+    );
+    await advancePast(await video.evaluate((v: HTMLVideoElement) => v.currentTime + 0.3));
   };
 
   await expect
@@ -177,66 +187,22 @@ test("HLS playback advances through quality, audio only, language and Auto switc
     v.dispatchEvent(new Event("waiting"));
     return v.currentTime;
   });
-  await expect
-    .poll(() => video.evaluate((v: HTMLVideoElement) => v.currentTime))
-    .toBeGreaterThan(start + 0.8);
+  await advancePast(start + 0.8);
   await expect(page.getByText("Buffering…")).toBeHidden();
   await choose(/^Quality/, "360p");
   await expectPlaying(360);
-  await choose(/^Quality/, "180p");
+  await choose(/^Quality 360p/, "180p");
   await expectPlaying(180);
-  await choose(/^Quality/, "Audio only");
+  await choose(/^Quality 180p/, "Audio only");
   await expect(page.locator(".feedlr-audio-visual")).toBeVisible();
   await expectPlaying(0);
   const alternate = page.waitForResponse("**/api/preview/alternate.m3u8");
   await choose(/^Audio /, "Spanish");
-  await alternate;
+  expect((await alternate).ok()).toBe(true);
   await expectPlaying(0);
   await choose(/^Quality/, "Auto");
   await expect(page.locator(".feedlr-audio-visual")).toHaveCount(0);
   await expectPlaying(180, 360);
-});
-
-test("podcast seek track and sponsor markers share native thumb geometry", async ({
-  page,
-}, testInfo) => {
-  const viewport = testInfo.project.name === "phone" ? "mobile" : "desktop";
-  await page.goto(`/iframe.html?id=playback-screens--podcast-${viewport}&viewMode=story`);
-  const progress = page.getByRole("slider", { name: "Episode progress" });
-  await expect(progress).toHaveAttribute("max", "60");
-  await page.locator("audio").evaluate((audio: HTMLMediaElement) => audio.pause());
-  const sizes =
-    testInfo.project.name === "phone"
-      ? [
-          { width: 390, height: 844 },
-          { width: 320, height: 740 },
-          { width: 844, height: 390 },
-        ]
-      : [{ width: 1440, height: 1000 }];
-  for (const size of sizes) {
-    await page.setViewportSize(size);
-    const trackBox = await page.locator(".playback-range-track").boundingBox();
-    const markerBox = await page.locator(".playback-segment-markers span").first().boundingBox();
-    if (!trackBox || !markerBox) {
-      throw new Error("The progress track or sponsor marker is missing");
-    }
-    // Fixture sponsor spans 10–20 seconds in a 60 second episode.
-    expect(Math.abs(markerBox.x - trackBox.x - trackBox.width / 6)).toBeLessThan(1);
-    expect(Math.abs(markerBox.width - trackBox.width / 6)).toBeLessThan(1);
-    const rangeBox = await progress.boundingBox();
-    expect(Math.abs(trackBox.x - (rangeBox?.x ?? 0) - 8)).toBeLessThan(1);
-    expect(Math.abs(trackBox.width - (rangeBox?.width ?? 0) + 16)).toBeLessThan(1);
-    for (const position of [0, 30, 60]) {
-      await progress.focus();
-      await page.keyboard.press(position === 0 ? "Home" : "End");
-      for (let step = 0; step < (position === 30 ? 30 : 0); step++) {
-        await page.keyboard.press("ArrowLeft");
-      }
-      await expect(progress).toHaveValue(String(position));
-      const fill = await page.locator(".playback-range-progress").boundingBox();
-      expect(Math.abs((fill?.width ?? 0) - (trackBox.width * position) / 60)).toBeLessThan(1);
-    }
-  }
 });
 
 test("playback actions remain in a keyboard menu and close returns through the SPA", async ({

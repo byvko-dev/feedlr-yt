@@ -1,26 +1,23 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"html"
 	"html/template"
 	"io/fs"
-	"mime"
+	"net/http"
 	"net/url"
 	"os"
-	"path"
 	"strings"
 	"time"
 
-	"github.com/cufee/feedlr-yt/internal/api/youtube"
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/logic"
-	"github.com/cufee/feedlr-yt/internal/sessions"
-	"github.com/gofiber/fiber/v3"
 	"github.com/microcosm-cc/bluemonday"
+	"go.laravel.com/routing"
+	"go.laravel.com/web"
 )
 
 type frontendChunk struct {
@@ -29,10 +26,10 @@ type frontendChunk struct {
 	Imports []string `json:"imports"`
 }
 
-type frontendUI struct {
+type Frontend struct {
 	assets        fs.FS
-	db            database.Client
-	sessions      *sessions.SessionClient
+	hashes        map[string]string
+	library       *logic.Library
 	entry         string
 	styles        []string
 	preloads      []string
@@ -41,9 +38,18 @@ type frontendUI struct {
 	metadataSlots chan struct{}
 }
 
-func newFrontendUI(assets fs.FS, db database.Client, sc *sessions.SessionClient) (*frontendUI, error) {
-	u := &frontendUI{assets: assets, db: db, sessions: sc, metadataSlots: make(chan struct{}, 4)}
-	if db != nil {
+func NewFrontend(assets fs.FS, library *logic.Library) (*Frontend, error) {
+	// Development passes os.DirFS("."). Scope both hashing and serving to assets.
+	files, err := fs.Sub(assets, "assets")
+	if err != nil {
+		return nil, fmt.Errorf("scope static assets: %w", err)
+	}
+	hashes, err := getAssetsHashes(files)
+	if err != nil {
+		return nil, fmt.Errorf("hash static assets: %w", err)
+	}
+	u := &Frontend{assets: files, hashes: hashes, library: library, metadataSlots: make(chan struct{}, 4)}
+	if library.DB != nil {
 		u.metadata = u.loadProviderMetadata
 	}
 	if devURL := strings.TrimRight(os.Getenv("FEEDLR_VITE_URL"), "/"); devURL != "" {
@@ -54,7 +60,7 @@ func newFrontendUI(assets fs.FS, db database.Client, sc *sessions.SessionClient)
 		u.devURL = devURL
 		return u, nil
 	}
-	data, err := fs.ReadFile(assets, "assets/ui/manifest.json")
+	data, err := fs.ReadFile(files, "ui/manifest.json")
 	if err != nil {
 		return nil, fmt.Errorf("load frontend manifest (run npm run build): %w", err)
 	}
@@ -78,7 +84,7 @@ func newFrontendUI(assets fs.FS, db database.Client, sc *sessions.SessionClient)
 		if !ok || !fs.ValidPath(chunk.File) {
 			return fmt.Errorf("invalid frontend chunk %q", key)
 		}
-		if _, err := fs.Stat(assets, "assets/ui/"+chunk.File); err != nil {
+		if _, err := fs.Stat(files, "ui/"+chunk.File); err != nil {
 			return fmt.Errorf("missing frontend chunk: %w", err)
 		}
 		for _, dependency := range chunk.Imports {
@@ -90,7 +96,7 @@ func newFrontendUI(assets fs.FS, db database.Client, sc *sessions.SessionClient)
 			if !fs.ValidPath(css) {
 				return fmt.Errorf("invalid frontend stylesheet")
 			}
-			if _, err := fs.Stat(assets, "assets/ui/"+css); err != nil {
+			if _, err := fs.Stat(files, "ui/"+css); err != nil {
 				return fmt.Errorf("missing frontend stylesheet: %w", err)
 			}
 			if !seenCSS[css] {
@@ -110,40 +116,46 @@ func newFrontendUI(assets fs.FS, db database.Client, sc *sessions.SessionClient)
 	return u, nil
 }
 
-// Vite supplies content-hashed paths. Do not apply the legacy per-file redirect:
-// changing a chunk's directory breaks relative imports of its sibling chunks.
-func (u *frontendUI) asset(c fiber.Ctx) error {
-	// A request for a new build can reach a replica running the previous build.
-	// Never let that temporary miss become a cached CDN error for the new hash.
-	setFrontendAssetCacheControl(c, "no-store")
-	c.Set("X-Content-Type-Options", "nosniff")
-	if c.Method() != fiber.MethodGet && c.Method() != fiber.MethodHead {
-		c.Set("Allow", "GET, HEAD")
-		return c.SendStatus(fiber.StatusMethodNotAllowed)
+func (u *Frontend) Register(route *routing.Router) {
+	route.Any("/ui-assets", u.asset)
+	route.Any("/ui-assets/{name...}", u.asset)
+	route.Get("/assets/{name...}", u.staticAsset)
+	route.Get("/assets/_/{hash}/{name...}", u.staticAsset)
+	route.Get("/favicon.png", func(*web.Request) *web.Response {
+		return u.file("favicon.png", "public, max-age=86400")
+	})
+
+	// Document navigation always loads the SPA. Authorization belongs to JSON APIs.
+	for _, uri := range []string{
+		"/", "/error", "/429", "/legal/privacy-policy", "/legal/terms-of-service", "/login",
+		"/video/{id}", "/channel/{id}", "/app", "/app/recent", "/app/watch-later",
+		"/app/settings/{section?}", "/app/onboarding", "/app/subscriptions",
+		"/app/playlists", "/app/playlist/{id}",
+	} {
+		route.Get(uri, u.page)
 	}
-	name := c.Params("*")
-	if !fs.ValidPath(name) || strings.HasPrefix(name, ".") {
-		return c.SendStatus(fiber.StatusNotFound)
-	}
-	data, err := fs.ReadFile(u.assets, "assets/ui/"+name)
-	if err != nil {
-		return c.SendStatus(fiber.StatusNotFound)
-	}
-	if contentType := mime.TypeByExtension(path.Ext(name)); contentType != "" {
-		c.Set("Content-Type", contentType)
-	}
-	if strings.HasPrefix(name, "assets/") {
-		setFrontendAssetCacheControl(c, "public, max-age=31536000, immutable")
-	} else {
-		setFrontendAssetCacheControl(c, "no-cache")
-	}
-	return c.Send(data)
+
+	// Laravel fallbacks alone skip non-GET requests and their middleware. Match
+	// every method, retaining the fallback for unclean paths rejected by ServeMux.
+	route.Any("/{fallback...}", u.fallback)
+	route.Fallback(u.fallback)
 }
 
-func setFrontendAssetCacheControl(c fiber.Ctx, value string) {
-	c.Set("Cache-Control", value)
-	c.Set("CDN-Cache-Control", value)
-	c.Set("Cloudflare-CDN-Cache-Control", value)
+func (u *Frontend) fallback(r *web.Request) *web.Response {
+	if r.Is("ui-assets/*") {
+		return u.asset(r)
+	}
+	if r.Is("api/*") {
+		return frontendError(http.StatusNotFound, "not_found", "This API endpoint does not exist")
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return frontendError(http.StatusMethodNotAllowed, "method_not_allowed", "This document supports GET and HEAD")
+	}
+	return u.page(r).WithStatus(http.StatusNotFound)
+}
+
+func frontendError(status int, code, message string) *web.Response {
+	return web.JSON(map[string]any{"error": map[string]string{"code": code, "message": message}}).WithStatus(status)
 }
 
 type frontendDocument struct {
@@ -162,29 +174,29 @@ var frontendTemplate = template.Must(template.New("frontend").Parse(`<!doctype h
 {{if .DevURL}}<script type="module">import RefreshRuntime from "{{.DevURL}}/@react-refresh"; RefreshRuntime.injectIntoGlobalHook(window); window.$RefreshReg$=()=>{}; window.$RefreshSig$=()=>type=>type; window.__vite_plugin_react_preamble_installed__=true;</script><script type="module" src="{{.DevURL}}/@vite/client"></script><script type="module" src="{{.DevURL}}/src/main.tsx"></script>{{else if not .Maintenance}}<script type="module" src="{{.Entry}}"></script>{{end}}
 </head><body>{{if .Maintenance}}<main style="max-width:42rem;margin:15vh auto;padding:2rem;font:1rem/1.7 system-ui;color:#f4f3f7;background:#1c1c23;border-radius:1rem"><h1>We’ll be right back</h1><p>Feedlr is taking a short break for maintenance. Please try again soon.</p></main>{{else}}<div id="root"></div><noscript><main><h1>Feedlr</h1><p>Enable JavaScript to use your feed and media player.</p></main></noscript>{{end}}</body></html>`))
 
-func (u *frontendUI) page(c fiber.Ctx) error {
-	if (c.Path() == "/" || c.Path() == "/login") && u.signedIn(c) {
-		return c.Redirect().Status(fiber.StatusFound).To("/app")
+func (u *Frontend) page(r *web.Request) *web.Response {
+	if (r.URL.Path == "/" || r.URL.Path == "/login") && viewer(r) != "" {
+		return web.Redirect("/app")
 	}
-	doc := frontendDocument{Title: "Feedlr · Your favorites, at your pace", Description: "A thoughtful home for the YouTube channels and podcasts you choose.", Image: c.BaseURL() + "/assets/og.jpg", Kind: "website", Entry: u.entry, Styles: u.styles, Preloads: u.preloads, DevURL: u.devURL}
-	doc.Canonical = c.BaseURL() + c.Path()
-	if id := c.Params("id"); id != "" && u.metadata != nil && (strings.HasPrefix(c.Path(), "/video/") || strings.HasPrefix(c.Path(), "/channel/")) {
+	doc := frontendDocument{Title: "Feedlr · Your favorites, at your pace", Description: "A thoughtful home for the YouTube channels and podcasts you choose.", Image: r.Root() + "/assets/og.jpg", Kind: "website", Entry: u.entry, Styles: u.styles, Preloads: u.preloads, DevURL: u.devURL}
+	doc.Canonical = r.Root() + r.URL.EscapedPath()
+	if id := r.PathValue("id"); id != "" && u.metadata != nil && r.Is("video/*", "channel/*") {
 		kind := "channel"
-		if strings.HasPrefix(c.Path(), "/video/") {
+		if r.Is("video/*") {
 			kind = "video"
 		}
-		if metadata, ok := u.publicMetadata(c.Context(), kind, strings.Clone(id)); ok {
+		if metadata, ok := u.publicMetadata(r.Context(), kind, id); ok {
 			doc.Title = html.UnescapeString(metadata.title) + " · Feedlr"
 			doc.Description = plainDescription(metadata.description)
 			doc.Author = html.UnescapeString(metadata.author)
-			doc.Image = c.BaseURL() + metadata.image
+			doc.Image = r.Root() + metadata.image
 			if kind == "video" {
 				doc.Kind, doc.Duration = "video.episode", metadata.duration
 				doc.ISODuration = fmt.Sprintf("PT%dS", metadata.duration)
 			}
 		}
 	}
-	return renderFrontend(c, doc)
+	return renderFrontend(doc)
 }
 
 type frontendMetadata struct {
@@ -198,10 +210,10 @@ func plainDescription(value string) string {
 
 // Cached public metadata remains available even when upstream requests occupy
 // every provider worker. The shared deadline also bounds context-aware DB reads.
-func (u *frontendUI) publicMetadata(parent context.Context, kind, id string) (frontendMetadata, bool) {
+func (u *Frontend) publicMetadata(parent context.Context, kind, id string) (frontendMetadata, bool) {
 	ctx, cancel := context.WithTimeout(parent, 1500*time.Millisecond)
 	defer cancel()
-	if u.db != nil {
+	if u.library != nil && u.library.DB != nil {
 		cached, err := u.loadCachedMetadata(ctx, kind, id)
 		if err == nil {
 			return cached, true
@@ -238,68 +250,44 @@ func (u *frontendUI) publicMetadata(parent context.Context, kind, id string) (fr
 	}
 }
 
-func (u *frontendUI) loadCachedMetadata(ctx context.Context, kind, id string) (frontendMetadata, error) {
+func (u *Frontend) loadCachedMetadata(ctx context.Context, kind, id string) (frontendMetadata, error) {
 	if kind == "video" {
-		video, err := u.db.GetVideoByID(ctx, id)
+		video, err := u.library.DB.GetVideoByID(ctx, id)
 		if err != nil {
 			return frontendMetadata{}, err
 		}
 		metadata := frontendMetadata{title: video.Title, description: video.Description, duration: video.Duration, image: "/thumb/video/" + url.PathEscape(id) + "/maxresdefault"}
-		if channel, err := u.db.GetChannel(ctx, video.ChannelID); err == nil {
+		if channel, err := u.library.DB.GetChannel(ctx, video.ChannelID); err == nil {
 			metadata.author = channel.Title
 		}
 		return metadata, nil
 	}
-	channel, err := u.db.GetChannel(ctx, id)
+	channel, err := u.library.DB.GetChannel(ctx, id)
 	if err != nil {
 		return frontendMetadata{}, err
 	}
 	return frontendMetadata{title: channel.Title, description: channel.Description, image: "/thumb/channel/" + url.PathEscape(id)}, nil
 }
 
-func (u *frontendUI) loadProviderMetadata(ctx context.Context, kind, id string) (frontendMetadata, error) {
-	if youtube.DefaultClient == nil || (kind == "video" && strings.HasPrefix(id, "pe_")) || (kind == "channel" && strings.HasPrefix(id, "ps_")) {
+func (u *Frontend) loadProviderMetadata(ctx context.Context, kind, id string) (frontendMetadata, error) {
+	if u.library.YouTube == nil || (kind == "video" && strings.HasPrefix(id, "pe_")) || (kind == "channel" && strings.HasPrefix(id, "ps_")) {
 		return frontendMetadata{}, fmt.Errorf("public metadata provider unavailable")
 	}
 	if kind == "video" {
-		video, err := logic.GetVideoByID(ctx, u.db, id)
+		video, err := u.library.GetVideoByID(ctx, id)
 		return frontendMetadata{title: video.Title, description: video.Description, author: video.Channel.Title, duration: int64(video.Duration), image: "/thumb/video/" + url.PathEscape(id) + "/maxresdefault"}, err
 	}
-	channel, _, err := logic.CacheChannel(ctx, u.db, id)
+	channel, _, err := u.library.CacheChannel(ctx, id)
 	if err != nil {
 		return frontendMetadata{}, err
 	}
 	return frontendMetadata{title: channel.Title, description: channel.Description, image: "/thumb/channel/" + url.PathEscape(id)}, nil
 }
 
-func (u *frontendUI) signedIn(c fiber.Ctx) bool {
-	s, ok := c.Locals("session").(sessions.Session)
-	if !ok && u.sessions != nil && c.Cookies("session_id") != "" {
-		s, _ = u.sessions.GetReadOnly(c.Context(), c.Cookies("session_id"))
-	}
-	id, valid := s.UserID()
-	return valid && id != ""
-}
-
-func renderFrontend(c fiber.Ctx, doc frontendDocument) error {
-	var body bytes.Buffer
+func renderFrontend(doc frontendDocument) *web.Response {
+	var body strings.Builder
 	if err := frontendTemplate.Execute(&body, doc); err != nil {
-		return err
+		return web.Fail(err)
 	}
-	c.Set("Content-Type", "text/html; charset=utf-8")
-	c.Set("Cache-Control", "no-store")
-	c.Set("X-Content-Type-Options", "nosniff")
-	return c.Send(body.Bytes())
-}
-
-func (u *frontendUI) maintenance(c fiber.Ctx) error {
-	if os.Getenv("MAINTENANCE_MODE") != "true" {
-		return c.Next()
-	}
-	c.Set("Retry-After", "60")
-	if strings.HasPrefix(c.Path(), "/api/") {
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": fiber.Map{"code": "maintenance", "message": "Feedlr is taking a short break. Please try again soon."}})
-	}
-	c.Status(fiber.StatusServiceUnavailable)
-	return renderFrontend(c, frontendDocument{Title: "Feedlr · Back soon", Description: "Feedlr is taking a short break for maintenance.", Styles: u.styles, Maintenance: true})
+	return web.HTML(body.String()).WithHeader("Cache-Control", "no-store").WithHeader("X-Content-Type-Options", "nosniff")
 }

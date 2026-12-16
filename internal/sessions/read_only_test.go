@@ -33,7 +33,7 @@ func TestReadOnlyAuthenticationHonorsExpiryAndDeletion(t *testing.T) {
 				expiry = time.Now().Add(-time.Hour)
 			}
 			db := readOnlySessions{record: &models.Session{ID: "session", UserID: null.StringFrom("user"), ExpiresAt: expiry, Deleted: tc.deleted}}
-			client, _ := New(db)
+			client, _ := New(db, nil)
 			session, err := client.GetReadOnly(context.Background(), "session")
 			if tc.deleted && !errors.Is(err, ErrNotFound) {
 				t.Fatalf("revoked session returned: %v", err)

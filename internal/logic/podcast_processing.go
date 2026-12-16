@@ -7,25 +7,18 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"os"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/cufee/feedlr-yt/internal/api/openrouter"
 	"github.com/cufee/feedlr-yt/internal/api/youtube"
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/database/models"
-	"github.com/cufee/feedlr-yt/internal/metrics"
 	"github.com/lucsky/cuid"
 )
 
 const podcastJobLease = 2 * time.Minute
 const maxPodcastDurationMS = 4 * 60 * 60 * 1000
-
-func podcastTranscriptionEnabled() bool {
-	return strings.EqualFold(strings.TrimSpace(os.Getenv("PODCAST_TRANSCRIPTION_ENABLED")), "true")
-}
 
 type podcastInput struct {
 	video                 *models.Video
@@ -66,13 +59,13 @@ func (input *podcastInput) setKeys() {
 
 // GetPodcastSegmentStatus only reads local cached state. It never downloads or
 // contacts a provider, even for a missing or expired job.
-func GetPodcastSegmentStatus(ctx context.Context, db database.Client, videoID string) (PodcastSegmentStatus, error) {
-	input, err := loadPodcastInput(ctx, db, videoID)
+func (l *Library) GetPodcastSegmentStatus(ctx context.Context, videoID string) (PodcastSegmentStatus, error) {
+	input, err := loadPodcastInput(ctx, l.DB, videoID)
 	if err != nil {
 		return PodcastSegmentStatus{}, err
 	}
 	status := PodcastSegmentStatus{Status: "idle"}
-	content, err := db.GetPodcastTranscriptContent(ctx, videoID, input.transcriptKey)
+	content, err := l.DB.GetPodcastTranscriptContent(ctx, videoID, input.transcriptKey)
 	if err == nil {
 		status.Source = content.Source
 		status.DurationMS = content.DurationMS
@@ -80,7 +73,7 @@ func GetPodcastSegmentStatus(ctx context.Context, db database.Client, videoID st
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return PodcastSegmentStatus{}, err
 	}
-	job, err := db.GetPodcastProcessingJob(ctx, videoID, input.jobKey, podcastModel(), podcastSegmentsPromptVersion)
+	job, err := l.DB.GetPodcastProcessingJob(ctx, videoID, input.jobKey, l.Podcasts.model, podcastSegmentsPromptVersion)
 	if errors.Is(err, sql.ErrNoRows) {
 		return status, nil
 	}
@@ -97,14 +90,14 @@ func GetPodcastSegmentStatus(ctx context.Context, db database.Client, videoID st
 		return status, nil
 	}
 	if job.AnalysisID != "" {
-		analysis, err := db.GetPodcastSegmentAnalysis(ctx, videoID, job.TranscriptHash, job.Model, job.PromptVersion)
+		analysis, err := l.DB.GetPodcastSegmentAnalysis(ctx, videoID, job.TranscriptHash, job.Model, job.PromptVersion)
 		if err != nil {
 			return PodcastSegmentStatus{}, err
 		}
 		if analysis.ID == job.AnalysisID {
 			status.Segments = analysis.Segments
 			if status.Source == "" {
-				data, err := db.GetPodcastSegmentAnalysisInputs(ctx, analysis.ID)
+				data, err := l.DB.GetPodcastSegmentAnalysisInputs(ctx, analysis.ID)
 				if err != nil {
 					return PodcastSegmentStatus{}, err
 				}
@@ -121,60 +114,59 @@ func GetPodcastSegmentStatus(ctx context.Context, db database.Client, videoID st
 
 // EnsurePodcastSegmentAnalysis is called exclusively by the authenticated,
 // settings-gated POST handler. Enqueue is durable; listeners may leave immediately.
-func EnsurePodcastSegmentAnalysis(ctx context.Context, db database.Client, videoID string) (PodcastSegmentStatus, error) {
-	input, err := loadPodcastInput(ctx, db, videoID)
+func (l *Library) EnsurePodcastSegmentAnalysis(ctx context.Context, videoID string) (PodcastSegmentStatus, error) {
+	input, err := loadPodcastInput(ctx, l.DB, videoID)
 	if err != nil {
 		return PodcastSegmentStatus{}, err
 	}
 	// An uncached disabled provider requires no origin traffic. Cached results
 	// still require validation before they can be used for automatic skipping.
-	cached, err := GetPodcastSegmentStatus(ctx, db, videoID)
+	cached, err := l.GetPodcastSegmentStatus(ctx, videoID)
 	if err != nil {
 		return PodcastSegmentStatus{}, err
 	}
-	if cached.Status != database.PodcastSegmentReady && openrouter.DefaultClient == nil {
+	if cached.Status != database.PodcastSegmentReady && l.Podcasts.ai == nil {
 		return PodcastSegmentStatus{Status: database.PodcastSegmentUnavailable, Error: "provider_disabled"}, nil
 	}
-	input, err = revalidatePodcastInput(ctx, db, input, cached.Error == "source_changed")
+	input, err = l.revalidatePodcastInput(ctx, input, cached.Error == "source_changed")
 	if err != nil {
 		return PodcastSegmentStatus{Status: database.PodcastSegmentFailed, Error: "source_validation_failed"}, nil
 	}
-	cached, err = GetPodcastSegmentStatus(ctx, db, videoID)
+	cached, err = l.GetPodcastSegmentStatus(ctx, videoID)
 	if err != nil {
 		return PodcastSegmentStatus{}, err
 	}
 	if cached.Status == database.PodcastSegmentReady {
 		return cached, nil
 	}
-	if openrouter.DefaultClient == nil {
+	if l.Podcasts.ai == nil {
 		return PodcastSegmentStatus{Status: database.PodcastSegmentUnavailable, Error: "provider_disabled"}, nil
 	}
-	if _, err = db.EnqueuePodcastProcessingJob(ctx, videoID, input.jobKey, podcastModel(), podcastSegmentsPromptVersion); err != nil {
+	if _, err = l.DB.EnqueuePodcastProcessingJob(ctx, videoID, input.jobKey, l.Podcasts.model, podcastSegmentsPromptVersion); err != nil {
 		return PodcastSegmentStatus{}, err
 	}
-	StartPodcastProcessingWorkers(db)
-	return GetPodcastSegmentStatus(ctx, db, videoID)
+	l.StartPodcastProcessingWorkers()
+	return l.GetPodcastSegmentStatus(ctx, videoID)
 }
 
-var podcastProcessors sync.Map
-
-// Started at application startup as well as kickoff, so accepted jobs recover
-// without needing another listener or a polling request after a crash.
-func StartPodcastProcessingWorkers(db database.Client) {
-	if openrouter.DefaultClient == nil {
+// StartPodcastProcessingWorkers runs at startup and kickoff, so accepted jobs
+// recover without another listener or polling request after a crash.
+func (l *Library) StartPodcastProcessingWorkers() {
+	p := l.Podcasts
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.ai == nil || p.started || p.lifetime.Err() != nil {
 		return
 	}
-	if _, exists := podcastProcessors.LoadOrStore(db, struct{}{}); exists {
-		return
-	}
-	p := &podcastProcessor{db: db, generateChunks: generatePodcastTranscriptChunks, scanChunk: inferPodcastChunkSegments}
-	for i := 0; i < 2; i++ {
-		go p.work()
+	p.started = true
+	processor := &podcastProcessor{Library: l, generateChunks: p.generatePodcastTranscriptChunks, scanChunk: p.inferPodcastChunkSegments}
+	for range 2 {
+		p.tasks.Go(processor.work)
 	}
 }
 
 type podcastProcessor struct {
-	db              database.Client
+	*Library
 	generate        func(context.Context, database.Client, podcastInput) (database.PodcastTranscriptContent, error)
 	generateChunks  func(context.Context, database.Client, podcastInput, func(podcastTranscriptChunk) error) (database.PodcastTranscriptContent, error)
 	scanChunk       podcastChunkScanner
@@ -182,10 +174,14 @@ type podcastProcessor struct {
 }
 
 func (p *podcastProcessor) work() {
-	for {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		job, claimed, err := p.db.ClaimPodcastProcessingJob(ctx, cuid.New(), podcastJobLease)
+	lifetime := p.Podcasts.lifetime
+	for lifetime.Err() == nil {
+		ctx, cancel := context.WithTimeout(lifetime, 5*time.Second)
+		job, claimed, err := p.DB.ClaimPodcastProcessingJob(ctx, cuid.New(), podcastJobLease)
 		cancel()
+		if lifetime.Err() != nil {
+			return
+		}
 		if err != nil {
 			log.Printf("podcast job claim: %v", err)
 		}
@@ -193,12 +189,14 @@ func (p *podcastProcessor) work() {
 			p.run(job)
 			continue
 		}
-		time.Sleep(time.Second)
+		if waitPodcastRetry(lifetime, time.Second) != nil {
+			return
+		}
 	}
 }
 
 func (p *podcastProcessor) run(job database.PodcastProcessingJob) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	ctx, cancel := context.WithTimeout(p.Podcasts.lifetime, 30*time.Minute)
 	defer cancel()
 	done := make(chan struct{})
 	heartbeatDone := make(chan struct{})
@@ -213,7 +211,7 @@ func (p *podcastProcessor) run(job database.PodcastProcessingJob) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				ok, err := p.db.RenewPodcastProcessingJob(ctx, job.ID, job.Token, podcastJobLease)
+				ok, err := p.DB.RenewPodcastProcessingJob(ctx, job.ID, job.Token, podcastJobLease)
 				if err != nil || !ok {
 					cancel()
 					return
@@ -226,12 +224,17 @@ func (p *podcastProcessor) run(job database.PodcastProcessingJob) {
 	finish := func(status, failure string) {
 		cctx, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer ccancel()
-		if _, err := p.db.FinishPodcastProcessingJob(cctx, job.ID, job.Token, status, failure); err != nil {
+		if _, err := p.DB.FinishPodcastProcessingJob(cctx, job.ID, job.Token, status, failure); err != nil {
 			log.Printf("podcast job completion: %v", err)
 		}
-		metrics.ObservePodcastProcessingStage("total", status, time.Since(started).Seconds())
+		p.Podcasts.recorder.ObservePodcastProcessingStage("total", status, time.Since(started).Seconds())
 	}
 	fail := func(err error) {
+		// Shutdown interrupts the worker, not the durable job. Leave it eligible
+		// for recovery by another worker when this lease expires.
+		if p.Podcasts.lifetime.Err() != nil {
+			return
+		}
 		code := "processing_failed"
 		var failure *podcastProcessingError
 		if errors.As(err, &failure) {
@@ -240,7 +243,7 @@ func (p *podcastProcessor) run(job database.PodcastProcessingJob) {
 		log.Printf("podcast job %s: %v", job.ID, err)
 		finish(database.PodcastSegmentFailed, code)
 	}
-	input, err := loadPodcastInput(ctx, p.db, job.VideoID)
+	input, err := loadPodcastInput(ctx, p.DB, job.VideoID)
 	if err != nil {
 		fail(err)
 		return
@@ -249,7 +252,7 @@ func (p *podcastProcessor) run(job database.PodcastProcessingJob) {
 		fail(processingError("source_changed", nil))
 		return
 	}
-	if job.Model != podcastModel() || job.PromptVersion != podcastSegmentsPromptVersion {
+	if job.Model != p.Podcasts.model || job.PromptVersion != podcastSegmentsPromptVersion {
 		fail(processingError("configuration_changed", nil))
 		return
 	}
@@ -280,7 +283,7 @@ func (p *podcastProcessor) prepare(ctx context.Context, input podcastInput) (dat
 }
 
 func (p *podcastProcessor) prepareChunks(ctx context.Context, input podcastInput, ready func(podcastTranscriptChunk) error) (database.PodcastTranscriptContent, []transcriptCue, error) {
-	cached, err := p.db.GetPodcastTranscriptContent(ctx, input.video.ID, input.transcriptKey)
+	cached, err := p.DB.GetPodcastTranscriptContent(ctx, input.video.ID, input.transcriptKey)
 	if err == nil {
 		var cues []transcriptCue
 		if json.Unmarshal(cached.CuesJSON, &cues) != nil || validateTranscriptCues(cues, cached.DurationMS, cached.Source == "generated") != nil {
@@ -300,7 +303,7 @@ func (p *podcastProcessor) prepareChunks(ctx context.Context, input podcastInput
 	var cues []transcriptCue
 	streamed := false
 	if input.publisher.URL != "" && isTimedTranscript(input.publisher.MIMEType) {
-		data, failure := fetchTranscript(ctx, input.publisher.URL, input.publisher.MIMEType)
+		data, failure := p.Podcasts.fetchTranscript(ctx, input.publisher.URL, input.publisher.MIMEType)
 		if failure == "" {
 			expected := podcastValidationInputs(input).Publisher.ContentHash
 			if expected != "" && expected != podcastSHA256(data) {
@@ -315,14 +318,14 @@ func (p *podcastProcessor) prepareChunks(ctx context.Context, input podcastInput
 		}
 	}
 	if content.Source == "" {
-		if !podcastTranscriptionEnabled() {
+		if !p.Podcasts.transcriptionEnabled {
 			return content, nil, processingError("transcription_disabled", nil)
 		}
 		if p.generateChunks != nil {
-			content, err = p.generateChunks(ctx, p.db, input, ready)
+			content, err = p.generateChunks(ctx, p.DB, input, ready)
 			streamed = ready != nil
 		} else {
-			content, err = p.generate(ctx, p.db, input)
+			content, err = p.generate(ctx, p.DB, input)
 		}
 		if err != nil {
 			return content, nil, err
@@ -354,7 +357,7 @@ func (p *podcastProcessor) prepareChunks(ctx context.Context, input podcastInput
 	if err != nil {
 		return content, nil, err
 	}
-	if err = p.db.SavePodcastTranscriptContent(ctx, content); err != nil {
+	if err = p.DB.SavePodcastTranscriptContent(ctx, content); err != nil {
 		return content, nil, err
 	}
 	if ready != nil && !streamed {

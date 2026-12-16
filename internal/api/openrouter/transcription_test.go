@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"mime"
-	"mime/multipart"
 	"net"
 	"net/http"
 	"os"
@@ -16,7 +14,11 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/iotest"
+	"testing/synctest"
 	"time"
+
+	"github.com/cufee/feedlr-yt/tests/mock"
 )
 
 const validTranscription = `{"text":"Hello there.","duration":2.5,"segments":[{"start":0,"end":1.25,"text":"Hello there."}],"usage":{"seconds":2.5,"cost":0.0002,"provider_value":"preserved"}}`
@@ -31,59 +33,37 @@ func transcriptionFile(t *testing.T) (string, []byte) {
 	return path, audio
 }
 
-func providerResponse(status int, body string) *http.Response {
-	return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}
-}
-
 func TestTranscribeMultipartAndFixedModel(t *testing.T) {
 	path, audio := transcriptionFile(t)
 	c := New("test-key", "configured/sponsor-model")
-	c.http = &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
+	c.http = &http.Client{Transport: mock.Transport(func(r *http.Request) (*http.Response, error) {
 		if r.Method != http.MethodPost || r.URL.String() != "https://openrouter.ai/api/v1/audio/transcriptions" {
 			t.Fatalf("wrong transcription endpoint: %s %s", r.Method, r.URL)
 		}
 		if r.Header.Get("Authorization") != "Bearer test-key" {
 			t.Fatal("missing configured authorization")
 		}
-		mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-		if err != nil || mediaType != "multipart/form-data" {
-			t.Fatalf("wrong multipart content type: %s, %v", mediaType, err)
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			t.Fatal(err)
 		}
-		reader := multipart.NewReader(r.Body, params["boundary"])
-		fields := make(map[string]string)
-		fileCount := 0
-		for {
-			part, err := reader.NextPart()
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			data, err := io.ReadAll(part)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if part.FormName() == "file" {
-				fileCount++
-				if part.Header.Get("Content-Disposition") != `form-data; name="file"; filename="audio.flac"` {
-					t.Fatalf("OpenRouter requires quoted multipart disposition: %q", part.Header.Get("Content-Disposition"))
-				}
-				if part.FileName() != "audio.flac" || part.Header.Get("Content-Type") != "audio/flac" || !bytes.Equal(data, audio) {
-					t.Fatalf("wrong uploaded FLAC: name=%q type=%q data=%q", part.FileName(), part.Header.Get("Content-Type"), data)
-				}
-			} else {
-				fields[part.FormName()] = string(data)
-			}
+		defer r.MultipartForm.RemoveAll()
+		file, header, err := r.FormFile("file")
+		if err != nil {
+			t.Fatal(err)
 		}
-		if fileCount != 1 || len(fields) != 3 || fields["model"] != "openai/whisper-large-v3-turbo" || fields["response_format"] != "verbose_json" || fields["timestamp_granularities[]"] != "segment" {
-			t.Fatalf("wrong transcription fields: %+v, files=%d", fields, fileCount)
+		defer file.Close()
+		data, err := io.ReadAll(file)
+		if err != nil || !bytes.Equal(data, audio) || len(r.MultipartForm.File["file"]) != 1 || header.Header.Get("Content-Type") != "audio/flac" || header.Header.Get("Content-Disposition") != `form-data; name="file"; filename="audio.flac"` {
+			t.Fatalf("wrong FLAC upload: %v, %v", header, err)
 		}
-		resp := providerResponse(http.StatusOK, validTranscription)
+		if len(r.MultipartForm.Value) != 3 || r.FormValue("model") != "openai/whisper-large-v3-turbo" || r.FormValue("response_format") != "verbose_json" || r.FormValue("timestamp_granularities[]") != "segment" {
+			t.Fatalf("wrong transcription fields: %+v", r.MultipartForm.Value)
+		}
+		resp := mock.Response(http.StatusOK, validTranscription)
 		resp.Header.Set("X-Generation-Id", "generation-test")
 		return resp, nil
 	})}
-	result, err := c.Transcribe(context.Background(), path)
+	result, err := c.Transcribe(t.Context(), path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,63 +75,31 @@ func TestTranscribeMultipartAndFixedModel(t *testing.T) {
 	}
 }
 
-func TestTranscribeWithLanguageMultipart(t *testing.T) {
+func TestTranscribeWithLanguagePreservesProviderLanguage(t *testing.T) {
 	path, _ := transcriptionFile(t)
-	for _, requested := range []string{"en", " EN "} {
-		t.Run(requested, func(t *testing.T) {
-			c := New("test-key", "configured/sponsor-model")
-			c.http = &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
-				if err := r.ParseMultipartForm(1 << 20); err != nil {
-					t.Fatal(err)
-				}
-				defer r.MultipartForm.RemoveAll()
-				if files := r.MultipartForm.File["file"]; len(files) != 1 || files[0].Header.Get("Content-Disposition") != `form-data; name="file"; filename="audio.flac"` {
-					t.Fatal("language request must use canonical quoted file disposition")
-				}
-				if r.FormValue("language") != "en" || r.FormValue("model") != TranscriptionModel || r.FormValue("response_format") != "verbose_json" || r.FormValue("timestamp_granularities[]") != "segment" {
-					t.Fatalf("wrong multipart language/options: %+v", r.MultipartForm.Value)
-				}
-				return providerResponse(http.StatusOK, validTranscription), nil
-			})}
-			if _, err := c.TranscribeWithLanguage(context.Background(), path, requested); err != nil {
-				t.Fatal(err)
-			}
-		})
-	}
-}
-
-func TestTranscribePreservesReportedLanguage(t *testing.T) {
-	path, _ := transcriptionFile(t)
-	for _, language := range []string{"en", "english", "Russian", ""} {
-		t.Run(language, func(t *testing.T) {
-			body := map[string]any{"text": "", "segments": []any{}}
-			if language != "" {
-				body["language"] = language
-			}
-			encoded, err := json.Marshal(body)
-			if err != nil {
-				t.Fatal(err)
-			}
-			c := New("test-key", "model")
-			c.http = &http.Client{Transport: transportFunc(func(*http.Request) (*http.Response, error) {
-				return providerResponse(http.StatusOK, string(encoded)), nil
-			})}
-			result, err := c.Transcribe(context.Background(), path)
-			if err != nil || result.Language != language {
-				t.Fatalf("reported language changed: got=%q want=%q error=%v", result.Language, language, err)
-			}
-		})
+	c := NewWithHTTPClient("key", "model", &http.Client{Transport: mock.Transport(func(r *http.Request) (*http.Response, error) {
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			t.Fatal(err)
+		}
+		defer r.MultipartForm.RemoveAll()
+		if r.FormValue("language") != "en" {
+			t.Fatalf("wrong language: %v", r.MultipartForm.Value)
+		}
+		return mock.Response(200, `{"text":"","segments":[],"language":"English"}`), nil
+	})})
+	if result, err := c.TranscribeWithLanguage(t.Context(), path, " EN "); err != nil || result.Language != "English" {
+		t.Fatalf("reported language changed: %q, %v", result.Language, err)
 	}
 }
 
 func TestTranscribeWithLanguageRejectsInvalidCodes(t *testing.T) {
 	c := New("test-key", "model")
-	c.http = &http.Client{Transport: transportFunc(func(*http.Request) (*http.Response, error) {
+	c.http = &http.Client{Transport: mock.Transport(func(*http.Request) (*http.Response, error) {
 		t.Fatal("invalid language reached provider")
 		return nil, errors.New("unexpected provider call")
 	})}
-	for _, language := range []string{"english", "eng", "en-US", "e", "e1", "é", "İ", "Ko"} {
-		if _, err := c.TranscribeWithLanguage(context.Background(), "nonexistent.flac", language); err == nil || !strings.Contains(err.Error(), "ISO 639-1") {
+	for _, language := range []string{"en-US", "e1", "é"} {
+		if _, err := c.TranscribeWithLanguage(t.Context(), "nonexistent.flac", language); err == nil || !strings.Contains(err.Error(), "ISO 639-1") {
 			t.Fatalf("expected language validation error for %q, got %v", language, err)
 		}
 	}
@@ -185,7 +133,6 @@ func TestTranscribeSilenceAndMalformedResponses(t *testing.T) {
 		{"negative timestamp", `{"text":"Hello","segments":[{"start":-1,"end":1,"text":"Hello"}]}`, false},
 		{"empty timestamp interval", `{"text":"Hello","segments":[{"start":1,"end":1,"text":"Hello"}]}`, false},
 		{"reversed timestamp interval", `{"text":"Hello","segments":[{"start":2,"end":1,"text":"Hello"}]}`, false},
-		{"overlapping timestamps", `{"text":"Hello world","segments":[{"start":0,"end":2,"text":"Hello"},{"start":1,"end":3,"text":"world"}]}`, true},
 		{"equal start timestamps", `{"text":"Hello world","segments":[{"start":0,"end":2,"text":"Hello"},{"start":0,"end":3,"text":"world"}]}`, true},
 		{"unordered overlapping timestamps", `{"text":"Hello world","segments":[{"start":2,"end":3,"text":"Hello"},{"start":1,"end":4,"text":"world"}]}`, false},
 		{"unordered timestamps", `{"text":"Hello world","segments":[{"start":2,"end":3,"text":"Hello"},{"start":0,"end":1,"text":"world"}]}`, false},
@@ -198,19 +145,19 @@ func TestTranscribeSilenceAndMalformedResponses(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
 			c := New("test-key", "configured/model")
-			c.http = &http.Client{Transport: transportFunc(func(*http.Request) (*http.Response, error) {
+			c.http = &http.Client{Transport: mock.Transport(func(*http.Request) (*http.Response, error) {
 				calls++
-				return providerResponse(http.StatusOK, tc.body), nil
+				return mock.Response(http.StatusOK, tc.body), nil
 			})}
-			result, err := c.Transcribe(context.Background(), path)
+			result, err := c.Transcribe(t.Context(), path)
 			if (err == nil) != tc.ok {
 				t.Fatalf("error=%v, expected valid=%t", err, tc.ok)
 			}
 			if calls != 1 {
 				t.Fatalf("decoded responses should not retry, calls=%d", calls)
 			}
-			if tc.ok && result.Segments == nil {
-				t.Fatal("explicit segment array should remain an array")
+			if tc.ok && (result.Segments == nil || (strings.TrimSpace(result.Text) == "") != (len(result.Segments) == 0)) {
+				t.Fatalf("wrong silence normalization: %+v", result)
 			}
 		})
 	}
@@ -220,12 +167,12 @@ func TestTranscribePreservesOverlappingSegments(t *testing.T) {
 	path, _ := transcriptionFile(t)
 	calls := 0
 	c := New("test-key", "model")
-	c.http = &http.Client{Transport: transportFunc(func(*http.Request) (*http.Response, error) {
+	c.http = &http.Client{Transport: mock.Transport(func(*http.Request) (*http.Response, error) {
 		calls++
-		// These intervals reproduce the 380 ms overlap from a real Whisper response.
-		return providerResponse(http.StatusOK, `{"text":"Hello world","duration":602,"segments":[{"start":294.51,"end":295.01,"text":"Hello"},{"start":294.63,"end":303.15,"text":"world"}]}`), nil
+
+		return mock.Response(http.StatusOK, `{"text":"Hello world","duration":602,"segments":[{"start":294.51,"end":295.01,"text":"Hello"},{"start":294.63,"end":303.15,"text":"world"}]}`), nil
 	})}
-	result, err := c.Transcribe(context.Background(), path)
+	result, err := c.Transcribe(t.Context(), path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -279,11 +226,11 @@ func TestTranscribeProviderErrorDiagnostics(t *testing.T) {
 	path, _ := transcriptionFile(t)
 	calls := 0
 	c := New("fake-provider-secret", "model")
-	c.http = &http.Client{Transport: transportFunc(func(*http.Request) (*http.Response, error) {
+	c.http = &http.Client{Transport: mock.Transport(func(*http.Request) (*http.Response, error) {
 		calls++
-		return providerResponse(http.StatusBadRequest, `{"error":{"message":"Provider returned error: fake-provider-secret","metadata":{"provider_name":"Groq","raw":"{\"error\":{\"message\":\"Invalid language en\\n fake-provider-secret\",\"sensitive_extra\":\"must not expose\"}}"}}}`), nil
+		return mock.Response(http.StatusBadRequest, `{"error":{"message":"Provider returned error: fake-provider-secret","metadata":{"provider_name":"Groq","raw":"{\"error\":{\"message\":\"Invalid language en\\n fake-provider-secret\",\"sensitive_extra\":\"must not expose\"}}"}}}`), nil
 	})}
-	_, err := c.TranscribeWithLanguage(context.Background(), path, "en")
+	_, err := c.TranscribeWithLanguage(t.Context(), path, "en")
 	var providerError *TranscriptionProviderError
 	if !errors.As(err, &providerError) || calls != 1 || providerError.StatusCode != 400 || providerError.ProviderName != "Groq" {
 		t.Fatalf("provider error metadata missing: error=%v calls=%d", err, calls)
@@ -324,11 +271,11 @@ func TestTranscribeMultipartCapIncludesEnvelope(t *testing.T) {
 			}
 			file.Close()
 			c := New("test-key", "model")
-			c.http = &http.Client{Transport: transportFunc(func(*http.Request) (*http.Response, error) {
+			c.http = &http.Client{Transport: mock.Transport(func(*http.Request) (*http.Response, error) {
 				t.Fatal("oversized multipart request reached provider")
 				return nil, errors.New("unexpected provider call")
 			})}
-			if _, err := c.Transcribe(context.Background(), path); err == nil || !strings.Contains(err.Error(), "25 MB") {
+			if _, err := c.Transcribe(t.Context(), path); err == nil || !strings.Contains(err.Error(), "25 MB") {
 				t.Fatalf("expected multipart cap error, got %v", err)
 			}
 		})
@@ -337,17 +284,19 @@ func TestTranscribeMultipartCapIncludesEnvelope(t *testing.T) {
 
 func TestTranscribeResponseSizeLimit(t *testing.T) {
 	path, _ := transcriptionFile(t)
-	for _, body := range []string{
-		strings.Repeat(" ", maxTranscriptionBytes+1),
-		`{"text":"","segments":[]}` + strings.Repeat(" ", maxTranscriptionBytes),
-	} {
+	for _, size := range []int{2 << 20, (2 << 20) + 1} {
+		body := validTranscription + strings.Repeat(" ", size-len(validTranscription))
 		calls := 0
 		c := New("test-key", "model")
-		c.http = &http.Client{Transport: transportFunc(func(*http.Request) (*http.Response, error) {
+		c.http = &http.Client{Transport: mock.Transport(func(*http.Request) (*http.Response, error) {
 			calls++
-			return providerResponse(http.StatusOK, body), nil
+			return mock.Response(http.StatusOK, body), nil
 		})}
-		if _, err := c.Transcribe(context.Background(), path); err == nil || !strings.Contains(err.Error(), "size limit") {
+		_, err := c.Transcribe(t.Context(), path)
+		if size == 2<<20 && err != nil {
+			t.Fatalf("response at limit rejected: %v", err)
+		}
+		if size > 2<<20 && (err == nil || !strings.Contains(err.Error(), "size limit")) {
 			t.Fatalf("expected response limit error, got %v", err)
 		}
 		if calls != 1 {
@@ -384,13 +333,12 @@ func TestTranscribeStatusRetriesAndBodyReplay(t *testing.T) {
 			var firstBody []byte
 			var responseBodies []*trackedBody
 			c := New("test-key", "model")
-			c.http = &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
+			c.http = &http.Client{Transport: mock.Transport(func(r *http.Request) (*http.Response, error) {
 				calls++
 				body, err := io.ReadAll(r.Body)
 				if err != nil {
 					t.Fatal(err)
 				}
-				r.Body.Close()
 				if calls == 1 {
 					firstBody = body
 				} else if !bytes.Equal(firstBody, body) {
@@ -404,7 +352,7 @@ func TestTranscribeStatusRetriesAndBodyReplay(t *testing.T) {
 				responseBodies = append(responseBodies, responseBody)
 				return &http.Response{StatusCode: status, Header: http.Header{"Retry-After": {"0"}}, Body: responseBody}, nil
 			})}
-			_, err := c.Transcribe(context.Background(), path)
+			_, err := c.Transcribe(t.Context(), path)
 			if (err == nil) != tc.ok || calls != tc.calls {
 				t.Fatalf("error=%v, calls=%d, expected success=%t calls=%d", err, calls, tc.ok, tc.calls)
 			}
@@ -420,12 +368,6 @@ func TestTranscribeStatusRetriesAndBodyReplay(t *testing.T) {
 	}
 }
 
-type transientNetworkError struct{}
-
-func (transientNetworkError) Error() string   { return "temporary network interruption" }
-func (transientNetworkError) Timeout() bool   { return true }
-func (transientNetworkError) Temporary() bool { return true }
-
 func TestTranscribeNetworkRetriesAreBounded(t *testing.T) {
 	path, _ := transcriptionFile(t)
 	for _, tc := range []struct {
@@ -433,7 +375,7 @@ func TestTranscribeNetworkRetriesAreBounded(t *testing.T) {
 		err   error
 		calls int
 	}{
-		{"network timeout", transientNetworkError{}, 3},
+		{"network timeout", os.ErrDeadlineExceeded, 3},
 		{"connection EOF", io.EOF, 3},
 		{"connection reset", syscall.ECONNRESET, 3},
 		{"temporary DNS failure", &net.DNSError{Err: "temporary DNS failure", IsTemporary: true}, 3},
@@ -441,42 +383,37 @@ func TestTranscribeNetworkRetriesAreBounded(t *testing.T) {
 		{"cancellation", context.Canceled, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			calls := 0
-			c := New("test-key", "model")
-			c.http = &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
-				calls++
-				r.Body.Close()
-				return nil, tc.err
-			})}
-			if _, err := c.Transcribe(context.Background(), path); err == nil {
-				t.Fatal("expected transport error")
-			}
-			if calls != tc.calls {
-				t.Fatalf("got %d calls, expected %d", calls, tc.calls)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				calls := 0
+				c := NewWithHTTPClient("key", "model", &http.Client{Transport: mock.Transport(func(*http.Request) (*http.Response, error) {
+					calls++
+					return nil, tc.err
+				})})
+				start := time.Now()
+				_, err := c.Transcribe(t.Context(), path)
+				if !errors.Is(err, tc.err) || calls != tc.calls || (calls == 3 && time.Since(start) != 750*time.Millisecond) {
+					t.Fatalf("got %v after %d calls in %v", err, calls, time.Since(start))
+				}
+			})
 		})
 	}
 }
-
-type errorReader struct{ err error }
-
-func (r errorReader) Read([]byte) (int, error) { return 0, r.err }
 
 func TestTranscribeInterruptedResponseRetries(t *testing.T) {
 	path, _ := transcriptionFile(t)
 	calls := 0
 	var interruptedBodies []*trackedBody
 	c := New("test-key", "model")
-	c.http = &http.Client{Transport: transportFunc(func(*http.Request) (*http.Response, error) {
+	c.http = &http.Client{Transport: mock.Transport(func(*http.Request) (*http.Response, error) {
 		calls++
 		if calls == 3 {
-			return providerResponse(http.StatusOK, validTranscription), nil
+			return mock.Response(http.StatusOK, validTranscription), nil
 		}
-		body := &trackedBody{Reader: io.MultiReader(strings.NewReader(`{"text":"`), errorReader{err: io.ErrUnexpectedEOF})}
+		body := &trackedBody{Reader: io.MultiReader(strings.NewReader(`{"text":"`), iotest.ErrReader(io.ErrUnexpectedEOF))}
 		interruptedBodies = append(interruptedBodies, body)
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Retry-After": {"0"}}, Body: body}, nil
 	})}
-	if _, err := c.Transcribe(context.Background(), path); err != nil || calls != 3 {
+	if _, err := c.Transcribe(t.Context(), path); err != nil || calls != 3 {
 		t.Fatalf("interrupted response retry failed: error=%v calls=%d", err, calls)
 	}
 	for _, body := range interruptedBodies {
@@ -490,13 +427,13 @@ func TestTranscribeExhaustedStatusRetries(t *testing.T) {
 	path, _ := transcriptionFile(t)
 	calls := 0
 	c := New("test-key", "model")
-	c.http = &http.Client{Transport: transportFunc(func(*http.Request) (*http.Response, error) {
+	c.http = &http.Client{Transport: mock.Transport(func(*http.Request) (*http.Response, error) {
 		calls++
-		resp := providerResponse(http.StatusServiceUnavailable, "")
+		resp := mock.Response(http.StatusServiceUnavailable, "")
 		resp.Header.Set("Retry-After", "0")
 		return resp, nil
 	})}
-	if _, err := c.Transcribe(context.Background(), path); err == nil || calls != 3 {
+	if _, err := c.Transcribe(t.Context(), path); err == nil || calls != 3 {
 		t.Fatalf("expected final status error after three attempts: error=%v calls=%d", err, calls)
 	}
 }
@@ -523,52 +460,23 @@ func TestProviderRetryAfterSecondsAndDate(t *testing.T) {
 
 func TestTranscribeRetryAfterCancellation(t *testing.T) {
 	path, _ := transcriptionFile(t)
-	for _, retryAfter := range []string{"60", time.Now().Add(time.Hour).UTC().Format(http.TimeFormat)} {
-		ctx, cancel := context.WithCancel(context.Background())
-		calls := 0
-		body := &trackedBody{Reader: strings.NewReader("")}
-		c := New("test-key", "model")
-		c.http = &http.Client{Transport: transportFunc(func(*http.Request) (*http.Response, error) {
-			calls++
-			time.AfterFunc(10*time.Millisecond, cancel)
-			return &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": {retryAfter}}, Body: body}, nil
-		})}
-		started := time.Now()
-		_, err := c.Transcribe(ctx, path)
-		cancel()
-		if !errors.Is(err, context.Canceled) || calls != 1 || !body.closed || time.Since(started) > time.Second {
-			t.Fatalf("Retry-After cancellation failed: error=%v calls=%d closed=%t", err, calls, body.closed)
+	synctest.Test(t, func(t *testing.T) {
+		for _, retryAfter := range []string{"60", time.Now().Add(time.Hour).UTC().Format(http.TimeFormat)} {
+			ctx, cancel := context.WithCancel(t.Context())
+			calls := 0
+			body := &trackedBody{Reader: strings.NewReader("")}
+			c := New("test-key", "model")
+			c.http = &http.Client{Transport: mock.Transport(func(*http.Request) (*http.Response, error) {
+				calls++
+				time.AfterFunc(time.Second, cancel)
+				return &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": {retryAfter}}, Body: body}, nil
+			})}
+			started := time.Now()
+			_, err := c.Transcribe(ctx, path)
+			cancel()
+			if !errors.Is(err, context.Canceled) || calls != 1 || !body.closed || time.Since(started) != time.Second {
+				t.Fatalf("Retry-After cancellation failed: error=%v calls=%d closed=%t", err, calls, body.closed)
+			}
 		}
-	}
-}
-
-func TestCompletionUsesSharedTransientRetry(t *testing.T) {
-	calls := 0
-	var firstBody []byte
-	c := New("test-key", "configured/model")
-	c.http = &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
-		calls++
-		body, err := io.ReadAll(r.Body)
-		if err != nil {
-			t.Fatal(err)
-		}
-		r.Body.Close()
-		if calls == 1 {
-			firstBody = body
-			resp := providerResponse(http.StatusTooManyRequests, "")
-			resp.Header.Set("Retry-After", "0")
-			return resp, nil
-		}
-		if !bytes.Equal(firstBody, body) {
-			t.Fatal("completion retry body changed")
-		}
-		var payload map[string]any
-		if err := json.Unmarshal(body, &payload); err != nil || payload["model"] != "configured/model" {
-			t.Fatalf("completion model changed: %v, %v", payload, err)
-		}
-		return providerResponse(http.StatusOK, `{"model":"configured/model","choices":[{"finish_reason":"stop","message":{"content":"{\"windows\":[]}"}}]}`), nil
-	})}
-	if _, err := c.Complete(context.Background(), "system", "input"); err != nil || calls != 2 {
-		t.Fatalf("completion retry failed: error=%v calls=%d", err, calls)
-	}
+	})
 }

@@ -1,13 +1,7 @@
 package database
 
-import (
-	"database/sql"
-	"errors"
-)
+import "go.laravel.com/db"
 
 func IsErrNotFound(err error) bool {
-	if err == nil {
-		return false
-	}
-	return errors.Is(err, sql.ErrNoRows)
+	return db.IsNotFound(err)
 }

@@ -6,18 +6,15 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"html"
 	"io"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/cufee/feedlr-yt/internal/api/openrouter"
 	"github.com/cufee/feedlr-yt/internal/database"
-	"github.com/cufee/feedlr-yt/internal/metrics"
 )
 
 const podcastSegmentsPromptVersion = "podcast-segments-v11"
@@ -33,23 +30,14 @@ type transcriptCue struct {
 	Text                  string
 }
 
-func podcastModel() string {
-	if openrouter.DefaultClient != nil {
-		return openrouter.DefaultClient.Model()
-	}
-	if model := strings.TrimSpace(os.Getenv("PODCAST_SEGMENTS_MODEL")); model != "" {
-		return model
-	}
-	return openrouter.DefaultModel
-}
-
 func hashTranscript(bytes []byte, url, failure, description, title string) string {
 	h := sha256.New()
 	h.Write(bytes)
 	h.Write([]byte("\x00" + url + "\x00" + failure + "\x00" + description + "\x00" + title))
 	return hex.EncodeToString(h.Sum(nil))
 }
-func fetchTranscript(ctx context.Context, url, mime string) ([]byte, string) {
+
+func (p *Podcasts) fetchTranscript(ctx context.Context, url, mime string) ([]byte, string) {
 	if !isTimedTranscript(mime) {
 		return nil, "unsupported_transcript"
 	}
@@ -59,7 +47,7 @@ func fetchTranscript(ctx context.Context, url, mime string) ([]byte, string) {
 	if err != nil {
 		return nil, "transcript_fetch_failed"
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := p.media.Do(req)
 	if err != nil {
 		return nil, "transcript_fetch_failed"
 	}
@@ -189,9 +177,9 @@ const sponsorExtractionPrompt = `Extract only explicitly named, paid third-party
 // extractPodcastSponsors uses a narrow AI pass because show-note conventions
 // vary too much for reliable pattern matching. Its output is a hint only; the
 // transcript pass still needs an actual listener-facing ad read to emit a skip.
-func extractPodcastSponsors(ctx context.Context, description string) string {
+func (p *Podcasts) extractPodcastSponsors(ctx context.Context, description string) string {
 	notes := cleanCueText(description)
-	if notes == "" || openrouter.DefaultClient == nil {
+	if notes == "" || p.ai == nil {
 		return ""
 	}
 	if len(notes) > 24_000 {
@@ -199,8 +187,8 @@ func extractPodcastSponsors(ctx context.Context, description string) string {
 	}
 	extractionCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	result, err := openrouter.DefaultClient.CompleteWithOptions(extractionCtx, sponsorExtractionPrompt, notes, openrouter.CompletionOptions{MaxTokens: 2048, ReasoningEffort: "low"})
-	metrics.ObservePodcastProviderCost("sponsor_notes", result.Usage.Cost)
+	result, err := p.ai.CompleteWithOptions(extractionCtx, sponsorExtractionPrompt, notes, openrouter.CompletionOptions{MaxTokens: 2048, ReasoningEffort: "low"})
+	p.recorder.ObservePodcastProviderCost("sponsor_notes", result.Usage.Cost)
 	if err != nil {
 		return ""
 	}
@@ -237,4 +225,3 @@ func extractPodcastSponsors(ctx context.Context, description string) string {
 func validCategory(c string) bool {
 	return c == "sponsor" || c == "selfpromo" || c == "interaction" || c == "preview" || c == "intro" || c == "filler"
 }
-func FormatPodcastSegmentTime(ms int) string { return fmt.Sprintf("%d:%02d", ms/60000, (ms/1000)%60) }

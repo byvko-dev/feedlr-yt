@@ -1,213 +1,215 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, assert, expect, it, vi } from "vitest";
 import { request } from "@/lib/api/client";
-import { queryClient } from "@/lib/api/queries";
 import { playbackFixture } from "../fixtures";
-import type { VideoSnapshot } from "./runtime";
-import { initialVideoSnapshot, VideoSession } from "./runtime";
 
 vi.mock("@/lib/api/client", () => ({ request: vi.fn() }));
-// Vitest's Node environment replaces CSS imports, including ?url, with an empty module.
+// Vitest replaces CSS imports, including ?url, with an empty module in Node.
 vi.mock("../../../../../assets/css/player.css?url", () => ({
   default: "/ui-assets/assets/player-fixture.css",
 }));
-vi.mock("@/lib/api/queries", () => ({
-  keys: { all: ["feedlr"] },
-  patchMedia: vi.fn((value) => value),
-  queryClient: { setQueriesData: vi.fn(), invalidateQueries: vi.fn().mockResolvedValue(undefined) },
-}));
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => {
+function pending() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
     resolve = done;
   });
   return { promise, resolve };
 }
-function runtime(cleanup: () => Promise<void> = async () => undefined) {
-  const snapshot: VideoSnapshot = Object.freeze({
-    ...initialVideoSnapshot(playbackFixture),
-    ready: true,
-    loading: false,
-  });
-  return {
-    subscribe: vi.fn(() => () => undefined),
-    getSnapshot: () => snapshot,
-    cleanup: vi.fn(cleanup),
-    playVideo: vi.fn(),
-    pauseVideo: vi.fn(),
-    retry: vi.fn().mockResolvedValue(undefined),
-    sendToTV: vi.fn().mockResolvedValue(undefined),
-  };
-}
+
+type Mount = NonNullable<Window["FeedlrPlayer"]>["mount"];
 const root = () => ({ isConnected: true }) as HTMLElement;
-beforeEach(() => {
-  vi.clearAllMocks();
-  vi.stubGlobal("window", { setTimeout });
-  vi.stubGlobal("document", {
-    createElement: () => ({ dataset: {}, remove: vi.fn() }),
-    head: {
-      append: vi.fn((link: HTMLLinkElement) => {
-        queueMicrotask(() => link.onload?.call(link, new Event("load")));
-      }),
-    },
+const settle = () => vi.advanceTimersByTimeAsync(0);
+
+async function setup() {
+  // Each page starts with empty asset caches and its own lifecycle and progress queues.
+  vi.resetModules();
+  const { initialVideoSnapshot, VideoSession } = await import("./runtime");
+  const { keys, queryClient } = await import("@/lib/api/queries");
+  function runtime() {
+    const snapshot = { ...initialVideoSnapshot(playbackFixture), ready: true, loading: false };
+    return {
+      getSnapshot: () => snapshot,
+      subscribe: () => vi.fn(),
+      cleanup: vi.fn(),
+      playVideo: vi.fn(),
+      pauseVideo: vi.fn(),
+      retry: vi.fn(),
+      sendToTV: vi.fn(),
+    };
+  }
+  const mount = vi.fn<Mount>(runtime);
+  const append = vi.fn((asset: HTMLLinkElement | HTMLScriptElement) => {
+    if (asset.tagName === "link") {
+      asset.onload?.(new Event("load"));
+    }
   });
-});
+  vi.useFakeTimers();
+  vi.stubGlobal("window", { setTimeout, FeedlrPlayer: { mount } });
+  vi.stubGlobal("document", {
+    createElement: (tagName: string) => ({ tagName, dataset: {}, remove: vi.fn() }),
+    head: { append },
+  });
+  const session = new VideoSession({ ...playbackFixture, reportProgress: true });
+  return { session, VideoSession, runtime, mount, append, keys, queryClient };
+}
+
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  vi.mocked(request).mockReset();
 });
 
-describe("browser player lifecycle", () => {
-  it("waits for asynchronous teardown before mounting a StrictMode replacement", async () => {
-    const teardown = deferred<void>();
-    const first = runtime(() => teardown.promise),
-      second = runtime();
-    const mount = vi.fn().mockReturnValueOnce(first).mockReturnValue(second);
-    window.FeedlrPlayer = { mount };
-    const session = new VideoSession(playbackFixture);
-    const stop = session.connect(root());
-    await vi.waitFor(() => expect(mount).toHaveBeenCalledTimes(1));
-    const ready = session.getSnapshot();
-    expect(session.getSnapshot()).toBe(ready);
-    stop();
-    expect(first.cleanup).toHaveBeenCalledOnce();
-    const stopAgain = session.connect(root());
-    await Promise.resolve();
-    expect(mount).toHaveBeenCalledTimes(1);
-    teardown.resolve();
-    await vi.waitFor(() => expect(mount).toHaveBeenCalledTimes(2));
-    expect(session.getSnapshot()).toBe(second.getSnapshot());
-    stopAgain();
-    await vi.waitFor(() => expect(second.cleanup).toHaveBeenCalledOnce());
-  });
+it("waits for asynchronous teardown before mounting a StrictMode replacement", async () => {
+  const { session, mount, runtime } = await setup();
+  const teardown = pending();
+  const first = runtime();
+  const second = runtime();
+  const unsubscribe = vi.fn();
+  first.subscribe = () => unsubscribe;
+  first.cleanup.mockReturnValue(teardown.promise);
+  mount.mockReturnValueOnce(first).mockReturnValueOnce(second);
+  const stop = session.connect(root());
+  await settle();
+  expect(session.getSnapshot()).toBe(first.getSnapshot());
+  stop();
+  expect(unsubscribe).toHaveBeenCalledOnce();
+  expect(first.cleanup).toHaveBeenCalledOnce();
+  const stopAgain = session.connect(root());
+  await settle();
+  expect(mount).toHaveBeenCalledOnce();
+  teardown.resolve();
+  await settle();
+  expect(mount).toHaveBeenCalledTimes(2);
+  expect(session.getSnapshot()).toBe(second.getSnapshot());
+  stopAgain();
+  expect(second.cleanup).toHaveBeenCalledOnce();
+});
 
-  it("cancels an obsolete mount while its external script is loading", async () => {
-    const script: Partial<HTMLScriptElement> = { remove: vi.fn() };
-    const style: Partial<HTMLLinkElement> = { dataset: {}, remove: vi.fn() };
-    vi.stubGlobal("window", { setTimeout: vi.fn(() => 1) });
-    vi.stubGlobal("document", {
-      createElement: (tag: string) => (tag === "link" ? style : script),
-      head: {
-        append: vi.fn((element: HTMLLinkElement | HTMLScriptElement) => {
-          if (element === style) {
-            queueMicrotask(() => style.onload?.call(style as HTMLLinkElement, new Event("load")));
-          }
-        }),
-      },
+it("shares a pending external script but mounts only the surviving root", async () => {
+  const { session, mount, append } = await setup();
+  delete window.FeedlrPlayer;
+  const stop = session.connect(root());
+  await settle();
+  const script = append.mock.lastCall?.[0];
+  assert.isDefined(script);
+  expect(script).toMatchObject({ src: expect.stringContaining("feedlr-player.js") });
+  stop();
+  const replacement = root();
+  const disconnect = session.connect(replacement);
+  await settle();
+  expect(append).toHaveBeenCalledTimes(2);
+  window.FeedlrPlayer = { mount };
+  script.onload?.(new Event("load"));
+  await settle();
+  expect(mount).toHaveBeenCalledOnce();
+  expect(mount.mock.lastCall?.[0].root).toBe(replacement);
+  disconnect();
+});
+
+it.each(["success", "failure"])(
+  "serializes a rewind after an earlier save (%s)",
+  async (outcome) => {
+    const { session, VideoSession, mount, keys, queryClient } = await setup();
+    const key = keys.media(playbackFixture.item.id);
+    queryClient.setQueryData(key, playbackFixture);
+    const first = pending();
+    const second = pending();
+    vi.mocked(request)
+      .mockImplementationOnce(async () => {
+        await first.promise;
+        if (outcome === "failure") {
+          throw new Error("offline");
+        }
+      })
+      .mockReturnValueOnce(second.promise);
+    const stop = session.connect(root());
+    await settle();
+    const earlier = mount.mock.lastCall?.[0].persistProgress(130, 50);
+    stop();
+    const replacement = new VideoSession({ ...playbackFixture, reportProgress: true });
+    const disconnect = replacement.connect(root());
+    await settle();
+    expect(mount).toHaveBeenCalledTimes(2);
+    const latest = mount.mock.lastCall?.[0].persistProgress(70, 40);
+    await settle();
+    expect(request).toHaveBeenCalledOnce();
+    expect(request).toHaveBeenCalledWith("/media/sample-video/state", {
+      method: "PATCH",
+      body: JSON.stringify({ progressSeconds: 130, volume: 50 }),
+      keepalive: true,
     });
-    const session = new VideoSession(playbackFixture);
-    const stop = session.connect(root());
-    await vi.waitFor(() => expect(document.head.append).toHaveBeenLastCalledWith(script));
-    stop();
-    const mount = vi.fn(() => runtime());
-    window.FeedlrPlayer = { mount };
-    script.onload?.call(script as HTMLScriptElement, new Event("load"));
-    await vi.waitFor(() => expect(queryClient.invalidateQueries).toHaveBeenCalled());
-    expect(mount).not.toHaveBeenCalled();
-  });
-
-  it("serializes progress writes and only updates caches for the newest intent", async () => {
-    const first = deferred<void>(),
-      second = deferred<void>();
-    vi.mocked(request).mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
-    let persist!: (position: number, volume: number) => Promise<void>;
-    window.FeedlrPlayer = {
-      mount: (options) => {
-        persist = options.persistProgress;
-        return runtime();
-      },
-    };
-    const session = new VideoSession(playbackFixture);
-    const stop = session.connect(root());
-    await vi.waitFor(() => expect(persist).toBeTypeOf("function"));
-    const earlier = persist(130, 50),
-      latest = persist(70, 40);
-    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(1));
+    first.resolve();
+    if (outcome === "failure") {
+      await expect(earlier).rejects.toThrow("offline");
+    } else {
+      await earlier;
+    }
+    await settle();
+    expect(request).toHaveBeenCalledTimes(2);
     expect(request).toHaveBeenLastCalledWith(
       "/media/sample-video/state",
       expect.objectContaining({
-        body: JSON.stringify({ progressSeconds: 130, volume: 50 }),
-        keepalive: true,
+        body: JSON.stringify({ progressSeconds: 70, volume: 40 }),
       }),
     );
-    first.resolve();
-    await earlier;
-    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(2));
-    expect(queryClient.setQueriesData).not.toHaveBeenCalled();
+    expect(queryClient.getQueryData(key)).toBe(playbackFixture);
     second.resolve();
     await latest;
-    expect(queryClient.setQueriesData).toHaveBeenCalledOnce();
-    stop();
-    await vi.waitFor(() => expect(queryClient.invalidateQueries).toHaveBeenCalled());
-  });
+    expect(queryClient.getQueryData(key)).toMatchObject({ item: { progressSeconds: 70 } });
+    disconnect();
+  },
+);
 
-  it("starts the next player while the previous page is still saving progress", async () => {
-    const response = deferred<void>();
-    vi.mocked(request).mockReturnValueOnce(response.promise);
-    let persist!: (position: number, volume: number) => Promise<void>;
-    const mount = vi.fn((options: Parameters<NonNullable<Window["FeedlrPlayer"]>["mount"]>[0]) => {
-      persist = options.persistProgress;
-      return runtime();
-    });
-    window.FeedlrPlayer = { mount };
-    const first = new VideoSession(playbackFixture);
-    const stopFirst = first.connect(root());
-    await vi.waitFor(() => expect(mount).toHaveBeenCalledOnce());
-    const saved = persist(150, 70);
-    stopFirst();
-    const next = new VideoSession({
-      ...playbackFixture,
-      item: { ...playbackFixture.item, id: "next-video" },
-    });
-    const stopNext = next.connect(root());
-    await vi.waitFor(() => expect(mount).toHaveBeenCalledTimes(2));
-    response.resolve();
-    await saved;
-    stopNext();
-    await vi.waitFor(() => expect(queryClient.invalidateQueries).toHaveBeenCalled());
+it("navigation waits for progress before invalidating the cache, without delaying playback", async () => {
+  const { session, VideoSession, mount, queryClient } = await setup();
+  const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+  const response = pending();
+  vi.mocked(request).mockReturnValueOnce(response.promise);
+  const stop = session.connect(root());
+  await settle();
+  const saved = mount.mock.lastCall?.[0].persistProgress(150, 70);
+  stop();
+  const next = new VideoSession({
+    ...playbackFixture,
+    item: { ...playbackFixture.item, id: "next-video" },
   });
+  const disconnect = next.connect(root());
+  await settle();
+  expect(mount.mock.lastCall?.[0].video).toBe("next-video");
+  expect(invalidate).not.toHaveBeenCalled();
+  response.resolve();
+  await saved;
+  await settle();
+  expect(invalidate).toHaveBeenCalledOnce();
+  disconnect();
 });
 
-describe("player stylesheet recovery", () => {
-  for (const failure of ["error", "timeout"] as const) {
-    it(`retries the same pinned stylesheet after a ${failure}`, async () => {
-      vi.resetModules();
-      const { VideoSession: Session } = await import("./runtime");
-      const links: HTMLLinkElement[] = [];
-      vi.stubGlobal("document", {
-        createElement: () => ({ dataset: {}, remove: vi.fn() }),
-        head: { append: vi.fn((link: HTMLLinkElement) => links.push(link)) },
-      });
-      vi.useFakeTimers();
-      const mount = vi.fn<NonNullable<Window["FeedlrPlayer"]>["mount"]>(() => runtime());
-      vi.stubGlobal("window", { setTimeout, FeedlrPlayer: { mount } });
-      const session = new Session(playbackFixture);
-      const stop = session.connect(root());
-      const first = links[0];
-      expect(first).toBeDefined();
-      if (failure === "timeout") {
-        await vi.advanceTimersByTimeAsync(15_000);
-      } else {
-        first?.onerror?.call(first, new Event("error"));
-      }
-      await vi.waitFor(() => expect(session.getSnapshot().error).toMatch(/player styles/));
-      expect(first?.remove).toHaveBeenCalledOnce();
-      expect(mount).not.toHaveBeenCalled();
-      session.retry();
-      const next = links[1];
-      expect(next).toBeDefined();
-      expect(next?.href).toBe(first?.href);
-      next?.onload?.call(next, new Event("load"));
-      await vi.waitFor(() => expect(mount).toHaveBeenCalledOnce());
-      expect(session.getSnapshot().ready).toBe(true);
-      const options = mount.mock.calls[0]?.[0] as
-        | Parameters<NonNullable<Window["FeedlrPlayer"]>["mount"]>[0]
-        | undefined;
-      expect(options?.assetURLs.playerStyle).toBe(next?.href);
-      expect(options?.assetURLs.controlsScript).toContain("feedlr-controls.js");
-      expect(options?.assetURLs.hlsScript).toContain("hls.min.js");
-      stop();
-      await vi.waitFor(() => expect(queryClient.invalidateQueries).toHaveBeenCalled());
-    });
+it.each(["error", "timeout"])("retries the pinned player stylesheet after %s", async (failure) => {
+  const { session, mount, append } = await setup();
+  append.mockImplementationOnce(() => {});
+  const stop = session.connect(root());
+  const first = append.mock.lastCall?.[0];
+  assert.isDefined(first);
+  if (failure === "timeout") {
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(session.getSnapshot().loading).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+  } else {
+    first.onerror?.(new Event("error"));
+    await settle();
   }
+  expect(session.getSnapshot().error).toMatch(/player styles/);
+  expect(first.remove).toHaveBeenCalledOnce();
+  expect(mount).not.toHaveBeenCalled();
+  session.retry();
+  await settle();
+  expect(append).toHaveBeenCalledTimes(2);
+  expect(append.mock.lastCall?.[0]).toMatchObject({ href: "/ui-assets/assets/player-fixture.css" });
+  expect(session.getSnapshot()).toMatchObject({ ready: true, error: "" });
+  expect(mount.mock.lastCall?.[0].assetURLs).toEqual({
+    playerStyle: "/ui-assets/assets/player-fixture.css",
+    controlsScript: expect.stringContaining("feedlr-controls.js"),
+    hlsScript: expect.stringContaining("hls.min.js"),
+  });
+  stop();
 });

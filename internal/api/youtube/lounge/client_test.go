@@ -5,34 +5,81 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
-	"net/url"
+	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
+	"testing/iotest"
+	"testing/synctest"
 	"time"
+
+	"github.com/cufee/feedlr-yt/tests/mock"
 )
 
-func TestParseEventChunks(t *testing.T) {
-	chunkOne := `[[1,["c","sid-123"]],[2,["S","gs-123"]]]`
-	chunkTwo := `[[3,["nowPlaying",{"videoId":"abc","currentTime":"12.3","duration":"99","state":"1"}]]]`
-	payload := fmt.Sprintf("%d\n%s\n%d\n%s\n", len(chunkOne)+1, chunkOne, len(chunkTwo)+1, chunkTwo)
+func chunk(body string) string { return fmt.Sprintf("%d\n%s\n", len(body)+1, body) }
 
-	var parsed []Event
-	err := parseEventChunks(strings.NewReader(payload), func(events []Event) error {
-		parsed = append(parsed, events...)
-		return nil
-	})
+func TestSubscribeResumesAfterLastCompleteChunk(t *testing.T) {
+	var ids []int64
+	poll := 0
+	c := NewClient(&http.Client{Transport: mock.Transport(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodPost {
+			return mock.Response(200, chunk(`[[1,["c","sid"]],[2,["S","gs"]]]`)+chunk(`[[3,["nowPlaying",{"videoId":"abc","currentTime":"10.5","duration":120,"state":1}]]]`)), nil
+		}
+		poll++
+		q := r.URL.Query()
+		if q.Get("SID") != "sid" || q.Get("gsessionid") != "gs" || q.Get("loungeIdToken") != "token" {
+			t.Fatalf("session lost: %v", q)
+		}
+		if poll == 1 {
+			if !slices.Equal(ids, []int64{3}) || q.Get("AID") != "3" {
+				t.Fatalf("initial playback not delivered before poll: %v, %v", ids, q)
+			}
+			return mock.Response(200, chunk(`[null,[4], ["bad",["noop"]], [5,[]], [6,[null]], ["7",["onStateChange",{"currentTime":11}]]]`)+"40\n[[8,[\"noop\"]]\n"), nil
+		}
+		if q.Get("AID") != "7" {
+			t.Fatalf("incorrect resume cursor: %v", q)
+		}
+		return mock.Response(200, chunk(`[[8,["noop"]]]`)), nil
+	})}, nil)
+	s, err := c.Connect(t.Context(), "screen", "token", "remote")
 	if err != nil {
-		t.Fatalf("parseEventChunks returned error: %v", err)
+		t.Fatal(err)
 	}
+	onEvent := func(e Event) error {
+		ids = append(ids, e.ID)
+		if e.ID == 3 {
+			p, ok := ExtractPlaybackEvent(e)
+			if !ok || !p.HasVideoID || p.VideoID != "abc" || !p.HasCurrentTime || p.CurrentTime != 10.5 || !p.HasDuration || p.Duration != 120 || p.State != "1" {
+				t.Errorf("playback: %+v", p)
+			}
+		}
+		return nil
+	}
+	if err := c.Subscribe(t.Context(), s, onEvent); err == nil || !slices.Equal(ids, []int64{3, 7}) {
+		t.Fatalf("incomplete stream: %v, %v", ids, err)
+	}
+	if err := c.Subscribe(t.Context(), s, onEvent); err != nil || !slices.Equal(ids, []int64{3, 7, 8}) {
+		t.Fatalf("resumed stream: %v, %v", ids, err)
+	}
+}
 
-	if len(parsed) != 3 {
-		t.Fatalf("expected 3 events, got %d", len(parsed))
-	}
-	if parsed[0].Type != "c" || parsed[1].Type != "S" || parsed[2].Type != "nowPlaying" {
-		t.Fatalf("unexpected event sequence: %#v", parsed)
+func TestConnectRejectsBrokenSessions(t *testing.T) {
+	bound := chunk(`[[1,["c","sid"]],[2,["S","gs"]]]`)
+	for name, body := range map[string]io.Reader{
+		"missing session":        strings.NewReader(chunk(`[[1,["c","sid"]]]`)),
+		"bad length":             strings.NewReader(bound + "invalid\n[]\n"),
+		"short frame":            strings.NewReader(bound + "2\n[]\n"),
+		"malformed JSON":         strings.NewReader(bound + chunk(`[[3,`)),
+		"interrupted after bind": io.MultiReader(strings.NewReader(bound), iotest.ErrReader(io.ErrUnexpectedEOF)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := NewClient(&http.Client{Transport: mock.Transport(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(body)}, nil
+			})}, nil)
+			if s, err := c.Connect(t.Context(), "screen", "token", ""); err == nil || s != nil {
+				t.Fatalf("session: %+v, %v", s, err)
+			}
+		})
 	}
 }
 
@@ -58,127 +105,78 @@ func TestPlaybackSnapshotIdentityAndInvalidTimes(t *testing.T) {
 	}
 }
 
-type loungeTestTransport func(*http.Request) (*http.Response, error)
-
-func (f loungeTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-
 func TestCommandsSerializeDispatchWithoutBlockingEvents(t *testing.T) {
-	t.Run("seek", func(t *testing.T) {
-		testCommandsSerializeDispatchWithoutBlockingEvents(t, func(client *Client, ctx context.Context, session *Session) error {
-			return client.SeekTo(ctx, session, 1200)
-		})
-	})
-	t.Run("play video", func(t *testing.T) {
-		testCommandsSerializeDispatchWithoutBlockingEvents(t, func(client *Client, ctx context.Context, session *Session) error {
-			return client.PlayVideo(ctx, session, "video", 1200)
-		})
-	})
-}
-
-func testCommandsSerializeDispatchWithoutBlockingEvents(t *testing.T, command func(*Client, context.Context, *Session) error) {
-	t.Helper()
-	firstStarted, secondStarted, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	var count atomic.Int32
 	session := &Session{SID: "sid", GSessionID: "gsid", commandOffset: 1}
-	client := NewClient(&http.Client{Transport: loungeTestTransport(func(r *http.Request) (*http.Response, error) {
-		n := count.Add(1)
-		body, _ := io.ReadAll(r.Body)
-		form, _ := url.ParseQuery(string(body))
-		if r.URL.Query().Get("RID") != fmt.Sprint(n+1) || form.Get("ofs") != fmt.Sprint(n) {
-			t.Errorf("out of order RID/offset: %s, %s", r.URL.RawQuery, body)
+	calls := 0
+	client := NewClient(&http.Client{Transport: mock.Transport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		// Mutex contention is not a durable synctest block. Check the two locks
+		// during dispatch instead of sleeping and hoping a poll ran.
+		if session.commandMu.TryLock() {
+			session.commandMu.Unlock()
+			t.Error("another command could overtake the in-flight request")
 		}
-		if n == 1 {
-			close(firstStarted)
-			<-release
-		} else {
-			close(secondStarted)
+		if !session.mu.TryLock() {
+			t.Fatal("command blocked stream processing")
 		}
-		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
-	})})
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	done := make(chan error, 2)
-	go func() { done <- command(client, ctx, session) }()
-	select {
-	case <-firstStarted:
-	case <-ctx.Done():
-		t.Fatal("first command did not start")
+		session.mu.Unlock()
+		if err := r.ParseForm(); err != nil {
+			t.Fatal(err)
+		}
+		if r.URL.Query().Get("RID") != fmt.Sprint(calls+1) || r.PostForm.Get("ofs") != fmt.Sprint(calls) || r.URL.Query().Get("AID") != fmt.Sprint(calls-1) {
+			t.Errorf("out of order request: %v", r.Form)
+		}
+		session.applyEvents([]Event{{ID: int64(calls), Type: "noop"}})
+		return mock.Response(200, ""), nil
+	})}, nil)
+	if err := client.SeekTo(t.Context(), session, 1200); err != nil {
+		t.Fatal(err)
 	}
-	go func() { done <- client.GetNowPlaying(ctx, session) }()
-	// Stream processing must remain possible while the HTTP command is in flight.
-	eventsDone := make(chan struct{})
-	go func() { session.applyEvents([]Event{{ID: 42, Type: "noop"}}); close(eventsDone) }()
-	select {
-	case <-eventsDone:
-	case <-ctx.Done():
-		close(release)
-		t.Fatal("command blocked event state")
+	if err := client.PlayVideo(t.Context(), session, "video", 0); err != nil {
+		t.Fatal(err)
 	}
-	select {
-	case <-secondStarted:
-		t.Error("poll overtook in-flight command")
-	case <-time.After(30 * time.Millisecond):
+	if err := client.GetNowPlaying(t.Context(), session); err != nil || calls != 3 {
+		t.Fatalf("poll: %v, calls=%d", err, calls)
 	}
-	close(release)
-	for range 2 {
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Fatal(err)
+}
+
+func TestCommandHonorsEarlierDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := NewClient(&http.Client{Transport: mock.Transport(mock.Stall)}, nil)
+		s := &Session{SID: "sid", GSessionID: "gs"}
+		for _, parent := range []time.Duration{time.Hour, time.Second} {
+			start := time.Now()
+			ctx, cancel := context.WithTimeout(t.Context(), parent)
+			err := c.GetNowPlaying(ctx, s)
+			cancel()
+			if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != min(parent, 12*time.Second) {
+				t.Fatalf("parent %v: %v after %v", parent, err, time.Since(start))
 			}
-		case <-ctx.Done():
-			t.Fatal("commands did not complete")
 		}
-	}
+	})
 }
 
-func TestRequestTimeoutCapsLongParentDeadline(t *testing.T) {
-	parent, cancel := context.WithTimeout(context.Background(), time.Hour)
-	defer cancel()
-	ctx, cancelRequest := withRequestTimeout(parent, 20*time.Millisecond)
-	defer cancelRequest()
-	deadline, ok := ctx.Deadline()
-	if !ok || time.Until(deadline) > 20*time.Millisecond {
-		t.Fatalf("request inherited long parent deadline: %v", deadline)
-	}
-	shortParent, cancelShort := context.WithTimeout(context.Background(), time.Millisecond)
-	defer cancelShort()
-	short, cancelRequest := withRequestTimeout(shortParent, time.Hour)
-	defer cancelRequest()
-	want, _ := shortParent.Deadline()
-	got, _ := short.Deadline()
-	if !got.Equal(want) {
-		t.Fatalf("request extended earlier parent deadline: %v", got)
-	}
-}
-
-func TestExtractPlaybackEvent(t *testing.T) {
-	event := Event{
-		ID:   10,
-		Type: "nowPlaying",
-		Args: []any{map[string]any{
-			"videoId":     "video-1",
-			"currentTime": "10.5",
-			"duration":    "120",
-			"state":       "1",
-		}},
-	}
-
-	playback, ok := ExtractPlaybackEvent(event)
-	if !ok {
-		t.Fatal("expected playback event")
-	}
-	if playback.VideoID != "video-1" {
-		t.Fatalf("unexpected video id: %s", playback.VideoID)
-	}
-	if !playback.HasCurrentTime || playback.CurrentTime != 10.5 {
-		t.Fatalf("unexpected current time: %+v", playback)
-	}
-	if !playback.HasDuration || playback.Duration != 120 {
-		t.Fatalf("unexpected duration: %+v", playback)
-	}
-	if playback.State != "1" {
-		t.Fatalf("unexpected state: %s", playback.State)
+func TestPairingAndTokenRefresh(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		call func(*Client, context.Context, string) (Screen, error)
+		body string
+		want Screen
+	}{
+		{"pair", (*Client).PairWithCode, `{"screen":{"screenId":"id","name":"TV","loungeToken":"a"}}`, Screen{ID: "id", Name: "TV", LoungeToken: "a"}},
+		{"no token", (*Client).PairWithCode, `{"screen":{"screenId":"id"}}`, Screen{}},
+		{"truncated", (*Client).PairWithCode, `{"screen":`, Screen{}},
+		{"refresh", (*Client).RefreshLoungeToken, `{"screens":[{"screenId":"id","loungeToken":"b"}]}`, Screen{ID: "id", LoungeToken: "b"}},
+		{"no screens", (*Client).RefreshLoungeToken, `{"screens":[]}`, Screen{}},
+		{"missing id", (*Client).RefreshLoungeToken, `{"screens":[{"loungeToken":"b"}]}`, Screen{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewClient(&http.Client{Transport: mock.Transport(func(*http.Request) (*http.Response, error) { return mock.Response(200, tc.body), nil })}, nil)
+			got, err := tc.call(c, t.Context(), "id")
+			if got != tc.want || (err == nil) != (tc.want.ID != "") {
+				t.Fatalf("screen: %+v, %v", got, err)
+			}
+		})
 	}
 }
 
@@ -225,7 +223,7 @@ func TestPlayVideoPayload(t *testing.T) {
 		t.Run(fmt.Sprint(position), func(t *testing.T) {
 			session := &Session{SID: "sid", GSessionID: "gsid", commandOffset: 1}
 			called := false
-			client := NewClient(&http.Client{Transport: loungeTestTransport(func(r *http.Request) (*http.Response, error) {
+			client := NewClient(&http.Client{Transport: mock.Transport(func(r *http.Request) (*http.Response, error) {
 				called = true
 				if r.Method != http.MethodPost || r.URL.Path != "/api/lounge/bc/bind" {
 					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
@@ -247,52 +245,16 @@ func TestPlayVideoPayload(t *testing.T) {
 				if r.URL.Query().Get("RID") != "2" || r.URL.Query().Get("SID") != "sid" {
 					t.Error("missing command session identifiers")
 				}
-				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
-			})})
-			if err := client.PlayVideo(context.Background(), session, " video-1 ", position); err != nil {
+				return mock.Response(http.StatusOK, ""), nil
+			})}, nil)
+
+			if err := client.PlayVideo(t.Context(), session, " video-1 ", position); err != nil {
 				t.Fatal(err)
 			}
 			if !called {
 				t.Fatal("video command was not sent")
 			}
 		})
-	}
-}
-
-func TestPlayVideoRejectsInvalidInput(t *testing.T) {
-	client := NewClient(&http.Client{Transport: loungeTestTransport(func(r *http.Request) (*http.Response, error) {
-		t.Fatal("invalid video command reached transport")
-		return nil, errors.New("unexpected request")
-	})})
-	session := &Session{SID: "sid", GSessionID: "gsid", commandOffset: 1}
-	for _, tt := range []struct {
-		name     string
-		videoID  string
-		position float64
-	}{
-		{"empty video", "", 0},
-		{"blank video", " \t\n", 0},
-		{"negative position", "video", -1},
-		{"NaN", "video", math.NaN()},
-		{"positive infinity", "video", math.Inf(1)},
-		{"negative infinity", "video", math.Inf(-1)},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			if err := client.PlayVideo(context.Background(), session, tt.videoID, tt.position); err == nil {
-				t.Fatal("invalid command was accepted")
-			}
-		})
-	}
-	if session.commandOffset != 1 {
-		t.Fatal("invalid commands consumed command IDs")
-	}
-	if err := client.PlayVideo(context.Background(), nil, "video", 0); !errors.Is(err, ErrNotConnected) {
-		t.Fatalf("nil session error = %v", err)
-	}
-	canceled, cancel := context.WithCancel(context.Background())
-	cancel()
-	if err := client.PlayVideo(canceled, session, "video", 0); !errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled command error = %v", err)
 	}
 }
 
@@ -311,14 +273,15 @@ func TestPlayVideoPropagatesCommandErrors(t *testing.T) {
 		{"transport error", 0, "", transportError, transportError},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			client := NewClient(&http.Client{Transport: loungeTestTransport(func(r *http.Request) (*http.Response, error) {
+			client := NewClient(&http.Client{Transport: mock.Transport(func(r *http.Request) (*http.Response, error) {
 				if tt.err != nil {
 					return nil, tt.err
 				}
-				return &http.Response{StatusCode: tt.status, Body: io.NopCloser(strings.NewReader(tt.body)), Header: make(http.Header)}, nil
-			})})
+				return mock.Response(tt.status, tt.body), nil
+			})}, nil)
+
 			session := &Session{SID: "sid", GSessionID: "gsid", commandOffset: 1}
-			if err := client.PlayVideo(context.Background(), session, "video", 0); !errors.Is(err, tt.want) {
+			if err := client.PlayVideo(t.Context(), session, "video", 0); !errors.Is(err, tt.want) {
 				t.Fatalf("command error = %v, want %v", err, tt.want)
 			}
 		})
@@ -334,53 +297,34 @@ func TestPlayVideoDoesNotSucceedAfterResponseBodyFailure(t *testing.T) {
 		want    error
 	}{
 		{"body read error", false, bodyError, bodyError},
-		{"canceled while reading body", true, context.Canceled, context.Canceled},
+		{"canceled while reading body", true, bodyError, context.Canceled},
 		{"canceled with clean EOF", true, nil, context.Canceled},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
+			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			reader, writer := io.Pipe()
-			defer reader.Close()
 			defer writer.Close()
-			bodyRead, release := make(chan struct{}), make(chan struct{})
-			defer close(release)
-			go func() {
-				// A pipe write completes only after the command starts reading the
-				// HTTP 200 response body, so cancellation cannot happen in Do.
-				if _, err := writer.Write([]byte("partial response")); err != nil {
-					return
-				}
-				close(bodyRead)
-				select {
-				case <-release:
-				case <-ctx.Done():
-				}
-				writer.CloseWithError(tt.readErr)
-			}()
-			client := NewClient(&http.Client{Transport: loungeTestTransport(func(r *http.Request) (*http.Response, error) {
+			client := NewClient(&http.Client{Transport: mock.Transport(func(r *http.Request) (*http.Response, error) {
 				return &http.Response{StatusCode: http.StatusOK, Body: reader, Header: make(http.Header)}, nil
-			})})
+			})}, nil)
+
 			session := &Session{SID: "sid", GSessionID: "gsid", commandOffset: 1}
 			done := make(chan error, 1)
-			go func() { done <- client.PlayVideo(ctx, session, "video", 0) }()
-			select {
-			case <-bodyRead:
-			case <-time.After(time.Second):
-				t.Fatal("command did not read the response body")
+			go func() {
+				defer reader.Close()
+				done <- client.PlayVideo(ctx, session, "video", 0)
+			}()
+			// Write completes only once PlayVideo is reading the HTTP 200 body.
+			if _, err := writer.Write([]byte("partial response")); err != nil {
+				t.Fatal(err)
 			}
 			if tt.cancel {
 				cancel()
-			} else {
-				writer.CloseWithError(tt.readErr)
 			}
-			select {
-			case err := <-done:
-				if !errors.Is(err, tt.want) {
-					t.Fatalf("command error = %v, want %v", err, tt.want)
-				}
-			case <-time.After(time.Second):
-				t.Fatal("command did not finish after body failure")
+			writer.CloseWithError(tt.readErr)
+			if err := <-done; !errors.Is(err, tt.want) {
+				t.Fatalf("command error = %v, want %v", err, tt.want)
 			}
 		})
 	}

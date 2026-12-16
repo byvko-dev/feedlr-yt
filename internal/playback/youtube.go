@@ -14,7 +14,7 @@ import (
 )
 
 func (s *Service) extract(ctx context.Context, id string) (*resolved, error) {
-	data, err := core.Player(ctx, id, s.coreBaseURL)
+	data, err := s.core.Player(ctx, id, s.coreBaseURL)
 	if err != nil {
 		var failure *core.Error
 		if errors.As(err, &failure) && failure.Code == "invalid_response" {

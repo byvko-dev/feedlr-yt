@@ -6,7 +6,9 @@ import (
 
 	"github.com/cufee/feedlr-yt/internal/api/sponsorblock"
 	shared "github.com/cufee/feedlr-yt/internal/content"
+	"github.com/cufee/feedlr-yt/internal/database/models"
 	"github.com/cufee/feedlr-yt/internal/types"
+	"github.com/cufee/feedlr-yt/internal/watchstate"
 )
 
 type Problem struct {
@@ -164,7 +166,12 @@ func mediaDTO(p types.VideoProps) MediaItem {
 		n := p.Duration
 		duration = &n
 	}
-	m := MediaItem{ID: p.ID, Kind: kind, Type: string(p.Type), Title: p.Title, Description: p.Description, Channel: channelDTO(p.Channel, false), ArtworkURL: fmt.Sprintf("/thumb/video/%s/sddefault", p.ID), PublishedAt: stamp(p.PublishedAt), DurationSeconds: duration, ProgressSeconds: p.Progress, Hidden: p.Hidden, InWatchLater: p.InWatchLater, Completed: types.IsCompleted(p.Progress, p.Duration), StreamURL: p.StreamURL}
+	m := MediaItem{
+		ID: p.ID, Kind: kind, Type: string(p.Type), Title: p.Title, Description: p.Description,
+		Channel: channelDTO(p.Channel, false), ArtworkURL: fmt.Sprintf("/thumb/video/%s/sddefault", p.ID),
+		PublishedAt: stamp(p.PublishedAt), DurationSeconds: duration, ProgressSeconds: p.Progress,
+		Hidden: p.Hidden, InWatchLater: p.InWatchLater, Completed: watchstate.IsCompleted(p.Progress, p.Duration), StreamURL: p.StreamURL,
+	}
 	if p.IsPodcast() {
 		m.ArtworkURL = m.Channel.ArtworkURL
 		m.DescriptionHTML = shared.SanitizePodcastHTML(p.Description)
@@ -178,14 +185,14 @@ func mediaDTOs(items []types.VideoProps) []MediaItem {
 	}
 	return out
 }
-func playlistDTO(p types.PlaylistProps) Playlist {
+func playlistDTO(p models.PlaylistSummary) Playlist {
 	thumb := ""
 	if p.ThumbnailVideoID != "" {
 		thumb = "/thumb/video/" + p.ThumbnailVideoID + "/sddefault"
 	}
 	return Playlist{ID: p.ID, Name: p.Name, Description: p.Description, Slug: p.Slug, VideoCount: p.VideoCount, ProgressPercent: p.Progress, ThumbnailURL: thumb, YouTubePlaylistID: p.YouTubePlaylistID, UpdatedAt: stamp(p.UpdatedAt)}
 }
-func playlistDTOs(items []types.PlaylistProps) []Playlist {
+func playlistDTOs(items []models.PlaylistSummary) []Playlist {
 	out := make([]Playlist, 0, len(items))
 	for _, p := range items {
 		out = append(out, playlistDTO(p))

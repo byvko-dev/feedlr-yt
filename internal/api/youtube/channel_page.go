@@ -5,13 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/http"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/PuerkitoBio/goquery"
-	"github.com/cufee/feedlr-yt/internal/metrics"
 )
 
 var channelIDPattern = regexp.MustCompile(`^UC[A-Za-z0-9_-]{22}$`)
@@ -28,34 +26,16 @@ func ChannelUploadsPlaylistID(channelID string) (string, error) {
 }
 
 // GetChannelPage fetches public channel metadata without credentials or Data API quota.
-func (c *client) GetChannelPage(ctx context.Context, channelID string) (channel *Channel, err error) {
-	defer func() { metrics.ObserveYouTubeAPICall("web", "get_channel_page", err) }()
+func (c *Client) GetChannelPage(ctx context.Context, channelID string) (channel *Channel, err error) {
+	defer func() { c.recorder.ObserveYouTubeAPICall("web", "get_channel_page", err) }()
 	if !channelIDPattern.MatchString(channelID) {
 		return nil, fmt.Errorf("invalid YouTube channel ID")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.youtube.com/channel/"+channelID+"?hl=en", nil)
+	page, err := c.publicPage(ctx, "channel", channelURL(channelID)+"?hl=en", 10*time.Second)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0")
-	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
-	res, err := c.httpClientWithTimeout(10 * time.Second).Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("channel page returned HTTP %d", res.StatusCode)
-	}
-	const maxPageBytes = 8 << 20
-	body, err := io.ReadAll(io.LimitReader(res.Body, maxPageBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(body) > maxPageBytes {
-		return nil, fmt.Errorf("channel page exceeds size limit")
-	}
-	return parseChannelPage(strings.NewReader(string(body)), channelID)
+	return parseChannelPage(page, channelID)
 }
 
 func parseChannelPage(page io.Reader, channelID string) (*Channel, error) {
@@ -100,7 +80,7 @@ func parseChannelPage(page io.Reader, channelID string) (*Channel, error) {
 		}
 		result = &Channel{
 			ID: metadata.ID, Title: metadata.Title, Description: metadata.Description,
-			Thumbnail: thumbnail, URL: "https://www.youtube.com/channel/" + channelID,
+			Thumbnail: thumbnail, URL: channelURL(channelID),
 		}
 		return false
 	})

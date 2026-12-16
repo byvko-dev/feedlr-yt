@@ -1,261 +1,153 @@
 package database
 
 import (
-	"context"
-	"database/sql"
-	"errors"
-	"sync"
 	"testing"
 
+	"github.com/aarondl/null/v9"
 	"github.com/cufee/feedlr-yt/internal/database/models"
+	"github.com/matryer/is"
 )
 
 func TestDesiredMembershipIsAtomicAcrossConnectionsAndDoesNotEvictOnRepeat(t *testing.T) {
+	is, ctx := is.New(t), t.Context()
 	clients := podcastProcessingFixture(t, 3)
-	ctx := context.Background()
-	if _, err := clients[0].CreateUser(ctx, "viewer", "viewer"); err != nil {
-		t.Fatal(err)
+	c := clients[0]
+	_, err := c.CreateUser(ctx, "viewer", "viewer")
+	is.NoErr(err)
+	pl := NewWatchLaterPlaylist("viewer")
+	pl.MaxSize = null.Int64From(2)
+	is.NoErr(c.CreatePlaylist(ctx, pl))
+	is.NoErr(c.UpdatePlaylist(ctx, &models.Playlist{ID: pl.ID, Name: "Later"}))
+	renamed, err := c.GetPlaylistBySlug(ctx, "viewer", "watch-later")
+	is.NoErr(err)
+	is.True(renamed.Name == "Later" && renamed.System && renamed.TTLDays == null.Int64From(30))
+	_, err = c.SetWatchLaterMembership(ctx, "viewer", "episode-0", true)
+	is.NoErr(err)
+	_, err = c.conn.Exec(ctx, `UPDATE playlist_items SET created_at = now() - interval '1 day'`)
+	is.NoErr(err)
+
+	// Race on an absent item first, then repeat at capacity.
+	for range 2 {
+		changes := concurrently(t, 2, func(i int) ([]string, error) {
+			return clients[i].SetWatchLaterMembership(ctx, "viewer", "episode-1", true)
+		})
+		is.Equal(changes, [][]string{{"episode-1"}, {"episode-1"}})
 	}
-	if _, err := clients[0].SetWatchLaterMembership(ctx, "viewer", "episode-0", true); err != nil {
-		t.Fatal(err)
-	}
-	p, err := clients[0].GetPlaylistBySlug(ctx, "viewer", "watch-later")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = clients[0].db.ExecContext(ctx, "UPDATE playlists SET max_size=2 WHERE id=$1", p.ID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = clients[0].SetWatchLaterMembership(ctx, "viewer", "episode-1", true); err != nil {
-		t.Fatal(err)
-	}
-	var wg sync.WaitGroup
-	errs := make(chan error, 24)
-	for n := range 24 {
-		wg.Add(1)
-		go func(n int) {
-			defer wg.Done()
-			_, err := clients[n%2].SetWatchLaterMembership(ctx, "viewer", "episode-1", true)
-			errs <- err
-		}(n)
-	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	if count, err := clients[0].GetPlaylistItemCount(ctx, p.ID); err != nil || count != 2 {
-		t.Fatalf("repeated desired state evicted another item: count=%d err=%v", count, err)
-	}
-	affected, err := clients[0].SetWatchLaterMembership(ctx, "viewer", "episode-2", true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(affected) != 2 || affected[0] != "episode-2" {
-		t.Fatalf("capacity eviction missing from response: %v", affected)
-	}
-	if count, err := clients[0].GetPlaylistItemCount(ctx, p.ID); err != nil || count != 2 {
-		t.Fatalf("capacity exceeded: %d %v", count, err)
-	}
-	if _, err := clients[0].SetPlaylistMembership(ctx, "other", p.ID, "episode-2", false); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("ownership not enforced: %v", err)
-	}
-	if _, err := clients[0].SetPlaylistMembership(ctx, "viewer", p.ID, "episode-2", false); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("system playlist not protected: %v", err)
-	}
+	affected, err := c.SetWatchLaterMembership(ctx, "viewer", "episode-2", true)
+	is.NoErr(err)
+	is.Equal(affected, []string{"episode-2", "episode-0"})
+	_, err = c.SetPlaylistMembership(ctx, "viewer", pl.ID, "episode-2", false)
+	is.True(IsErrNotFound(err)) // system playlist
+	items, err := c.GetPlaylistItems(ctx, pl.ID)
+	is.NoErr(err)
+	is.Equal(len(items), 2)
+	is.Equal(items[0].VideoID, "episode-1")
+	is.Equal(items[1].VideoID, "episode-2")
+	_, err = c.SetWatchLaterMembership(ctx, "viewer", "episode-2", false)
+	is.NoErr(err)
+	remaining, err := clients[1].GetPlaylistVideoIDs(ctx, pl.ID)
+	is.NoErr(err)
+	is.Equal(remaining, []string{"episode-1"})
 }
 
 func TestPatchViewPreservesConcurrentVisibilityAndRemovesCompletedWatchLater(t *testing.T) {
+	is, ctx := is.New(t), t.Context()
 	clients := podcastProcessingFixture(t, 1)
-	ctx := context.Background()
-	if _, err := clients[0].CreateUser(ctx, "viewer", "viewer"); err != nil {
-		t.Fatal(err)
+	c := clients[0]
+	_, err := c.conn.Exec(ctx, "UPDATE videos SET duration=3600 WHERE id='episode-0'")
+	is.NoErr(err)
+	for _, user := range []string{"viewer", "other"} {
+		_, err := c.CreateUser(ctx, user, user)
+		is.NoErr(err)
+		_, err = c.SetWatchLaterMembership(ctx, user, "episode-0", true)
+		is.NoErr(err)
 	}
-	if _, err := clients[0].db.ExecContext(ctx, "UPDATE videos SET duration=3600 WHERE id='episode-0'"); err != nil {
-		t.Fatal(err)
+	patches := []ViewStatePatch{{Hidden: new(true)}, {Progress: new(42)}}
+	concurrently(t, 2, func(i int) (ViewState, error) {
+		return clients[i].PatchViewState(ctx, "viewer", "episode-0", patches[i])
+	})
+	views, err := c.GetUserViews(ctx, "viewer", "episode-0")
+	is.NoErr(err)
+	is.Equal(len(views), 1)
+	is.Equal(views[0].Hidden, null.BoolFrom(true))
+	is.Equal(views[0].Progress, int64(42))
+	checkSaved := func(user string, count int) {
+		pl, err := c.GetPlaylistBySlug(ctx, user, "watch-later")
+		is.NoErr(err)
+		ids, err := c.GetPlaylistVideoIDs(ctx, pl.ID)
+		is.NoErr(err)
+		is.Equal(len(ids), count)
 	}
-	hidden := true
-	if _, err := clients[0].PatchViewState(ctx, "viewer", "episode-0", ViewStatePatch{Hidden: &hidden}); err != nil {
-		t.Fatal(err)
-	}
-	var wg sync.WaitGroup
-	errs := make(chan error, 12)
-	for n := range 12 {
-		wg.Add(1)
-		go func(n int) {
-			defer wg.Done()
-			position := 10 + n
-			state, err := clients[n%2].PatchViewState(ctx, "viewer", "episode-0", ViewStatePatch{Progress: &position})
-			if err == nil && !state.Hidden {
-				err = errors.New("progress unhid item")
-			}
-			errs <- err
-		}(n)
-	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := clients[0].SetWatchLaterMembership(ctx, "viewer", "episode-0", true); err != nil {
-		t.Fatal(err)
-	}
-	position := 3300
-	state, err := clients[0].PatchViewState(ctx, "viewer", "episode-0", ViewStatePatch{Progress: &position})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !state.Hidden || state.Progress != 3300 {
-		t.Fatalf("wrong canonical state: %+v", state)
-	}
-	p, err := clients[0].GetPlaylistBySlug(ctx, "viewer", "watch-later")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if present, err := clients[0].IsVideoInPlaylist(ctx, p.ID, "episode-0"); err != nil || present {
-		t.Fatalf("completed item still pinned: %v %v", present, err)
-	}
+	checkSaved("viewer", 1)
+	state, err := clients[1].PatchViewState(ctx, "viewer", "episode-0", ViewStatePatch{Progress: new(3300)})
+	is.NoErr(err)
+	is.Equal(state, ViewState{Progress: 3300, Hidden: true})
+	checkSaved("viewer", 0)
+	checkSaved("other", 1)
 }
 
 func TestSettingsPatchPreservesUnrelatedAndConcurrentFields(t *testing.T) {
-	clients := podcastProcessingFixture(t, 0)
-	ctx := context.Background()
-	if _, err := clients[0].CreateUser(ctx, "viewer", "viewer"); err != nil {
-		t.Fatal(err)
+	is, ctx := is.New(t), t.Context()
+	clients := newTestClients(t, 2)
+	_, err := clients[0].CreateUser(ctx, "viewer", "viewer")
+	is.NoErr(err)
+	defaults := []byte(`{
+		"PlayerVolume":100, "FuturePreference":"preserved",
+		"SponsorBlock":{"SponsorBlockEnabled":true,"SelectedSponsorBlockCategories":["sponsor"],"FutureID":9007199254740993},
+		"PodcastSegments":{"Enabled":null,"SelectedCategories":["intro"],"FutureField":null}
+	}`)
+	initial := concurrently(t, 2, func(i int) (*models.Setting, error) {
+		return clients[i].GetOrCreateUserSettings(ctx, "viewer", defaults)
+	})
+	is.Equal(initial[0].ID, initial[1].ID)
+	patches := []SettingsPatch{
+		{Volume: new(0), SponsorEnabled: new(false), TogglePodcastEnabled: true},
+		{SponsorCategories: &[]string{"selfpromo"}, PodcastCategories: &[]string{}},
 	}
-	if _, err := clients[0].db.ExecContext(ctx, `INSERT INTO settings(id,user_id,data,created_at,updated_at) VALUES ('preferences','viewer',$1,now(),now())`, []byte(`{"PlayerVolume":100,"SponsorBlock":{"SponsorBlockEnabled":true,"SelectedSponsorBlockCategories":["sponsor"]},"PodcastSegments":{"Enabled":true,"SelectedCategories":["intro"]},"FuturePreference":"preserved"}`)); err != nil {
-		t.Fatal(err)
-	}
-	volume := 0
-	categories := []string{"selfpromo"}
-	var wg sync.WaitGroup
-	errs := make(chan error, 2)
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		errs <- clients[0].PatchUserSettings(ctx, "viewer", SettingsPatch{Volume: &volume})
-	}()
-	go func() {
-		defer wg.Done()
-		errs <- clients[1].PatchUserSettings(ctx, "viewer", SettingsPatch{SponsorCategories: &categories})
-	}()
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	var gotVolume int
-	var category, future string
-	if err := clients[0].db.QueryRowContext(ctx, `SELECT (j->>'PlayerVolume')::int, j#>>'{SponsorBlock,SelectedSponsorBlockCategories,0}', j->>'FuturePreference' FROM (SELECT convert_from(data, 'UTF8')::jsonb AS j FROM settings WHERE user_id='viewer') s`).Scan(&gotVolume, &category, &future); err != nil {
-		t.Fatal(err)
-	}
-	if gotVolume != 0 || category != "selfpromo" || future != "preserved" {
-		t.Fatalf("lost partial update: %d %s %s", gotVolume, category, future)
-	}
-}
-
-func TestConcurrentSettingsInitializationKeepsCanonicalRecordAndEdits(t *testing.T) {
-	clients := podcastProcessingFixture(t, 0)
-	ctx := context.Background()
-	if _, err := clients[0].CreateUser(ctx, "viewer", "viewer"); err != nil {
-		t.Fatal(err)
-	}
-	defaults := []byte(`{"PlayerVolume":100}`)
-	var wg sync.WaitGroup
-	ids := make(chan string, 16)
-	errs := make(chan error, 16)
-	for n := range 16 {
-		wg.Add(1)
-		go func(n int) {
-			defer wg.Done()
-			record, err := clients[n%2].GetOrCreateUserSettings(ctx, "viewer", defaults)
-			if err != nil {
-				errs <- err
-				return
-			}
-			ids <- record.ID
-		}(n)
-	}
-	wg.Wait()
-	close(ids)
-	close(errs)
-	for err := range errs {
-		t.Fatal(err)
-	}
-	canonical := ""
-	for id := range ids {
-		if canonical == "" {
-			canonical = id
-		}
-		if id != canonical {
-			t.Fatal("settings initialization created multiple records")
-		}
-	}
-	volume := 0
-	if err := clients[0].PatchUserSettings(ctx, "viewer", SettingsPatch{Volume: &volume}); err != nil {
-		t.Fatal(err)
-	}
-	record, err := clients[1].GetOrCreateUserSettings(ctx, "viewer", defaults)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(record.Data) != `{"PlayerVolume":0}` {
-		t.Fatalf("initialization overwrote existing preference: %s", record.Data)
+	concurrently(t, 2, func(i int) (struct{}, error) {
+		return struct{}{}, clients[i].PatchUserSettings(ctx, "viewer", patches[i])
+	})
+	got, err := clients[0].GetOrCreateUserSettings(ctx, "viewer", defaults)
+	is.NoErr(err)
+	is.Equal(got.ID, initial[0].ID)
+	is.True(got.CreatedAt.Equal(initial[0].CreatedAt) && got.UpdatedAt.Equal(initial[0].UpdatedAt))
+	const want = `{
+		"PlayerVolume":0, "FuturePreference":"preserved",
+		"SponsorBlock":{"SponsorBlockEnabled":false,"SelectedSponsorBlockCategories":["selfpromo"],"FutureID":9007199254740993},
+		"PodcastSegments":{"Enabled":false,"SelectedCategories":[],"FutureField":null}
+	}`
+	var matches bool
+	is.NoErr(clients[0].conn.SelectOneInto(ctx, &matches, `SELECT ?::jsonb = ?::jsonb`, string(got.Data), want))
+	if !matches {
+		t.Fatalf("got settings %s, want %s", got.Data, want)
 	}
 }
 
 func TestConcurrentPlaylistMovesKeepEveryPositionUnique(t *testing.T) {
-	clients := podcastProcessingFixture(t, 4)
-	ctx := context.Background()
-	if _, err := clients[0].CreateUser(ctx, "viewer", "viewer"); err != nil {
-		t.Fatal(err)
-	}
-	pl := &models.Playlist{UserID: "viewer", Slug: "queue", Name: "Queue"}
-	if err := clients[0].CreatePlaylist(ctx, pl); err != nil {
-		t.Fatal(err)
-	}
-	for _, id := range []string{"episode-0", "episode-1", "episode-2", "episode-3"} {
-		if _, err := clients[0].SetPlaylistMembership(ctx, "viewer", pl.ID, id, true); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var wg sync.WaitGroup
-	errs := make(chan error, 40)
-	for n := range 40 {
-		wg.Add(1)
-		go func(n int) {
-			defer wg.Done()
-			direction := "up"
-			if n%2 == 0 {
-				direction = "down"
-			}
-			id := []string{"episode-0", "episode-1", "episode-2", "episode-3"}[n%4]
-			errs <- clients[n%2].SwapPlaylistItemPositions(ctx, pl.ID, id, direction)
-		}(n)
-	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	items, err := clients[0].GetPlaylistItems(ctx, pl.ID, PlaylistItem.OrderByPosition())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(items) != 4 {
-		t.Fatalf("move changed item count: %d", len(items))
-	}
-	for position, item := range items {
-		if item.Position != int64(position) {
-			t.Fatalf("concurrent moves produced duplicate/missing positions: %+v", items)
+	is, ctx := is.New(t), t.Context()
+	clients := podcastProcessingFixture(t, 3)
+	c := clients[0]
+	_, err := c.CreateUser(ctx, "viewer", "viewer")
+	is.NoErr(err)
+	pl := &models.Playlist{UserID: "viewer", Slug: "queue"}
+	is.NoErr(c.CreatePlaylist(ctx, pl))
+	ids := []string{"episode-0", "episode-1", "episode-2"}
+	_, err = c.AppendImportedPlaylistItems(ctx, pl, ids, true)
+	is.NoErr(err)
+	// Two moves of the same item must both take effect in either serialization.
+	for _, move := range []struct {
+		direction string
+		want      []string
+	}{{"down", []string{ids[1], ids[2], ids[0]}}, {"up", ids}} {
+		concurrently(t, 2, func(i int) (struct{}, error) {
+			return struct{}{}, clients[i].SwapPlaylistItemPositions(ctx, pl.ID, ids[0], move.direction)
+		})
+		items, err := c.GetPlaylistItems(ctx, pl.ID)
+		is.NoErr(err)
+		is.Equal(len(items), len(ids))
+		for i, item := range items {
+			is.Equal(item.VideoID, move.want[i])
+			is.Equal(item.Position, int64(i))
 		}
 	}
 }

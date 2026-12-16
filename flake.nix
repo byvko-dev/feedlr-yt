@@ -31,7 +31,7 @@
             air
             # Task runner
             go-task
-            # Database migrations (task migrate / task migrate-apply)
+            # Shared SQL files for the Atlas init container (task migrate-new / migrate-hash)
             atlas
             # Inspecting the SQLite database by hand
             sqlite-interactive

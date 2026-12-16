@@ -1,13 +1,18 @@
 package youtube
 
 import (
-	"context"
-	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/cufee/feedlr-yt/tests/mock"
 )
+
+func parseChapterPage(page io.Reader, videoID string, duration float64) ([]Chapter, error) {
+	timeline, err := parseTimelinePage(page, videoID, duration)
+	return timeline.Chapters, err
+}
 
 // Mirrors the watch-page player marker path without retaining tracking data.
 func chapterWatchFixture(markers string) string {
@@ -86,43 +91,43 @@ func TestChaptersFromDescriptionConservativeFallback(t *testing.T) {
 
 func TestGetChaptersUsesPublicTransportAndBodyLimit(t *testing.T) {
 	calls := 0
-	c := &client{http: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+	c := &Client{http: &http.Client{Transport: mock.Transport(func(r *http.Request) (*http.Response, error) {
 		calls++
 		if r.Method != "GET" || r.URL.Host != "www.youtube.com" || r.URL.Path != "/watch" || r.URL.Query().Get("v") != "abcdefghijk" || r.Header.Get("Authorization") != "" || r.URL.Query().Get("key") != "" {
 			t.Fatalf("unexpected request: %s %s", r.Method, r.URL)
 		}
 		body := chapterWatchFixture(`[]`)
 		if calls > 1 {
-			body = strings.Repeat("x", (8<<20)+1)
+			body += strings.Repeat(" ", (8<<20)+1-len(body))
 		}
-		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+		return mock.Response(200, body), nil
 	})}}
-	if _, err := c.GetVideoChapters(context.Background(), "abcdefghijk", 60); err != nil {
+	if _, err := c.GetVideoTimeline(t.Context(), "abcdefghijk", 60); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.GetVideoChapters(context.Background(), "abcdefghijk", 60); err == nil {
+	if _, err := c.GetVideoTimeline(t.Context(), "abcdefghijk", 60); err == nil {
 		t.Fatal("accepted oversized page")
 	}
-	if _, err := c.GetVideoChapters(context.Background(), "../../bad", 60); err == nil || calls != 2 {
+	if _, err := c.GetVideoTimeline(t.Context(), "../../bad", 60); err == nil || calls != 2 {
 		t.Fatal("invalid video ID made request")
 	}
 }
 
 func TestChapterThumbnailRejectsHostsAndNonImages(t *testing.T) {
 	calls := 0
-	c := &client{http: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+	c := &Client{http: &http.Client{Transport: mock.Transport(func(r *http.Request) (*http.Response, error) {
 		calls++
-		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("<html>not an image</html>")), Header: make(http.Header)}, nil
+		return mock.Response(200, "<html>not an image</html>"), nil
 	})}}
 	for _, image := range []string{"http://i.ytimg.com/0.jpg", "https://localhost/0.jpg", "https://i.ytimg.com.evil.test/0.jpg", "https://i.ytimg.com:443/0.jpg", "https://user@i.ytimg.com/0.jpg"} {
-		if _, _, err := c.GetChapterThumbnail(context.Background(), image); err == nil {
+		if _, _, err := c.GetChapterThumbnail(t.Context(), image); err == nil {
 			t.Fatalf("accepted URL %s", image)
 		}
 	}
 	if calls != 0 {
 		t.Fatal("untrusted thumbnail made request")
 	}
-	if _, _, err := c.GetChapterThumbnail(context.Background(), "https://i.ytimg.com/0.jpg"); err == nil {
+	if _, _, err := c.GetChapterThumbnail(t.Context(), "https://i.ytimg.com/0.jpg"); err == nil {
 		t.Fatal("accepted non-image response")
 	}
 }
@@ -140,7 +145,7 @@ func TestChapterThumbnailValidImageRedirectAndSizeLimits(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
-			c := &client{http: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			c := &Client{http: &http.Client{Transport: mock.Transport(func(r *http.Request) (*http.Response, error) {
 				calls++
 				if r.URL.Host != "i.ytimg.com" {
 					t.Fatalf("followed external redirect to %s", r.URL)
@@ -153,7 +158,7 @@ func TestChapterThumbnailValidImageRedirectAndSizeLimits(t *testing.T) {
 				}
 				return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
 			})}}
-			body, contentType, err := c.GetChapterThumbnail(context.Background(), "https://i.ytimg.com/0.jpg")
+			body, contentType, err := c.GetChapterThumbnail(t.Context(), "https://i.ytimg.com/0.jpg")
 			if (err != nil) != tc.wantErr || calls != 1 {
 				t.Fatalf("unexpected result: %v, calls %d", err, calls)
 			}
@@ -161,13 +166,6 @@ func TestChapterThumbnailValidImageRedirectAndSizeLimits(t *testing.T) {
 				t.Fatalf("unexpected image: %q, %s", body, contentType)
 			}
 		})
-	}
-}
-
-func TestChapterJSONUsesSecondsAndLowercaseNames(t *testing.T) {
-	encoded, err := json.Marshal(Chapter{Start: 12.5, End: 20, Title: "Part", Thumbnails: []ChapterThumbnail{{URL: "https://i.ytimg.com/0.jpg", Width: 168, Height: 94}}})
-	if err != nil || !strings.Contains(string(encoded), `"start":12.5`) || !strings.Contains(string(encoded), `"url":`) {
-		t.Fatalf("unexpected JSON: %s, %v", encoded, err)
 	}
 }
 

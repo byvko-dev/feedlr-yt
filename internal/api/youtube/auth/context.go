@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-
 	"fmt"
 	"io"
 	"math/rand"
@@ -12,22 +11,24 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cufee/feedlr-yt/internal/metrics"
 	"github.com/pkg/errors"
 )
 
 func (c *Client) GetContext(ctx context.Context) (*WebPlayerRequestContext, error) {
-	if c.context != nil {
-		metrics.ObserveYouTubeOAuthCall("get_web_player_context_cache", nil)
-		return c.context, nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	context, err := c.newWebPlayerRequestContext(ctx)
-	metrics.ObserveYouTubeOAuthCall("get_web_player_context", err)
+	if cached := c.webContext.Load(); cached != nil {
+		c.recorder.ObserveYouTubeOAuthCall("get_web_player_context_cache", nil)
+		return cached, nil
+	}
+	webContext, err := c.newWebPlayerRequestContext(ctx)
+	c.recorder.ObserveYouTubeOAuthCall("get_web_player_context", err)
 	if err != nil {
 		return nil, err
 	}
-	c.context = context
-	return c.context, nil
+	c.webContext.CompareAndSwap(nil, webContext)
+	return c.webContext.Load(), nil
 }
 
 func (c *Client) newWebPlayerRequestContext(ctx context.Context) (*WebPlayerRequestContext, error) {
@@ -50,7 +51,7 @@ func (c *Client) newWebPlayerRequestContext(ctx context.Context) (*WebPlayerRequ
 		strings.ReplaceAll(tz, "/", "."), context.VisitorID, 100+rand.Intn(900)))
 
 	res, err := c.http.Do(req)
-	metrics.ObserveYouTubeOAuthCall("fetch_sw_js_data", err)
+	c.recorder.ObserveYouTubeOAuthCall("fetch_sw_js_data", err)
 	if err != nil {
 		return nil, err
 	}
@@ -60,7 +61,7 @@ func (c *Client) newWebPlayerRequestContext(ctx context.Context) (*WebPlayerRequ
 		return nil, errors.New("bad status code returned from /sw.js_data")
 	}
 
-	body, err := io.ReadAll(res.Body)
+	body, err := io.ReadAll(io.LimitReader(res.Body, 8<<20))
 	if err != nil {
 		return nil, err
 	}
@@ -71,7 +72,7 @@ func (c *Client) newWebPlayerRequestContext(ctx context.Context) (*WebPlayerRequ
 
 	var bodyData [][]any
 	err = json.Unmarshal([]byte(cleanBody), &bodyData)
-	metrics.ObserveYouTubeOAuthCall("decode_sw_js_data", err)
+	c.recorder.ObserveYouTubeOAuthCall("decode_sw_js_data", err)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to parse /sw.js_data body")
 	}
@@ -97,7 +98,7 @@ func (c *Client) newWebPlayerRequestContext(ctx context.Context) (*WebPlayerRequ
 	}
 
 	deviceInfo, ok := deviceInfoSlice[0].([]any)
-	if !ok || len(deviceInfoSlice) < 1 {
+	if !ok || len(deviceInfo) <= 16 {
 		return nil, errors.New("invalid deviceInfo received from /sw.js_data")
 	}
 
@@ -110,16 +111,16 @@ func (c *Client) newWebPlayerRequestContext(ctx context.Context) (*WebPlayerRequ
 		"utcOffsetMinutes": int64(-tzOffset / 60),
 	}
 
-	configInfo, ok := deviceInfo[61].([]any)
-	if ok && len(configInfo) > 0 {
-		clientOverwrites["configInfo"] = map[string]any{
-			"appInstallData": configInfo[len(configInfo)-1],
+	if len(deviceInfo) > 61 {
+		if configInfo, ok := deviceInfo[61].([]any); ok && len(configInfo) > 0 {
+			clientOverwrites["configInfo"] = map[string]any{
+				"appInstallData": configInfo[len(configInfo)-1],
+			}
 		}
 	}
 
 	context.data = newWebPlayerClient(clientOverwrites)
-	return &context, err
-
+	return &context, nil
 }
 
 type WebPlayerRequestContext struct {

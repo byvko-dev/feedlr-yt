@@ -1,14 +1,17 @@
 package database
 
 import (
+	"cmp"
 	"context"
+	"time"
 
-	"github.com/aarondl/sqlboiler/v4/boil"
-	"github.com/aarondl/sqlboiler/v4/queries/qm"
 	"github.com/cufee/feedlr-yt/internal/database/models"
+	"go.laravel.com/db"
+	"go.laravel.com/model"
 )
 
 type PodcastShowsClient interface {
+	PodcastFeedAliasesClient
 	GetPodcastShow(ctx context.Context, channelID string) (*models.PodcastShow, error)
 	GetPodcastShowByFeedURL(ctx context.Context, feedURL string) (*models.PodcastShow, error)
 	SubscribedPodcastShowChannelIDs(ctx context.Context) ([]string, error)
@@ -16,31 +19,23 @@ type PodcastShowsClient interface {
 }
 
 func (c *postgresClient) GetPodcastShow(ctx context.Context, channelID string) (*models.PodcastShow, error) {
-	return models.FindPodcastShow(ctx, c.db, channelID)
+	return oneRecord(model.Find[models.PodcastShow](c.context(ctx), channelID))
 }
 
 func (c *postgresClient) GetPodcastShowByFeedURL(ctx context.Context, feedURL string) (*models.PodcastShow, error) {
-	return models.PodcastShows(models.PodcastShowWhere.FeedURL.EQ(feedURL)).One(ctx, c.db)
+	return oneRecord(model.Query[models.PodcastShow]().WhereEq("feed_url", feedURL).First(c.context(ctx)))
 }
 
 // SubscribedPodcastShowChannelIDs returns channel IDs of podcast shows that
 // have at least one subscription.
 func (c *postgresClient) SubscribedPodcastShowChannelIDs(ctx context.Context) ([]string, error) {
-	shows, err := models.PodcastShows(
-		qm.Select(models.PodcastShowColumns.ChannelID),
-		qm.Where("EXISTS (SELECT 1 FROM subscriptions s WHERE s.channel_id = "+models.TableNames.PodcastShows+".channel_id)"),
-	).All(ctx, c.db)
-	if err != nil {
-		return nil, err
-	}
-
-	ids := make([]string, 0, len(shows))
-	for _, show := range shows {
-		ids = append(ids, show.ChannelID)
-	}
-	return ids, nil
+	subscribed := db.Table("subscriptions").WhereColumn("subscriptions.channel_id", "=", "podcast_shows.channel_id")
+	return db.Table("podcast_shows").WhereExists(subscribed).Pluck[string](c.context(ctx), "channel_id")
 }
 
 func (c *postgresClient) UpsertPodcastShow(ctx context.Context, show *models.PodcastShow) error {
-	return show.Upsert(ctx, c.db, true, []string{models.PodcastShowColumns.ChannelID}, boil.Blacklist(models.PodcastShowColumns.CreatedAt), boil.Infer())
+	show.UpdatedAt = time.Now()
+	show.CreatedAt = cmp.Or(show.CreatedAt, show.UpdatedAt)
+	_, err := model.Upsert(c.context(ctx), []models.PodcastShow{*show}, []string{"channel_id"})
+	return err
 }

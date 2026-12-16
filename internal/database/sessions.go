@@ -7,125 +7,87 @@ import (
 	"errors"
 	"time"
 
-	"github.com/aarondl/null/v9"
-	"github.com/aarondl/sqlboiler/v4/boil"
 	"github.com/cufee/feedlr-yt/internal/database/models"
+	"go.laravel.com/db"
+	"go.laravel.com/model"
 )
 
 type SessionsClient interface {
 	CreateSession(ctx context.Context, data *models.Session) (*models.Session, error)
 	GetSession(ctx context.Context, id string) (*models.Session, error)
-	UpdateSessionUser(ctx context.Context, id string, userID null.String, connectionID null.String) error
+	GetSessionReadOnly(ctx context.Context, id string) (*models.Session, error)
 	UpdateSessionMeta(ctx context.Context, id string, meta map[string]string) error
 	SetSessionExpiration(ctx context.Context, id string, expiresAt time.Time) (*models.Session, error)
 	DeleteSession(ctx context.Context, id string) error
 }
 
+func liveSession(id string, now time.Time) *db.Query {
+	return db.Table("sessions").WhereEq("id", id).WhereEq("deleted", false).WhereGt("expires_at", now)
+}
+
 func (c *postgresClient) GetSession(ctx context.Context, id string) (*models.Session, error) {
-	session, err := c.GetSessionReadOnly(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-
-	session.LastUsed = time.Now()
-	_, err = session.Update(ctx, c.db, boil.Whitelist(models.SessionColumns.LastUsed))
-	if err != nil {
-		return nil, err
-	}
-
-	return session, nil
+	now := time.Now()
+	return oneRecord(liveSession(id, now).UpdateReturning[models.Session](c.context(ctx), db.Values{"last_used": now}))
 }
 
 // GetSessionReadOnly authenticates frequent media requests without a write to
 // last_used or the login expiration on each range request.
 func (c *postgresClient) GetSessionReadOnly(ctx context.Context, id string) (*models.Session, error) {
-	return models.Sessions(models.SessionWhere.ID.EQ(id), models.SessionWhere.ExpiresAt.GT(time.Now()), models.SessionWhere.Deleted.EQ(false)).One(ctx, c.db)
+	return oneRecord(liveSession(id, time.Now()).First[models.Session](c.context(ctx)))
 }
 
 func (c *postgresClient) CreateSession(ctx context.Context, session *models.Session) (*models.Session, error) {
-	if session.ExpiresAt.Before(time.Now()) {
+	now := time.Now()
+	if session.ExpiresAt.Before(now) {
 		return nil, errors.New("invalid expiration time")
 	}
-	session.LastUsed = time.Now()
+	return insertSession(c.context(ctx), session, now)
+}
 
-	err := session.Insert(ctx, c.db, boil.Infer())
-	if err != nil {
+func insertSession(ctx context.Context, session *models.Session, now time.Time) (*models.Session, error) {
+	session.ID = ensureID(session.ID)
+	session.LastUsed = now
+	if session.Meta == nil {
+		session.Meta = []byte{}
+	}
+	if err := model.Create(ctx, session); err != nil {
 		return nil, err
 	}
-
 	return session, nil
 }
 
-func (c *postgresClient) UpdateSessionUser(ctx context.Context, id string, userID null.String, connectionID null.String) error {
-	session, err := c.GetSession(ctx, id)
-	if err != nil {
-		return err
+func (c *postgresClient) updateLiveSession(ctx context.Context, id string, values db.Values) error {
+	now := time.Now()
+	values["last_used"] = now
+	updated, err := liveSession(id, now).Update(c.context(ctx), values)
+	if err == nil && updated == 0 {
+		return sql.ErrNoRows
 	}
-
-	session.UserID = userID
-	session.ConnectionID = connectionID
-	_, err = session.Update(ctx, c.db, boil.Whitelist(models.SessionColumns.UserID, models.SessionColumns.ConnectionID))
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return err
 }
 
 func (c *postgresClient) UpdateSessionMeta(ctx context.Context, id string, meta map[string]string) error {
-	session, err := c.GetSession(ctx, id)
-	if err != nil {
-		return err
-	}
-
 	data, err := json.Marshal(meta)
 	if err != nil {
 		return err
 	}
-
-	session.Meta = data
-	_, err = session.Update(ctx, c.db, boil.Whitelist(models.SessionColumns.Meta))
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return c.updateLiveSession(ctx, id, db.Values{"meta": data})
 }
 
 func (c *postgresClient) SetSessionExpiration(ctx context.Context, id string, expiresAt time.Time) (*models.Session, error) {
 	var session *models.Session
 	err := c.immediate(ctx, "session:"+id, func(conn *stateConn) error {
 		now := time.Now()
-		result, err := conn.ExecContext(ctx, "UPDATE sessions SET expires_at=$1, last_used=$2 WHERE id=$3 AND deleted=false AND expires_at>$4", expiresAt, now, id, now)
-		if err != nil {
-			return err
-		}
-		count, err := result.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if count != 1 {
-			return sql.ErrNoRows
-		}
-		// Read in the same transaction. Never write a stale user, revocation flag,
-		// or WebAuthn challenge back while extending a live session.
-		session, err = models.FindSession(ctx, conn, id)
+		// Return the current security fields without writing back a stale challenge or revocation.
+		var err error
+		session, err = oneRecord(liveSession(id, now).On(conn).UpdateReturning[models.Session](ctx, db.Values{
+			"expires_at": expiresAt, "last_used": now,
+		}))
 		return err
 	})
 	return session, err
 }
 
 func (c *postgresClient) DeleteSession(ctx context.Context, id string) error {
-	session, err := c.GetSession(ctx, id)
-	if err != nil {
-		return err
-	}
-
-	session.Deleted = true
-	_, err = session.Update(ctx, c.db, boil.Whitelist(models.SessionColumns.Deleted))
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return c.updateLiveSession(ctx, id, db.Values{"deleted": true})
 }

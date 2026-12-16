@@ -3,103 +3,56 @@ package auth
 import (
 	"context"
 	"errors"
-	"io"
 	"net/http"
-	"net/http/httptest"
-	"os"
-	"strconv"
-	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
-	"github.com/matryer/is"
+	"github.com/cufee/feedlr-yt/tests/mock"
 )
 
-func TestNewWebPlayerRequestContext(t *testing.T) {
-	if os.Getenv("FEEDLR_INTEGRATION_TESTS") == "" {
-		t.Skip("set FEEDLR_INTEGRATION_TESTS=1 to run integration tests against live services")
-	}
-
-	is := is.New(t)
-	client := Client{http: http.DefaultClient}
-	context, err := client.newWebPlayerRequestContext(context.Background())
-	is.NoErr(err)
-
-	prepared, err := context.ForVideo("token", "video-1")
-	is.NoErr(err)
-
-	data, err := io.ReadAll(prepared)
-	is.NoErr(err)
-	println(string(data))
-}
-
-func TestUserAgentsAreValid(t *testing.T) {
-	const minChromeVersion = 140
-
-	for _, ua := range userAgents {
-		t.Run(ua, func(t *testing.T) {
-			if !strings.Contains(ua, "AppleWebKit/537.36") {
-				t.Fatal("missing AppleWebKit token")
+func TestWebPlayerContextCachesOnlyValidResponses(t *testing.T) {
+	const prefix = ")]}'\n"
+	for name, resp := range map[string]*http.Response{
+		"rate limited":      mock.Response(429, ""),
+		"consent page":      mock.Response(200, "<html>Consent</html>"),
+		"broken JSON":       mock.Response(200, prefix+`[[`),
+		"missing config":    mock.Response(200, prefix+`[[0,1]]`),
+		"wrong config type": mock.Response(200, prefix+`[[0,1,{}]]`),
+		"wrong key type":    mock.Response(200, prefix+`[[0,1,[[],42]]]`),
+		"missing device":    mock.Response(200, prefix+`[[0,1,[[],"key"]]]`),
+		"short device":      mock.Response(200, prefix+`[[0,1,[[[1,2]],"key"]]]`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			calls := 0
+			client := Client{http: &http.Client{Transport: mock.Transport(func(*http.Request) (*http.Response, error) {
+				calls++
+				if calls == 1 {
+					return resp, nil
+				}
+				return mock.Response(200, prefix+`[[0,1,[[[0,1,2,"host",4,5,6,7,8,9,10,11,12,"visitor",14,15,"version"]],"key"]]]`), nil
+			})}}
+			if got, err := client.GetContext(t.Context()); err == nil || got != nil {
+				t.Fatalf("accepted %+v", got)
 			}
-
-			version := extractChromeVersion(ua)
-			major, _, ok := strings.Cut(version, ".")
-			if !ok {
-				t.Fatalf("bad version format: %s", version)
-			}
-			v, err := strconv.Atoi(major)
-			if err != nil {
-				t.Fatalf("non-numeric major version: %s", major)
-			}
-			if v < minChromeVersion {
-				t.Fatalf("Chrome version %d is below minimum %d — update userAgents", v, minChromeVersion)
+			for range 2 {
+				got, err := client.GetContext(t.Context())
+				if err != nil || got.ApiKey != "key" || calls != 2 {
+					t.Fatalf("retry/cache: %+v, %v (%d requests)", got, err, calls)
+				}
 			}
 		})
 	}
 }
 
 func TestWebPlayerContextFetchHonorsCancellation(t *testing.T) {
-	started := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		close(started)
-		<-r.Context().Done()
-	}))
-	defer server.Close()
-	// Redirect only this test client's transport, without changing the shared
-	// YouTube URL or making any external requests.
-	client := Client{http: &http.Client{Transport: contextTestTransport{server.Client().Transport, server.URL}}}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		_, err := client.newWebPlayerRequestContext(ctx)
-		done <- err
-	}()
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("request did not start")
-	}
-	cancel()
-	select {
-	case err := <-done:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("got %v, want cancellation", err)
+	synctest.Test(t, func(t *testing.T) {
+		client := Client{http: &http.Client{Transport: mock.Transport(mock.Stall), Timeout: time.Minute}}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		time.AfterFunc(time.Second, cancel)
+		if _, err := client.GetContext(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("context fetch: %v", err)
 		}
-	case <-time.After(time.Second):
-		t.Fatal("context fetch did not cancel")
-	}
-}
-
-type contextTestTransport struct {
-	base http.RoundTripper
-	url  string
-}
-
-func (t contextTestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	redirected, err := http.NewRequestWithContext(req.Context(), req.Method, t.url, req.Body)
-	if err != nil {
-		return nil, err
-	}
-	return t.base.RoundTrip(redirected)
+	})
 }

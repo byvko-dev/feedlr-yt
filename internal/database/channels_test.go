@@ -1,34 +1,73 @@
 package database
 
 import (
-	"context"
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/cufee/feedlr-yt/internal/database/models"
 	"github.com/matryer/is"
 )
 
-func TestInsertAndGetChannels(t *testing.T) {
+func TestSubscribedChannelsLoadRelationsAndRefreshBySource(t *testing.T) {
 	is := is.New(t)
-
 	c := newTestClient(t)
-
-	c1 := models.Channel{
-		ID:          "channel-1",
-		Title:       "Channel 1 Title",
-		Description: "Channel 1 Description",
+	ctx := t.Context()
+	_, err := c.CreateUser(ctx, "viewer", "viewer")
+	is.NoErr(err)
+	for _, id := range []string{"due", "fresh", "podcast"} {
+		is.NoErr(c.UpsertChannel(ctx, &models.Channel{ID: id}))
+		_, err := c.NewSubscription(ctx, "viewer", id)
+		is.NoErr(err)
 	}
-	err := c.UpsertChannel(context.Background(), &c1)
-	is.NoErr(err)
+	is.NoErr(c.UpsertPodcastShow(ctx, &models.PodcastShow{ID: "podcast", FeedURL: "https://example.test/feed"}))
 
-	rc1, err := c.GetChannel(context.Background(), "channel-1")
+	_, err = c.CreateUser(ctx, "other", "other")
 	is.NoErr(err)
-	is.True(rc1.ID == c1.ID)
-	is.True(rc1.Title == c1.Title)
-	is.True(rc1.Description == c1.Description)
+	_, err = c.NewSubscription(ctx, "other", "due")
+	is.NoErr(err)
+	is.NoErr(c.UpdateSubscriptionFilter(ctx, "other", "due", "streams"))
+	other, err := c.FindSubscription(ctx, "other", "due")
+	is.NoErr(err)
+	is.Equal(other.VideoFilter, "streams")
+	is.NoErr(c.DeleteSubscription(ctx, "other", "due"))
+	_, err = c.FindSubscription(ctx, "other", "due")
+	is.True(IsErrNotFound(err))
+	subs, err := c.UserSubscriptions(ctx, "viewer", "channel.podcast_show")
+	is.NoErr(err)
+	is.Equal(len(subs), 3)
+	for _, sub := range subs {
+		is.Equal(sub.VideoFilter, "all")
+		ch := sub.Channel
+		is.Equal(ch.ID, sub.ChannelID)
+		is.Equal(ch.PodcastShow != nil, ch.ID == "podcast")
+		if ch.PodcastShow != nil {
+			is.Equal(ch.PodcastShow.ID, ch.ID)
+			is.Equal(ch.PodcastShow.FeedURL, "https://example.test/feed")
+		}
+	}
 
-	rc2, err := c.GetChannels(context.Background())
+	// Only the five newest uploads count. Including the older backfill would
+	// make the hourly channel appear too infrequent to refresh yet.
+	now := time.Now()
+	for _, id := range []string{"due", "fresh"} {
+		latest := now
+		if id == "due" {
+			latest = latest.Add(-time.Hour)
+		}
+		for i, age := range []int{0, 1, 2, 3, 4, 240} {
+			is.NoErr(c.UpsertVideos(ctx, &models.Video{
+				ID: fmt.Sprintf("%s-%d", id, i), ChannelID: id, Type: "video",
+				PublishedAt: latest.Add(-time.Duration(age) * time.Hour),
+			}))
+		}
+	}
+	ids, err := c.GetChannelsForUpdate(ctx)
 	is.NoErr(err)
-	is.True(len(rc2) == 1)
-	is.True(rc2[0].ID == c1.ID)
+	is.Equal(ids, []string{"due"})
+	stamp := now.Truncate(time.Microsecond)
+	is.NoErr(c.SetChannelFeedUpdatedAt(ctx, "due", stamp))
+	ch, err := c.GetChannel(ctx, "due", "podcast_show")
+	is.NoErr(err)
+	is.True(ch.FeedUpdatedAt.Equal(stamp) && ch.PodcastShow == nil)
 }

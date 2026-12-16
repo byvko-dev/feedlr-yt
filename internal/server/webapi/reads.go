@@ -1,48 +1,47 @@
 package webapi
 
 import (
+	"cmp"
 	"context"
 	"errors"
-	"sort"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
-	"github.com/cufee/feedlr-yt/internal/api/podcastindex"
 	"github.com/cufee/feedlr-yt/internal/api/rss"
 	"github.com/cufee/feedlr-yt/internal/api/youtube"
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/database/models"
 	"github.com/cufee/feedlr-yt/internal/logic"
-	"github.com/cufee/feedlr-yt/internal/metrics"
-	"github.com/cufee/feedlr-yt/internal/sessions"
 	"github.com/cufee/feedlr-yt/internal/types"
-	"github.com/gofiber/fiber/v3"
 	"github.com/rs/zerolog/log"
+	"go.laravel.com/web"
 )
 
-var mediaMetadataRefreshSlots = make(chan struct{}, 4)
-
-func (a *API) session(c fiber.Ctx) error {
-	r := Session{Capabilities: Capabilities{PodcastSearch: podcastindex.DefaultClient != nil, YouTubeSync: logic.DefaultYouTubeSync != nil, TVSync: logic.DefaultYouTubeTVSync != nil}}
-	if id := viewer(c); id != "" {
-		u, err := a.db.GetUser(c.Context(), id)
+func (a *API) session(r *web.Request) (*web.Response, error) {
+	data := Session{Capabilities: Capabilities{PodcastSearch: a.library.Podcasts.SearchAvailable(), YouTubeSync: a.sync != nil, TVSync: a.tv != nil}}
+	if id := viewer(r); id != "" {
+		u, err := a.db.GetUser(r, id)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		r.Authenticated = true
-		r.UserID = id
-		r.Username = u.Username
-		if s, ok := c.Locals("webapi_session").(sessions.Session); ok {
-			if err := s.Refresh(c); err != nil {
-				return err
+		data.Authenticated = true
+		data.UserID = id
+		data.Username = u.Username
+		if s := currentSession(r); s.Valid() {
+			cookie, err := s.Refresh(r)
+			if err != nil {
+				return nil, err
 			}
+			return web.JSON(data).WithCookie(cookie), nil
 		}
 	}
-	return c.JSON(r)
+	return web.JSON(data), nil
 }
 
-func source(c fiber.Ctx, fallback types.MediaSource) (types.MediaSource, error) {
-	s, ok := types.ParseMediaSource(c.Query("source", string(fallback)))
+func source(r *web.Request, fallback types.MediaSource) (types.MediaSource, error) {
+	s, ok := types.ParseMediaSource(cmp.Or(r.URL.Query().Get("source"), string(fallback)))
 	if !ok {
 		return s, invalid("source", "Choose all, youtube or podcasts")
 	}
@@ -51,14 +50,14 @@ func source(c fiber.Ctx, fallback types.MediaSource) (types.MediaSource, error) 
 
 func (a *API) enrich(ctx context.Context, props []types.VideoProps, userID string) ([]MediaItem, error) {
 	items := mediaDTOs(props)
-	if userID == "" {
+	if userID == "" || len(items) == 0 {
 		return items, nil
 	}
-	pinned, err := logic.GetWatchLaterVideoIDs(ctx, a.db, userID)
+	pinned, err := a.library.GetWatchLaterVideoIDs(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
-	subs, err := logic.GetUserSubscribedChannels(ctx, a.db, userID)
+	subs, err := a.library.GetUserSubscribedChannels(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -79,155 +78,117 @@ func (a *API) enrich(ctx context.Context, props []types.VideoProps, userID strin
 	return items, nil
 }
 
-func (a *API) feed(c fiber.Ctx) error {
-	p, err := logic.GetUserVideosProps(c.Context(), a.db, viewer(c))
+func (a *API) feed(r *web.Request) (*web.Response, error) {
+	userID := viewer(r)
+	p, err := logic.GetUserVideosProps(r, a.db, userID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// Fill the home grid with untouched items first, then watched items.
 	// Trim only the combined tail so section boundaries never leave unused slots.
 	const homeFeedLimit = 24
 	p.New = p.New[:min(len(p.New), homeFeedLimit)]
 	p.Watched = p.Watched[:min(len(p.Watched), homeFeedLimit-len(p.New))]
-	watch, _, err := logic.GetWatchLaterVideos(c.Context(), a.db, viewer(c), 12, 0)
+	watch, _, err := a.library.GetWatchLaterVideos(r, userID, 12, 0)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	n, err := a.enrich(c.Context(), p.New, viewer(c))
+	items, err := a.enrich(r, slices.Concat(p.New, p.Watched, watch), userID)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	w, err := a.enrich(c.Context(), p.Watched, viewer(c))
-	if err != nil {
-		return err
-	}
-	later, err := a.enrich(c.Context(), watch, viewer(c))
-	if err != nil {
-		return err
-	}
-	return c.JSON(Feed{New: n, Watched: w, WatchLater: later, Onboarding: len(n)+len(w) == 0})
+	n, end := len(p.New), len(p.New)+len(p.Watched)
+	return web.JSON(Feed{New: items[:n], Watched: items[n:end], WatchLater: items[end:], Onboarding: end == 0}), nil
 }
 
-func (a *API) history(c fiber.Ctx) error {
-	s, err := source(c, types.MediaSourceAll)
+func (a *API) history(r *web.Request) (*web.Response, error) {
+	s, err := source(r, types.MediaSourceAll)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	limit, offset, err := pagination(c)
+	limit, offset, err := pagination(r)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	var views []*models.View
-	switch s {
-	case types.MediaSourceYouTube:
-		views, err = a.db.GetRecentUserViewsForVideoType(c.Context(), viewer(c), string(youtube.VideoTypePodcastEpisode), true, limit+offset+1)
-	case types.MediaSourcePodcasts:
-		views, err = a.db.GetRecentUserViewsForVideoType(c.Context(), viewer(c), string(youtube.VideoTypePodcastEpisode), false, limit+offset+1)
-	default:
-		views, err = a.db.GetRecentUserViews(c.Context(), viewer(c), limit+offset+1)
-	}
+	userID := viewer(r)
+	props, hasMore, err := a.library.GetRecentVideosProps(r, userID, s, limit, offset)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	hasMore := len(views) > offset+limit
-	if offset >= len(views) {
-		views = nil
-	} else {
-		views = views[offset:min(len(views), offset+limit)]
-	}
-	props := make([]types.VideoProps, 0, len(views))
-	for _, v := range views {
-		p, err := a.db.GetVideoByID(c.Context(), v.VideoID, database.Video.WithChannel())
-		if err != nil {
-			return err
-		}
-		vp := types.VideoModelToProps(p, types.ChannelModelToProps(p.R.Channel))
-		vp.Progress = int(v.Progress)
-		vp.Hidden = v.Hidden.Bool
-		props = append(props, vp)
-	}
-	items, err := a.enrich(c.Context(), props, viewer(c))
+	items, err := a.enrich(r, props, userID)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return c.JSON(MediaList{Items: items, Page: Page{Limit: limit, Offset: offset, HasMore: hasMore}})
+	return web.JSON(MediaList{Items: items, Page: Page{Limit: limit, Offset: offset, HasMore: hasMore}}), nil
 }
 
-func (a *API) watchLater(c fiber.Ctx) error {
-	limit, offset, err := pagination(c)
+func (a *API) watchLater(r *web.Request) (*web.Response, error) {
+	limit, offset, err := pagination(r)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	p, more, err := logic.GetWatchLaterVideos(c.Context(), a.db, viewer(c), limit, offset)
+	userID := viewer(r)
+	p, more, err := a.library.GetWatchLaterVideos(r, userID, limit, offset)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	items, err := a.enrich(c.Context(), p, viewer(c))
+	items, err := a.enrich(r, p, userID)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return c.JSON(MediaList{Items: items, Page: Page{Limit: limit, Offset: offset, HasMore: more}})
+	return web.JSON(MediaList{Items: items, Page: Page{Limit: limit, Offset: offset, HasMore: more}}), nil
 }
 
-func (a *API) media(c fiber.Ctx) error {
-	id := c.Params("id")
-	current, err := a.db.GetVideoByID(c.Context(), id)
+func (a *API) media(r *web.Request) (*web.Response, error) {
+	id := r.PathValue("id")
+	current, err := a.db.GetVideoByID(r, id)
 	if err != nil {
-		if !database.IsErrNotFound(err) {
-			return err
+		if !database.IsErrNotFound(err) || a.library.YouTube == nil || !youtubeID.MatchString(id) {
+			return nil, err
 		}
-		if youtube.DefaultClient == nil || !youtubeID.MatchString(id) {
-			return err
-		}
-		if err = logic.EnsureVideoCached(c.Context(), a.db, id); err != nil {
-			return fail(502, "media_unavailable", "This video could not be loaded")
+		if err = a.library.EnsureVideoCached(r, id); err != nil {
+			return nil, fail(502, "media_unavailable", "This video could not be loaded")
 		}
 	} else {
 		// Refresh before building the response so an ended stream's type and
 		// duration are also available to the following playback request.
-		a.refreshMediaMetadata(c.Context(), current)
+		a.refreshMediaMetadata(r.Context(), current)
+		if err := r.Err(); err != nil {
+			return nil, err
+		}
 	}
-	p, err := logic.GetPlayerPropsWithOpts(c.Context(), a.db, viewer(c), id, logic.GetPlayerOptions{WithProgress: viewer(c) != "", WithSegments: true})
+	userID := viewer(r)
+	p, err := a.library.Player(r, userID, id)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	items, err := a.enrich(c.Context(), []types.VideoProps{p.Video}, viewer(c))
+	items, err := a.enrich(r, []types.VideoProps{p.Video}, userID)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	r := MediaDetail{Item: items[0], Authenticated: viewer(c) != "", ReportProgress: viewer(c) != "", Volume: 100, SkipSegments: p.SkipSegments, PodcastSegments: p.PodcastSegments, Playlists: []Playlist{}, MembershipIDs: []string{}}
-	if r.SkipSegments == nil {
-		r.SkipSegments = []types.SegmentProps{}
+	detail := MediaDetail{
+		Item: items[0], Authenticated: userID != "", ReportProgress: userID != "", Volume: p.Volume,
+		SkipSegments: p.SkipSegments, PodcastSegments: p.PodcastSegments, Playlists: []Playlist{}, MembershipIDs: []string{},
 	}
-	if r.PodcastSegments.Status == "" {
-		r.PodcastSegments.Status = "idle"
+	if detail.PodcastSegments.Status == "" {
+		detail.PodcastSegments.Status = "idle"
 	}
-	if r.PodcastSegments.Segments == nil {
-		r.PodcastSegments.Segments = []types.PodcastSegmentProps{}
+	if detail.PodcastSegments.Segments == nil {
+		detail.PodcastSegments.Segments = []types.PodcastSegmentProps{}
 	}
-	if viewer(c) != "" {
-		settings, err := logic.GetUserSettings(c.Context(), a.db, viewer(c))
+	if userID != "" {
+		playlists, err := a.db.GetPlaylistSummaries(r, userID)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		r.Volume = settings.PlayerVolume
-		playlists, err := logic.GetUserPlaylistsProps(c.Context(), a.db, viewer(c))
+		detail.Playlists = playlistDTOs(playlists)
+		membership, err := a.db.GetVideoPlaylistIDs(r, userID, id)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		r.Playlists = playlistDTOs(playlists)
-		membership, err := logic.GetVideoPlaylistMembership(c.Context(), a.db, viewer(c), id)
-		if err != nil {
-			return err
-		}
-		for id, present := range membership {
-			if present {
-				r.MembershipIDs = append(r.MembershipIDs, id)
-			}
-		}
-		sort.Strings(r.MembershipIDs)
+		detail.MembershipIDs = append(detail.MembershipIDs, membership...)
 	}
-	return c.JSON(r)
+	return web.JSON(detail), nil
 }
 
 func mediaMetadataStale(video *models.Video, now time.Time) bool {
@@ -248,13 +209,14 @@ func (a *API) refreshMediaMetadata(ctx context.Context, current *models.Video) {
 	}
 	fetch := a.fetchVideoMetadata
 	if fetch == nil {
-		if youtube.DefaultClient == nil {
+		if a.library.YouTube == nil {
 			return
 		}
-		fetch = youtube.DefaultClient.GetVideoPlayerDetailsContext
+		fetch = a.library.YouTube.GetVideoPlayerDetailsContext
 	}
-	_, err, _ := a.mediaRefresh.Do(current.ID, func() (any, error) {
-		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	// Viewers share the refresh, not the first viewer's connection or deadline.
+	result := a.mediaRefresh.DoChan(current.ID, func() (any, error) {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		// Another request may have refreshed this row since it was first read.
 		video, err := a.db.GetVideoByID(ctx, current.ID)
@@ -262,8 +224,8 @@ func (a *API) refreshMediaMetadata(ctx context.Context, current *models.Video) {
 			return nil, err
 		}
 		select {
-		case mediaMetadataRefreshSlots <- struct{}{}:
-			defer func() { <-mediaMetadataRefreshSlots }()
+		case a.refreshSlots <- struct{}{}:
+			defer func() { <-a.refreshSlots }()
 		default:
 			return nil, nil
 		}
@@ -284,20 +246,25 @@ func (a *API) refreshMediaMetadata(ctx context.Context, current *models.Video) {
 		}
 		return nil, logic.UpdateVideoCache(ctx, a.db, &updated)
 	})
-	metrics.ObserveVideoRefresh("refresh_video_cache", err)
-	if err != nil {
-		log.Warn().Err(err).Str("videoID", current.ID).Msg("using cached video after metadata refresh failed")
+	select {
+	case <-ctx.Done():
+		return
+	case res := <-result:
+		a.library.Metrics.ObserveVideoRefresh("refresh_video_cache", res.Err)
+		if res.Err != nil {
+			log.Warn().Err(res.Err).Str("videoID", current.ID).Msg("using cached video after metadata refresh failed")
+		}
 	}
 }
 
-func (a *API) subscriptions(c fiber.Ctx) error {
-	s, err := source(c, types.MediaSourceAll)
+func (a *API) subscriptions(r *web.Request) (*web.Response, error) {
+	s, err := source(r, types.MediaSourceAll)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	props, err := logic.GetUserSubscribedChannels(c.Context(), a.db, viewer(c))
+	props, err := a.library.GetUserSubscribedChannels(r, viewer(r))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	items := make([]Channel, 0, len(props))
 	for _, p := range props {
@@ -305,46 +272,40 @@ func (a *API) subscriptions(c fiber.Ctx) error {
 			continue
 		}
 		d := channelDTO(p, true)
-		if p.IsPodcast {
-			show, err := a.db.GetPodcastShow(c.Context(), p.ID)
-			if err != nil {
-				return err
-			}
-			d.FeedURL = show.FeedURL
-		}
+		d.FeedURL = p.FeedURL
 		items = append(items, d)
 	}
-	return c.JSON(fiber.Map{"items": items})
+	return web.JSON(map[string]any{"items": items}), nil
 }
 
-func (a *API) search(c fiber.Ctx) error {
-	s, err := source(c, types.MediaSourceYouTube)
+func (a *API) search(r *web.Request) (*web.Response, error) {
+	s, err := source(r, types.MediaSourceYouTube)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if s == types.MediaSourceAll {
-		return invalid("source", "Choose youtube or podcasts")
+		return nil, invalid("source", "Choose youtube or podcasts")
 	}
-	q := strings.TrimSpace(c.Query("q"))
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	maxLength := 100
 	if s == types.MediaSourceYouTube {
 		maxLength = 32
 	}
 	if len(q) < 3 || len(q) > maxLength {
-		return invalid("q", "Enter a search query between 3 and "+fmtInt(maxLength)+" characters")
+		return nil, invalid("q", "Enter a search query between 3 and "+strconv.Itoa(maxLength)+" characters")
 	}
 	items := []Channel{}
 	if s == types.MediaSourcePodcasts {
-		if podcastindex.DefaultClient == nil {
-			return fail(503, "catalog_unavailable", "Podcast search is unavailable. Add an RSS feed URL instead.")
+		results, err := a.library.SearchPodcasts(r, q, 12)
+		if errors.Is(err, logic.ErrPodcastSearchUnavailable) {
+			return nil, fail(503, "catalog_unavailable", "Podcast search is unavailable. Add an RSS feed URL instead.")
 		}
-		results, err := logic.SearchPodcasts(c.Context(), q, 12)
 		if err != nil {
-			return fail(502, "search_failed", "The podcast catalog could not be searched")
+			return nil, fail(502, "search_failed", "The podcast catalog could not be searched")
 		}
-		subscribed, err := logic.GetUserSubscribedChannels(c.Context(), a.db, viewer(c))
+		subscribed, err := a.library.GetUserSubscribedChannels(r, viewer(r))
 		if err != nil {
-			return err
+			return nil, err
 		}
 		byID := map[string]types.ChannelProps{}
 		byFeed := map[string]types.ChannelProps{}
@@ -353,20 +314,14 @@ func (a *API) search(c fiber.Ctx) error {
 				continue
 			}
 			byID[sub.ID] = sub
-			show, err := a.db.GetPodcastShow(c.Context(), sub.ID)
-			if err != nil {
-				return err
-			}
-			byFeed[show.FeedURL] = sub
+			byFeed[sub.FeedURL] = sub
 		}
 		for _, p := range results {
 			d := Channel{ID: rss.ShowID(p.FeedURL), Title: p.Title, Description: p.Description, ArtworkURL: p.ArtworkURL, FeedURL: p.FeedURL, IsPodcast: true, Source: "podcasts", VideoFilter: "all"}
-			if aliases, ok := a.db.(database.PodcastFeedAliasesClient); ok {
-				if id, err := aliases.GetPodcastFeedAlias(c.Context(), p.FeedURL); err == nil {
-					d.ID = id
-				} else if !database.IsErrNotFound(err) {
-					return err
-				}
+			if id, err := a.db.GetPodcastFeedAlias(r, p.FeedURL); err == nil {
+				d.ID = id
+			} else if !database.IsErrNotFound(err) {
+				return nil, err
 			}
 			sub, ok := byID[d.ID]
 			if !ok {
@@ -375,20 +330,17 @@ func (a *API) search(c fiber.Ctx) error {
 			if ok {
 				d.ID = sub.ID
 				d.Subscribed = true
-				d.VideoFilter = string(sub.VideoFilter)
-				if d.VideoFilter == "" {
-					d.VideoFilter = "all"
-				}
+				d.VideoFilter = cmp.Or(string(sub.VideoFilter), "all")
 			}
 			items = append(items, d)
 		}
 	} else {
-		if youtube.DefaultClient == nil {
-			return fail(503, "youtube_unavailable", "YouTube search is unavailable")
+		if a.library.YouTube == nil {
+			return nil, fail(503, "youtube_unavailable", "YouTube search is unavailable")
 		}
-		results, err := logic.SearchChannels(c.Context(), a.db, viewer(c), q, 12)
+		results, err := a.library.SearchChannels(r, viewer(r), q, 12)
 		if err != nil {
-			return fail(502, "search_failed", "YouTube could not be searched")
+			return nil, fail(502, "search_failed", "YouTube could not be searched")
 		}
 		for _, p := range results {
 			d := channelDTO(types.ChannelProps{Channel: p.Channel}, p.Subscribed)
@@ -396,71 +348,59 @@ func (a *API) search(c fiber.Ctx) error {
 			items = append(items, d)
 		}
 	}
-	return c.JSON(fiber.Map{"items": items})
+	return web.JSON(map[string]any{"items": items}), nil
 }
 
-func (a *API) channel(c fiber.Ctx) error {
-	id := c.Params("id")
-	if youtube.DefaultClient == nil {
-		if _, err := a.db.GetChannel(c.Context(), id); err != nil {
-			return err
-		}
-	}
-	p, err := logic.GetChannelPageProps(c.Context(), a.db, viewer(c), id)
-	if err != nil {
-		return err
-	}
-	d := channelDTO(p.Channel.ChannelProps, p.Subscribed)
-	if d.IsPodcast {
-		show, err := a.db.GetPodcastShow(c.Context(), id)
-		if err != nil {
-			return err
-		}
-		d.FeedURL = show.FeedURL
-	}
-	items, err := a.enrich(c.Context(), p.Channel.Videos, viewer(c))
-	if err != nil {
-		return err
-	}
-	return c.JSON(fiber.Map{"channel": d, "items": items, "subscribed": p.Subscribed, "filter": p.VideoFilter})
-}
-
-func (a *API) playlists(c fiber.Ctx) error {
-	p, err := logic.GetUserPlaylistsProps(c.Context(), a.db, viewer(c))
-	if err != nil {
-		return err
-	}
-	return c.JSON(fiber.Map{"items": playlistDTOs(p)})
-}
-
-func (a *API) ownedPlaylist(c fiber.Ctx, editable bool) (*models.Playlist, error) {
-	p, err := a.db.GetPlaylistByID(c.Context(), c.Params("id"))
+func (a *API) channel(r *web.Request) (*web.Response, error) {
+	id := r.PathValue("id")
+	userID := viewer(r)
+	p, err := a.library.GetChannelPageProps(r, userID, id)
 	if err != nil {
 		return nil, err
 	}
-	if p.UserID != viewer(c) {
-		return nil, fail(404, "not_found", "This playlist is unavailable")
+	d := channelDTO(p.Channel, p.Subscribed)
+	d.FeedURL = p.Channel.FeedURL
+	items, err := a.enrich(r, p.Videos, userID)
+	if err != nil {
+		return nil, err
 	}
-	if editable && p.System {
-		return nil, fail(403, "system_playlist", "Use the dedicated Watch Later action for this playlist")
-	}
-	return p, nil
+	return web.JSON(map[string]any{"channel": d, "items": items, "subscribed": p.Subscribed, "filter": p.VideoFilter}), nil
 }
 
-func (a *API) playlist(c fiber.Ctx) error {
-	model, err := a.ownedPlaylist(c, false)
+func (a *API) playlists(r *web.Request) (*web.Response, error) {
+	p, err := a.db.GetPlaylistSummaries(r, viewer(r))
 	if err != nil {
-		return err
+		return nil, err
 	}
-	p, err := logic.GetPlaylistPageProps(c.Context(), a.db, viewer(c), model.ID)
+	return web.JSON(map[string]any{"items": playlistDTOs(p)}), nil
+}
+
+func (a *API) ownedPlaylist(next func(*web.Request, *models.Playlist) (*web.Response, error)) web.Handler {
+	return handle(func(r *web.Request) (*web.Response, error) {
+		p, err := a.db.PlaylistFromRoute(r)
+		if err != nil {
+			return nil, err
+		}
+		if p.UserID != viewer(r) {
+			return nil, fail(404, "not_found", "This playlist is unavailable")
+		}
+		if p.System && r.Method != "GET" && r.Method != "HEAD" {
+			return nil, fail(403, "system_playlist", "Use the dedicated Watch Later action for this playlist")
+		}
+		return next(r, p)
+	})
+}
+
+func (a *API) playlist(r *web.Request, playlist *models.Playlist) (*web.Response, error) {
+	p, err := a.library.GetPlaylistPageProps(r, playlist)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	d := playlistDTO(p.Playlist)
-	d.System = model.System
-	items, err := a.enrich(c.Context(), p.Videos, viewer(c))
+	d.System = playlist.System
+	items, err := a.enrich(r, p.Videos, playlist.UserID)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return c.JSON(fiber.Map{"playlist": d, "items": items})
+	return web.JSON(map[string]any{"playlist": d, "items": items}), nil
 }

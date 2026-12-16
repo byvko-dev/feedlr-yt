@@ -8,6 +8,7 @@ if (!/^\d+$/.test(storybookPort) || Number(storybookPort) < 1 || Number(storyboo
   throw new Error("FEEDLR_STORYBOOK_PORT must be between 1 and 65535.");
 }
 const storybookURL = `http://127.0.0.1:${storybookPort}`;
+const built = process.env.FEEDLR_STORYBOOK_STATIC === "1";
 
 export default defineConfig({
   testDir: ".",
@@ -35,9 +36,11 @@ export default defineConfig({
     { name: "desktop", use: { viewport: { width: 1440, height: 1000 } } },
   ],
   webServer: {
-    command: `npm run storybook -- --ci --host 127.0.0.1 --port ${storybookPort}`,
+    command: built
+      ? `vite preview --outDir ../storybook-static --host 127.0.0.1 --port ${storybookPort} --strictPort`
+      : `npm run storybook -- --ci --host 127.0.0.1 --port ${storybookPort}`,
     url: storybookURL,
-    reuseExistingServer: !process.env.CI,
+    reuseExistingServer: !built && !process.env.CI,
     timeout: 120000,
   },
 });

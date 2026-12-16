@@ -1,29 +1,32 @@
 package database
 
 import (
+	"cmp"
 	"context"
+	"errors"
+	"time"
 
-	"github.com/aarondl/sqlboiler/v4/boil"
 	"github.com/cufee/feedlr-yt/internal/database/models"
+	"go.laravel.com/model"
 )
 
 type SettingsClient interface {
 	GetUserSettings(ctx context.Context, userID string) (*models.Setting, error)
+	GetOrCreateUserSettings(ctx context.Context, userID string, defaults []byte) (*models.Setting, error)
 	UpsertSettings(ctx context.Context, settings *models.Setting) error
 }
 
 func (c *postgresClient) GetUserSettings(ctx context.Context, userID string) (*models.Setting, error) {
-	settings, err := models.Settings(models.SettingWhere.UserID.EQ(userID)).One(ctx, c.db)
-	if err != nil {
-		return nil, err
-	}
-	return settings, nil
+	return oneRecord(model.Query[models.Setting]().WhereEq("user_id", userID).First(c.context(ctx)))
 }
 
 func (c *postgresClient) UpsertSettings(ctx context.Context, settings *models.Setting) error {
-	err := settings.Upsert(ctx, c.db, true, []string{models.SettingColumns.ID, models.SettingColumns.UserID}, boil.Infer(), boil.Infer())
-	if err != nil {
-		return err
+	if settings == nil {
+		return errors.New("no settings provided for upsert")
 	}
-	return nil
+	settings.ID = ensureID(settings.ID)
+	settings.UpdatedAt = time.Now().UTC()
+	settings.CreatedAt = cmp.Or(settings.CreatedAt, settings.UpdatedAt)
+	_, err := model.Upsert(c.context(ctx), []models.Setting{*settings}, []string{"id", "user_id"}, "data", "created_at", "updated_at")
+	return err
 }

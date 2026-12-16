@@ -17,9 +17,9 @@
     "check:scripts": "npm --prefix web exec -- biome check --config-path=web --error-on-warnings scripts package.json",
     "check:api": "npm --prefix web run api:check",
     "check:app": "npm --prefix web run lint && npm --prefix web run test && npm run build && npm --prefix web run test:production",
-    "check:go": "env -u FEEDLR_INTEGRATION_TESTS go vet . ./internal/... && env -u FEEDLR_INTEGRATION_TESTS go test -race . ./internal/... && env -u FEEDLR_INTEGRATION_TESTS go build -trimpath -o tmp/feedlr-check . && env -u FEEDLR_INTEGRATION_TESTS go build -tags dev -trimpath -o tmp/feedlr-dev-check .",
-    "check:stories": "npm --prefix web run build-storybook && npm --prefix web run test:stories && npm --prefix web run test:visual",
-    "test:auth": "env -u FEEDLR_INTEGRATION_TESTS go test -tags browser_e2e ./internal/server/webapi -run TestBrowserPasskey -count=1 -timeout=120s",
+    "check:go": "env -u FEEDLR_INTEGRATION_TESTS go vet . ./commands/... ./internal/... ./tests/... && env -u FEEDLR_INTEGRATION_TESTS go test -race . ./commands/... ./internal/... ./tests/... && env -u FEEDLR_INTEGRATION_TESTS go build -trimpath -o tmp/feedlr-check . && env -u FEEDLR_INTEGRATION_TESTS go build -tags dev -trimpath -o tmp/feedlr-dev-check .",
+    "check:stories": "npm --prefix web run build-storybook && npm --prefix web run test:stories && FEEDLR_STORYBOOK_STATIC=1 npm --prefix web run test:visual",
+    "test:auth": "env -u FEEDLR_INTEGRATION_TESTS go test -tags browser_e2e . -run TestBrowserPasskey -count=1 -timeout=120s",
     "predev": "scripts/build-youtube-tv-core.sh",
     "precheck:go": "scripts/build-youtube-tv-core.sh"
   },

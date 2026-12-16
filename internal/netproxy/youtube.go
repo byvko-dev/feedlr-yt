@@ -5,9 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
@@ -16,48 +14,44 @@ import (
 	"github.com/pkg/errors"
 )
 
-const youtubeProxyURLsEnv = "YOUTUBE_PROXY_URLS"
 const youtubeProxyScope = "youtube"
 
 type ProxyPool struct {
-	proxies []*url.URL
-	next    atomic.Uint64
+	proxies  []*url.URL
+	next     atomic.Uint64
+	recorder *metrics.Recorder
 }
 
-func NewProxyPool(raw string) (*ProxyPool, error) {
+func NewProxyPool(raw string, recorder *metrics.Recorder) (*ProxyPool, error) {
 	values := splitProxyList(raw)
 	if len(values) == 0 {
-		metrics.ObserveProxyEvent(youtubeProxyScope, "config_empty", nil)
+		recorder.ObserveProxyEvent(youtubeProxyScope, "config_empty", nil)
 		return nil, nil
 	}
 
 	proxies := make([]*url.URL, 0, len(values))
 	for _, value := range values {
 		parsed, err := url.Parse(value)
-		if err != nil {
-			metrics.ObserveProxyEvent(youtubeProxyScope, "config_invalid", err)
-			metrics.ObserveProxyError(youtubeProxyScope, "config_parse", "invalid_url")
-			return nil, errors.Wrapf(err, "invalid proxy url %q", value)
-		}
-		if parsed.Scheme == "" || parsed.Host == "" {
-			cfgErr := errors.Errorf("invalid proxy url %q", value)
-			metrics.ObserveProxyEvent(youtubeProxyScope, "config_invalid", cfgErr)
-			metrics.ObserveProxyError(youtubeProxyScope, "config_parse", "invalid_url")
-			return nil, errors.Errorf("invalid proxy url %q", value)
+		if err != nil || parsed.Scheme == "" || parsed.Hostname() == "" {
+			// A malformed URL may still contain proxy credentials.
+			cfgErr := errors.Errorf("invalid proxy URL at position %d", len(proxies)+1)
+			recorder.ObserveProxyEvent(youtubeProxyScope, "config_invalid", cfgErr)
+			recorder.ObserveProxyError(youtubeProxyScope, "config_parse", "invalid_url")
+			return nil, cfgErr
 		}
 		switch parsed.Scheme {
 		case "http", "https", "socks5", "socks5h":
 		default:
 			cfgErr := errors.Errorf("unsupported proxy scheme %q", parsed.Scheme)
-			metrics.ObserveProxyEvent(youtubeProxyScope, "config_invalid", cfgErr)
-			metrics.ObserveProxyError(youtubeProxyScope, "config_parse", "unsupported_scheme")
-			return nil, errors.Errorf("unsupported proxy scheme %q", parsed.Scheme)
+			recorder.ObserveProxyEvent(youtubeProxyScope, "config_invalid", cfgErr)
+			recorder.ObserveProxyError(youtubeProxyScope, "config_parse", "unsupported_scheme")
+			return nil, cfgErr
 		}
 		proxies = append(proxies, parsed)
 	}
 
-	metrics.ObserveProxyEvent(youtubeProxyScope, "config_loaded", nil)
-	return &ProxyPool{proxies: proxies}, nil
+	recorder.ObserveProxyEvent(youtubeProxyScope, "config_loaded", nil)
+	return &ProxyPool{proxies: proxies, recorder: recorder}, nil
 }
 
 func (p *ProxyPool) Len() int {
@@ -68,13 +62,12 @@ func (p *ProxyPool) Len() int {
 }
 
 func (p *ProxyPool) Proxy(_ *http.Request) (*url.URL, error) {
-	if p == nil || len(p.proxies) == 0 {
-		metrics.ObserveProxyEvent(youtubeProxyScope, "select_direct", nil)
+	if p.Len() == 0 {
 		return nil, nil
 	}
 
 	idx := p.next.Add(1) - 1
-	metrics.ObserveProxyEvent(youtubeProxyScope, "select_proxy", nil)
+	p.recorder.ObserveProxyEvent(youtubeProxyScope, "select_proxy", nil)
 	return p.proxies[idx%uint64(len(p.proxies))], nil
 }
 
@@ -99,74 +92,47 @@ func splitProxyList(raw string) []string {
 	return out
 }
 
-var (
-	youtubeTransportOnce sync.Once
-	youtubeTransport     *http.Transport
-	youtubeTransportErr  error
-)
-
-func NewYouTubeHTTPClient(timeout time.Duration) (*http.Client, error) {
-	transport, err := getYouTubeTransport()
-	if err != nil {
-		metrics.ObserveProxyEvent(youtubeProxyScope, "transport_init", err)
-		return nil, err
+// NewTransport owns its connection pool and uses the process proxy settings
+// unless the caller supplies a provider-specific proxy policy.
+func NewTransport() *http.Transport {
+	return &http.Transport{
+		Proxy:             http.ProxyFromEnvironment,
+		DialContext:       (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2: true, MaxIdleConns: 100, IdleConnTimeout: 90 * time.Second,
+		TLSHandshakeTimeout: 10 * time.Second, ExpectContinueTimeout: time.Second,
 	}
-	metrics.ObserveProxyEvent(youtubeProxyScope, "transport_init", nil)
-
-	httpClient := &http.Client{
-		Transport: &observedRoundTripper{
-			base:         transport,
-			scope:        youtubeProxyScope,
-			proxyEnabled: transport.Proxy != nil,
-		},
-		Timeout: timeout,
-	}
-	return httpClient, nil
 }
 
-func getYouTubeTransport() (*http.Transport, error) {
-	youtubeTransportOnce.Do(func() {
-		base, ok := http.DefaultTransport.(*http.Transport)
-		if !ok {
-			youtubeTransportErr = errors.New("default http transport has unexpected type")
-			metrics.ObserveProxyError(youtubeProxyScope, "transport_init", "invalid_default_transport")
-			return
-		}
-
-		transport := base.Clone()
-
-		pool, err := NewProxyPool(os.Getenv(youtubeProxyURLsEnv))
-		if err != nil {
-			youtubeTransportErr = errors.Wrap(err, "failed to build youtube proxy pool")
-			metrics.ObserveProxyError(youtubeProxyScope, "transport_init", "pool_build_failed")
-			return
-		}
-
-		if pool != nil && pool.Len() > 0 {
-			transport.Proxy = pool.Proxy
-			transport.MaxIdleConns = 128
-			transport.MaxIdleConnsPerHost = 32
-		}
-
-		youtubeTransport = transport
-	})
-
-	return youtubeTransport, youtubeTransportErr
+// NewYouTubeHTTPClient creates an independent transport. Only clients built
+// from the same pool share a round-robin cursor. A nil pool connects directly.
+func (p *ProxyPool) NewYouTubeHTTPClient(timeout time.Duration) *http.Client {
+	var recorder *metrics.Recorder
+	if p != nil {
+		recorder = p.recorder
+	}
+	transport := NewTransport()
+	transport.Proxy = nil
+	client := &http.Client{Transport: transport, Timeout: timeout}
+	if p.Len() > 0 {
+		transport.Proxy = p.Proxy
+		transport.MaxIdleConns = 128
+		transport.MaxIdleConnsPerHost = 32
+		client.Transport = &observedRoundTripper{Transport: transport, recorder: recorder}
+	}
+	recorder.ObserveProxyEvent(youtubeProxyScope, "transport_init", nil)
+	return client
 }
 
 type observedRoundTripper struct {
-	base         http.RoundTripper
-	scope        string
-	proxyEnabled bool
+	*http.Transport
+	recorder *metrics.Recorder
 }
 
 func (rt *observedRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	resp, err := rt.base.RoundTrip(req)
-	if err == nil || !rt.proxyEnabled {
-		return resp, err
+	resp, err := rt.Transport.RoundTrip(req)
+	if err != nil {
+		rt.recorder.ObserveProxyError(youtubeProxyScope, "request", classifyRequestError(err))
 	}
-
-	metrics.ObserveProxyError(rt.scope, "request", classifyRequestError(err))
 	return resp, err
 }
 

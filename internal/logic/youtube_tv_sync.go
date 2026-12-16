@@ -14,8 +14,10 @@ import (
 
 	"github.com/aarondl/null/v9"
 	"github.com/cufee/feedlr-yt/internal/api/sponsorblock"
+	"github.com/cufee/feedlr-yt/internal/api/youtube"
 	"github.com/cufee/feedlr-yt/internal/api/youtube/lounge"
 	"github.com/cufee/feedlr-yt/internal/database"
+	"github.com/cufee/feedlr-yt/internal/database/models"
 	"github.com/cufee/feedlr-yt/internal/metrics"
 	"github.com/cufee/feedlr-yt/internal/netproxy"
 	"github.com/cufee/feedlr-yt/internal/types"
@@ -69,8 +71,6 @@ const (
 	tvSyncStateDisabled       = "disabled_by_user"
 	tvSyncStateError          = "error"
 )
-
-var DefaultYouTubeTVSync *YouTubeTVSyncService
 
 type tvSyncWorker struct {
 	cancel context.CancelFunc
@@ -193,12 +193,6 @@ func (r *tvSyncRuntime) clearCurrentVideo() {
 	r.mu.Unlock()
 }
 
-func (r *tvSyncRuntime) setCurrentPlaybackState(state string) {
-	r.mu.Lock()
-	r.currentPlaybackState = state
-	r.mu.Unlock()
-}
-
 func (r *tvSyncRuntime) currentPlaybackSnapshot() (string, string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -258,9 +252,10 @@ func (r *tvSyncRuntime) videoRuntime(videoID string) *tvSyncVideoRuntime {
 }
 
 type YouTubeTVSyncService struct {
-	db     youTubeTVSyncStore
-	crypto *youtubeSyncCrypto
-	lounge *lounge.Client
+	db      youTubeTVSyncStore
+	crypto  *youtubeSyncCrypto
+	lounge  *lounge.Client
+	sponsor *sponsorblock.Client
 
 	noEventTimeout         time.Duration
 	watchdogPollInterval   time.Duration
@@ -269,9 +264,15 @@ type YouTubeTVSyncService struct {
 	reconnectMax           time.Duration
 
 	metrics  *tvSyncMetrics
+	recorder *metrics.Recorder
 	metadata *tvMetadataImporter
 
+	tickMu        sync.Mutex
 	workersMu     sync.Mutex
+	lifetime      context.Context
+	cancel        context.CancelFunc
+	stopped       bool
+	tasks         sync.WaitGroup
 	workers       map[string]*tvSyncWorker
 	connectionsMu sync.Mutex
 	connections   map[string]*tvSyncConnection
@@ -284,13 +285,9 @@ type YouTubeTVSyncService struct {
 
 type youTubeTVSyncStore interface {
 	database.YouTubeTVSyncClient
-	database.ViewsClient
 	database.SettingsClient
-}
-
-type watchLaterCleanupDB interface {
-	database.PlaylistsClient
-	database.VideosClient
+	GetUserViews(context.Context, string, ...string) ([]*models.View, error)
+	PatchViewState(context.Context, string, string, database.ViewStatePatch) (database.ViewState, error)
 }
 
 type tvSyncMetrics struct {
@@ -303,22 +300,21 @@ type tvSyncMetrics struct {
 
 // NewYouTubeTVSyncService returns nil when the encryption secret is not
 // configured; TV progress sync is disabled in that case.
-func NewYouTubeTVSyncService(db database.Client) (*YouTubeTVSyncService, error) {
-	if os.Getenv("YOUTUBE_SYNC_ENCRYPTION_SECRET") == "" {
+func NewYouTubeTVSyncService(db database.Client, yt *youtube.Client, sponsor *sponsorblock.Client, replicaID string, pool *netproxy.ProxyPool, recorder *metrics.Recorder) (*YouTubeTVSyncService, error) {
+	secret := os.Getenv("YOUTUBE_SYNC_ENCRYPTION_SECRET")
+	if secret == "" {
 		return nil, nil
 	}
-
-	loungeHTTPClient, err := netproxy.NewYouTubeHTTPClient(0)
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to initialize youtube lounge http client")
+	if strings.TrimSpace(replicaID) == "" {
+		return nil, errors.New("replica ID is required for TV sync")
 	}
 
 	service := &YouTubeTVSyncService{
-		db: db,
-		crypto: newYouTubeSyncCrypto(
-			os.Getenv("YOUTUBE_SYNC_ENCRYPTION_SECRET"),
-		),
-		lounge:                 lounge.NewClient(loungeHTTPClient),
+		db:                     db,
+		crypto:                 newYouTubeSyncCrypto(secret),
+		sponsor:                sponsor,
+		recorder:               recorder,
+		lounge:                 lounge.NewClient(pool.NewYouTubeHTTPClient(0), recorder),
 		noEventTimeout:         tvSyncNoEventTimeout,
 		watchdogPollInterval:   5 * time.Second,
 		nowPlayingPollInterval: tvSyncNowPlayingPollInterval,
@@ -327,10 +323,12 @@ func NewYouTubeTVSyncService(db database.Client) (*YouTubeTVSyncService, error) 
 		metrics:                &tvSyncMetrics{},
 		workers:                map[string]*tvSyncWorker{},
 		replicas:               db,
-		replicaID:              ReplicaID,
+		replicaID:              replicaID,
 	}
 
-	service.metadata = newTVMetadataImporter(db, service.persistTVProgress)
+	if yt != nil {
+		service.metadata = newTVMetadataImporter(db, yt, service.persistTVProgress)
+	}
 	return service, nil
 }
 
@@ -433,6 +431,11 @@ func (s *YouTubeTVSyncService) SetEnabled(ctx context.Context, userID string, en
 }
 
 func (s *YouTubeTVSyncService) RunLifecycleTick(ctx context.Context) error {
+	ctx, done := s.beginTask(ctx)
+	if done == nil {
+		return nil
+	}
+	defer done()
 	accounts, err := s.db.ListEnabledYouTubeTVSyncAccounts(ctx, 0)
 	if err != nil {
 		return err
@@ -443,6 +446,9 @@ func (s *YouTubeTVSyncService) RunLifecycleTick(ctx context.Context) error {
 
 	inactiveCutoff := time.Now().UTC().AddDate(0, 0, -tvSyncUserInactiveDays)
 	for _, account := range accounts {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		lastActivity, err := s.db.GetUserLastSessionActivity(ctx, account.UserID)
 		if err != nil && !database.IsErrNotFound(err) {
 			log.Warn().Err(err).Str("userID", account.UserID).Msg("failed to fetch session activity for tv sync")
@@ -470,7 +476,8 @@ func (s *YouTubeTVSyncService) RunLifecycleTick(ctx context.Context) error {
 				LastError:        "",
 				LastUserActivity: null.TimeFrom(lastActivity.Time),
 			})
-			s.kickConnectionTick()
+			// A serving replica picks this up on its next connection tick.
+			// Standalone schedulers have no command loop to service a lease.
 			continue
 		}
 
@@ -488,6 +495,22 @@ func (s *YouTubeTVSyncService) RunLifecycleTick(ctx context.Context) error {
 }
 
 func (s *YouTubeTVSyncService) RunConnectionTick(ctx context.Context) error {
+	ctx, done := s.beginTask(ctx)
+	if done == nil {
+		return nil
+	}
+	defer done()
+	return s.reconcileConnections(ctx)
+}
+
+func (s *YouTubeTVSyncService) reconcileConnections(ctx context.Context) error {
+	// Pairing kicks and scheduled ticks can race. Only one may claim leases
+	// for this replica at a time.
+	s.tickMu.Lock()
+	defer s.tickMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// Reconciliation needs the complete desired set, not a rotating first page.
 	accounts, err := s.db.ListEnabledYouTubeTVSyncAccounts(ctx, 0)
 	if err != nil {
@@ -513,7 +536,6 @@ func (s *YouTubeTVSyncService) RunConnectionTick(ctx context.Context) error {
 			continue
 		}
 		toStop = append(toStop, worker)
-		delete(s.workers, userID)
 	}
 	for userID := range desired {
 		if _, ok := s.workers[userID]; !ok {
@@ -521,40 +543,34 @@ func (s *YouTubeTVSyncService) RunConnectionTick(ctx context.Context) error {
 		}
 	}
 	s.workersMu.Unlock()
-
-	// Start only the accounts whose lease this replica holds.
-	var claimed []string
-	for _, userID := range candidates {
-		if s.replicas == nil {
-			claimed = append(claimed, userID)
-			continue
-		}
-		ok, err := s.replicas.ClaimYouTubeTVSyncLease(ctx, userID, s.replicaID, tvSyncLeaseDuration)
-		if err != nil {
-			log.Warn().Err(err).Str("userID", userID).Msg("tv sync lease claim failed")
-			continue
-		}
-		if ok {
-			claimed = append(claimed, userID)
-		}
-	}
-
-	s.workersMu.Lock()
-	for _, userID := range claimed {
-		if _, ok := s.workers[userID]; ok {
-			continue
-		}
-
-		workerCtx, cancel := context.WithCancel(context.Background())
-		worker := &tvSyncWorker{cancel: cancel, done: make(chan struct{})}
-		s.workers[userID] = worker
-
-		go s.runWorker(workerCtx, userID, worker)
-	}
-	s.workersMu.Unlock()
-
 	for _, worker := range toStop {
 		worker.cancel()
+	}
+
+	// Start only the accounts whose lease this replica holds.
+	for _, userID := range candidates {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if s.replicas != nil {
+			ok, err := s.replicas.ClaimYouTubeTVSyncLease(ctx, userID, s.replicaID, tvSyncLeaseDuration)
+			if err != nil {
+				log.Warn().Err(err).Str("userID", userID).Msg("tv sync lease claim failed")
+				continue
+			}
+			if !ok {
+				continue
+			}
+		}
+
+		// A worker outlives the tick. Even a claim racing shutdown must be
+		// released, so start it with the (possibly canceled) service context.
+		workerCtx, cancel := context.WithCancel(s.lifetime)
+		worker := &tvSyncWorker{cancel: cancel, done: make(chan struct{})}
+		s.workersMu.Lock()
+		s.workers[userID] = worker
+		s.workersMu.Unlock()
+		s.tasks.Go(func() { s.runWorker(workerCtx, userID, worker) })
 	}
 
 	return nil
@@ -573,11 +589,16 @@ func (s *YouTubeTVSyncService) DecryptLoungeToken(account *database.YouTubeTVSyn
 }
 
 func (s *YouTubeTVSyncService) kickConnectionTick() {
+	ctx, done := s.beginTask(context.Background())
+	if done == nil {
+		return
+	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), tvSyncConnectionKickTimeout)
+		defer done()
+		ctx, cancel := context.WithTimeout(ctx, tvSyncConnectionKickTimeout)
 		defer cancel()
 
-		if err := s.RunConnectionTick(ctx); err != nil {
+		if err := s.reconcileConnections(ctx); err != nil && !stdErrors.Is(err, context.Canceled) {
 			log.Warn().Err(err).Msg("failed to run tv sync connection kick")
 		}
 	}()
@@ -587,14 +608,13 @@ func (s *YouTubeTVSyncService) stopWorker(userID string) {
 	s.removeTVConnection(userID, nil)
 	s.workersMu.Lock()
 	worker, ok := s.workers[userID]
-	if ok {
-		delete(s.workers, userID)
-	}
 	s.workersMu.Unlock()
 	if !ok {
 		return
 	}
 
+	// Keep the worker registered until it releases its lease. Otherwise its
+	// cleanup could release a replacement worker's lease on this replica.
 	worker.cancel()
 	select {
 	case <-worker.done:
@@ -605,10 +625,13 @@ func (s *YouTubeTVSyncService) stopWorker(userID string) {
 func (s *YouTubeTVSyncService) runWorker(ctx context.Context, userID string, worker *tvSyncWorker) {
 	defer close(worker.done)
 	defer s.unregisterWorker(userID, worker)
+	var renewals sync.WaitGroup
 	if s.replicas != nil {
 		defer s.releaseLease(userID)
-		go s.renewLease(ctx, userID, worker)
+		renewals.Go(func() { s.renewLease(ctx, userID, worker) })
+		defer renewals.Wait()
 	}
+	defer worker.cancel()
 
 	backoff := s.reconnectMin
 	for {
@@ -698,20 +721,40 @@ func (s *YouTubeTVSyncService) releaseLease(userID string) {
 	}
 }
 
-// Shutdown stops this replica's workers and releases their leases, so another
-// replica can take over without waiting for them to expire.
+// beginTask registers a scheduler entry point before shutdown can start
+// waiting. Its children (workers and commands) join the same wait group.
+func (s *YouTubeTVSyncService) beginTask(ctx context.Context) (context.Context, func()) {
+	s.workersMu.Lock()
+	defer s.workersMu.Unlock()
+	if s.stopped {
+		return nil, nil
+	}
+	if s.lifetime == nil {
+		s.lifetime, s.cancel = context.WithCancel(context.Background())
+	}
+	s.tasks.Add(1)
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(s.lifetime, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+		s.tasks.Done()
+	}
+}
+
+// Shutdown stops background work and waits for lease releases and pending
+// database operations before the caller closes the database.
 func (s *YouTubeTVSyncService) Shutdown() {
 	s.workersMu.Lock()
-	var userIDs []string
-	for userID := range s.workers {
-		userIDs = append(userIDs, userID)
+	s.stopped = true
+	if s.cancel != nil {
+		s.cancel()
 	}
 	s.workersMu.Unlock()
-	var wg sync.WaitGroup
-	for _, userID := range userIDs {
-		wg.Go(func() { s.stopWorker(userID) })
+	s.tasks.Wait()
+	if s.metadata != nil {
+		s.metadata.shutdown()
 	}
-	wg.Wait()
 }
 
 func (s *YouTubeTVSyncService) unregisterWorker(userID string, worker *tvSyncWorker) {
@@ -1297,13 +1340,14 @@ func isUnknownVideoProgressError(err error) bool {
 	if err == nil {
 		return false
 	}
-	return strings.Contains(strings.ToLower(err.Error()), "foreign key constraint failed")
+	// PatchViewState reads the video's duration before writing the view.
+	return database.IsErrNotFound(err) || strings.Contains(strings.ToLower(err.Error()), "foreign key constraint failed")
 }
 
 func (s *YouTubeTVSyncService) processSponsorSkip(ctx context.Context, userID, videoID string, state *tvSyncVideoRuntime, playback lounge.PlaybackEvent, session *lounge.Session, now time.Time, categories []sponsorblock.Category) {
 	if !state.sponsorLoaded {
 		state.sponsorLoaded = true
-		state.sponsorSegments = s.loadSponsorSegments(videoID, categories)
+		state.sponsorSegments = s.loadSponsorSegments(ctx, videoID, categories)
 	}
 	if len(state.sponsorSegments) == 0 {
 		return
@@ -1335,15 +1379,12 @@ func (s *YouTubeTVSyncService) processSponsorSkip(ctx context.Context, userID, v
 	}
 }
 
-func (s *YouTubeTVSyncService) loadSponsorSegments(videoID string, categories []sponsorblock.Category) []tvSyncSegment {
-	if len(categories) == 0 {
-		return nil
-	}
-	if sponsorblock.C == nil {
+func (s *YouTubeTVSyncService) loadSponsorSegments(ctx context.Context, videoID string, categories []sponsorblock.Category) []tvSyncSegment {
+	if len(categories) == 0 || s.sponsor == nil {
 		return nil
 	}
 
-	raw, err := sponsorblock.C.GetVideoSegments(videoID, categories...)
+	raw, err := s.sponsor.GetVideoSegmentsContext(ctx, videoID, categories...)
 	if err != nil {
 		return nil
 	}
@@ -1422,7 +1463,7 @@ func (s *YouTubeTVSyncService) recordConnect(userID string) {
 		return
 	}
 	total := s.metrics.connects.Add(1)
-	metrics.ObserveTVSyncEvent("connect", nil)
+	s.recorder.ObserveTVSyncEvent("connect", nil)
 	log.Info().
 		Str("userID", userID).
 		Uint64("connect_total", total).
@@ -1434,7 +1475,7 @@ func (s *YouTubeTVSyncService) recordDisconnect(userID, state string, err error)
 		return
 	}
 	total := s.metrics.disconnects.Add(1)
-	metrics.ObserveTVSyncEvent("disconnect_"+state, err)
+	s.recorder.ObserveTVSyncEvent("disconnect_"+state, err)
 	entry := log.Info().
 		Str("userID", userID).
 		Str("state", state).
@@ -1450,7 +1491,7 @@ func (s *YouTubeTVSyncService) recordReconnect(userID string, err error) {
 		return
 	}
 	total := s.metrics.reconnects.Add(1)
-	metrics.ObserveTVSyncEvent("reconnect", err)
+	s.recorder.ObserveTVSyncEvent("reconnect", err)
 	log.Info().
 		Str("userID", userID).
 		Str("reason", sanitizeError(err)).
@@ -1463,7 +1504,7 @@ func (s *YouTubeTVSyncService) recordProgressUpdate(userID, videoID string, inco
 		return
 	}
 	total := s.metrics.progressUpdates.Add(1)
-	metrics.ObserveTVSyncEvent("progress_update", nil)
+	s.recorder.ObserveTVSyncEvent("progress_update", nil)
 	log.Debug().
 		Str("userID", userID).
 		Str("videoID", videoID).
@@ -1478,7 +1519,7 @@ func (s *YouTubeTVSyncService) recordSponsorSkip(userID, videoID string, start, 
 		return
 	}
 	total := s.metrics.sponsorSkips.Add(1)
-	metrics.ObserveTVSyncEvent("sponsor_skip", nil)
+	s.recorder.ObserveTVSyncEvent("sponsor_skip", nil)
 	log.Debug().
 		Str("userID", userID).
 		Str("videoID", videoID).

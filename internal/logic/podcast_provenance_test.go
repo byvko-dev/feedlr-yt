@@ -20,9 +20,10 @@ import (
 	"github.com/cufee/feedlr-yt/internal/database"
 )
 
-func podcastValidationFixture(t *testing.T, hostURL string) (database.Client, podcastInput) {
+func podcastValidationFixture(t *testing.T, hostURL string) (*Library, podcastInput) {
 	t.Helper()
-	db := podcastLogicFixture(t)
+	library := podcastLogicFixture(t)
+	db := library.DB
 	ctx := context.Background()
 	v, err := db.GetVideoByID(ctx, "episode")
 	if err != nil {
@@ -36,7 +37,7 @@ func podcastValidationFixture(t *testing.T, hostURL string) (database.Client, po
 	if err != nil {
 		t.Fatal(err)
 	}
-	return db, input
+	return library, input
 }
 
 func TestPodcastByteSamplesDetectChangesWithSameValidators(t *testing.T) {
@@ -49,7 +50,8 @@ func TestPodcastByteSamplesDetectChangesWithSameValidators(t *testing.T) {
 	}))
 	defer host.Close()
 	ctx := context.Background()
-	first, err := probePodcastAudio(ctx, host.URL)
+	podcasts := NewPodcasts(nil, nil, nil)
+	first, err := podcasts.probePodcastAudio(ctx, host.URL)
 	if err != nil || first.SampleHash == "" || first.Length != int64(len(data)) {
 		t.Fatalf("probe %+v: %v", first, err)
 	}
@@ -64,7 +66,7 @@ func TestPodcastByteSamplesDetectChangesWithSameValidators(t *testing.T) {
 	// A host reusing validators and duration still cannot conceal a changed
 	// sampled interior byte. This is separate from the complete audio hash.
 	data[len(data)/2] ^= 1
-	second, err := probePodcastAudio(ctx, host.URL)
+	second, err := podcasts.probePodcastAudio(ctx, host.URL)
 	if err != nil || second.SampleHash == first.SampleHash || second.ETag != first.ETag || second.Length != first.Length {
 		t.Fatalf("changed audio not detected: %+v, %v", second, err)
 	}
@@ -82,13 +84,13 @@ func TestPodcastValidationSharedAcrossListenersAndPolling(t *testing.T) {
 		http.ServeContent(w, r, "audio.mp3", time.Unix(100, 0), bytes.NewReader(data))
 	}))
 	defer host.Close()
-	db, input := podcastValidationFixture(t, host.URL)
+	library, input := podcastValidationFixture(t, host.URL)
 	var group sync.WaitGroup
 	for i := 0; i < 16; i++ {
 		group.Add(1)
 		go func() {
 			defer group.Done()
-			validated, err := revalidatePodcastInput(context.Background(), db, input, false)
+			validated, err := library.revalidatePodcastInput(context.Background(), input, false)
 			if err != nil || validated.validation.Fingerprint == "" || validated.transcriptKey == input.transcriptKey {
 				t.Errorf("validation did not select rendition input: %+v %v", validated.validation, err)
 			}
@@ -99,10 +101,10 @@ func TestPodcastValidationSharedAcrossListenersAndPolling(t *testing.T) {
 		t.Fatalf("listeners did not share one check: %d requests", requests.Load())
 	}
 	for i := 0; i < 4; i++ {
-		if _, err := GetPodcastSegmentStatus(context.Background(), db, "episode"); err != nil {
+		if _, err := library.GetPodcastSegmentStatus(context.Background(), "episode"); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := revalidatePodcastInput(context.Background(), db, input, false); err != nil {
+		if _, err := library.revalidatePodcastInput(context.Background(), input, false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -123,7 +125,8 @@ func TestPodcastExpiredValidationAndPublisherContentInvalidation(t *testing.T) {
 		http.ServeContent(w, r, "audio.mp3", time.Unix(100, 0), bytes.NewReader(data))
 	}))
 	defer host.Close()
-	db, _ := podcastValidationFixture(t, host.URL)
+	library, _ := podcastValidationFixture(t, host.URL)
+	db := library.DB
 	ctx := context.Background()
 	if err := db.UpsertPodcastTranscript(ctx, database.PodcastTranscript{VideoID: "episode", URL: host.URL + "/text", MIMEType: "text/vtt"}); err != nil {
 		t.Fatal(err)
@@ -132,7 +135,7 @@ func TestPodcastExpiredValidationAndPublisherContentInvalidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldAudio, err := probePodcastAudio(ctx, host.URL)
+	oldAudio, err := library.Podcasts.probePodcastAudio(ctx, host.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +145,7 @@ func TestPodcastExpiredValidationAndPublisherContentInvalidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	old, _ := loadPodcastInput(ctx, db, "episode")
-	current, err := revalidatePodcastInput(ctx, db, old, false)
+	current, err := library.revalidatePodcastInput(ctx, old, false)
 	if err != nil || current.transcriptKey == old.transcriptKey || current.jobKey == old.jobKey {
 		t.Fatalf("publisher byte change did not invalidate input: %v", err)
 	}
@@ -184,7 +187,7 @@ func TestPodcastValidationHostCapabilitiesAndFailure(t *testing.T) {
 			defer host.Close()
 			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 			defer cancel()
-			_, err := probePodcastAudio(ctx, host.URL)
+			_, err := NewPodcasts(nil, nil, nil).probePodcastAudio(ctx, host.URL)
 			wantSuccess := mode == "no HEAD" || mode == "strong no ranges"
 			if (err == nil) != wantSuccess {
 				t.Fatalf("probe: %v", err)
@@ -194,9 +197,6 @@ func TestPodcastValidationHostCapabilitiesAndFailure(t *testing.T) {
 }
 
 func TestPodcastRenditionChangesBeforePaidTranscription(t *testing.T) {
-	previous := openrouter.DefaultClient
-	openrouter.DefaultClient = openrouter.New("unused-test-key", "test-model")
-	t.Cleanup(func() { openrouter.DefaultClient = previous })
 	data := bytes.Repeat([]byte("audio"), 50000)
 	version := `"v1"`
 	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -204,14 +204,16 @@ func TestPodcastRenditionChangesBeforePaidTranscription(t *testing.T) {
 		http.ServeContent(w, r, "audio.mp3", time.Unix(100, 0), bytes.NewReader(data))
 	}))
 	defer host.Close()
-	db, input := podcastValidationFixture(t, host.URL)
+	library, input := podcastValidationFixture(t, host.URL)
+	library.Podcasts = NewPodcasts(nil, openrouter.New("unused-test-key", "test-model"), nil)
+	db := library.DB
 	ctx := context.Background()
-	input, err := revalidatePodcastInput(ctx, db, input, false)
+	input, err := library.revalidatePodcastInput(ctx, input, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	version = `"v2"`
-	_, err = generatePodcastTranscript(ctx, db, input)
+	_, err = library.Podcasts.generatePodcastTranscriptChunks(ctx, db, input, nil)
 	var failure *podcastProcessingError
 	if !errors.As(err, &failure) || failure.code != "source_changed" {
 		t.Fatalf("changed rendition should stop before FFmpeg/provider: %v", err)
@@ -223,7 +225,7 @@ func TestPodcastRenditionChangesBeforePaidTranscription(t *testing.T) {
 	if _, claimed, err := db.ClaimPodcastProcessingJob(ctx, "unexpected", podcastJobLease); err != nil || claimed {
 		t.Fatalf("rendition changes must not create a job/download chain: %v", err)
 	}
-	current, err = revalidatePodcastInput(ctx, db, current, true)
+	current, err = library.revalidatePodcastInput(ctx, current, true)
 	if err != nil || current.transcriptKey == input.transcriptKey {
 		t.Fatalf("explicit source-change retry must revalidate despite TTL: %v", err)
 	}

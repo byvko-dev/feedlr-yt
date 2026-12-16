@@ -11,7 +11,6 @@ import (
 	"github.com/aarondl/null/v9"
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/database/models"
-	"github.com/gofiber/fiber/v3"
 )
 
 type mediaAssetDB struct {
@@ -19,10 +18,10 @@ type mediaAssetDB struct {
 	enclosure, artwork string
 }
 
-func (db mediaAssetDB) GetVideoByID(context.Context, string, ...database.VideoQuery) (*models.Video, error) {
+func (db mediaAssetDB) GetVideoByID(context.Context, string, ...string) (*models.Video, error) {
 	return &models.Video{ID: "pe_episode", Type: "podcast_episode", MediaURL: null.StringFrom(db.enclosure)}, nil
 }
-func (db mediaAssetDB) GetChannel(context.Context, string, ...database.ChannelQuery) (*models.Channel, error) {
+func (db mediaAssetDB) GetChannel(context.Context, string, ...string) (*models.Channel, error) {
 	return &models.Channel{Thumbnail: db.artwork}, nil
 }
 
@@ -33,15 +32,9 @@ func TestMediaAssetsPreserveImageHEADAndCacheHeaders(t *testing.T) {
 		_, _ = w.Write(image)
 	}))
 	defer upstream.Close()
-	m := mediaAssets{db: mediaAssetDB{artwork: upstream.URL}, http: upstream.Client()}
-	app := fiber.New()
-	app.Get("/thumb/channel/:id", m.channelThumbnail)
-	app.Head("/thumb/channel/:id", m.channelThumbnail)
+	app := mediaTestApp(t, &Media{db: mediaAssetDB{artwork: upstream.URL}, http: upstream.Client()}, "")
 	for _, method := range []string{"GET", "HEAD"} {
-		response, err := app.Test(httptest.NewRequest(method, "/thumb/channel/creator", nil))
-		if err != nil {
-			t.Fatal(err)
-		}
+		response := mediaRequest(app, httptest.NewRequest(method, "/thumb/channel/creator", nil))
 		data, _ := io.ReadAll(response.Body)
 		response.Body.Close()
 		if response.StatusCode != 200 || response.Header.Get("Content-Type") != "image/jpeg" || response.ContentLength != int64(len(image)) {
@@ -57,17 +50,11 @@ func TestMediaAssetsPreserveImageHEADAndCacheHeaders(t *testing.T) {
 }
 
 func TestPodcastEnclosureRedirectPreservesMediaNavigation(t *testing.T) {
-	m := mediaAssets{db: mediaAssetDB{enclosure: "https://audio.example.test/episode.mp3"}}
-	app := fiber.New()
-	app.Get("/media/stream/:id", m.stream)
-	app.Head("/media/stream/:id", m.stream)
+	app := mediaTestApp(t, &Media{db: mediaAssetDB{enclosure: "https://audio.example.test/episode.mp3"}}, "")
 	for _, method := range []string{"GET", "HEAD"} {
 		request := httptest.NewRequest(method, "/media/stream/pe_episode", nil)
 		request.Header.Set("Range", "bytes=10-20")
-		response, err := app.Test(request)
-		if err != nil {
-			t.Fatal(err)
-		}
+		response := mediaRequest(app, request)
 		response.Body.Close()
 		if response.StatusCode != 302 || response.Header.Get("Location") != "https://audio.example.test/episode.mp3" || !strings.Contains(response.Header.Get("Cache-Control"), "max-age=300") {
 			t.Fatalf("%s enclosure response: %d %v", method, response.StatusCode, response.Header)

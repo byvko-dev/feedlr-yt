@@ -13,7 +13,6 @@ import (
 
 	"github.com/cufee/feedlr-yt/internal/api/openrouter"
 	"github.com/cufee/feedlr-yt/internal/database"
-	"github.com/cufee/feedlr-yt/internal/metrics"
 )
 
 const podcastProgressiveVersion = "podcast-progressive-v1"
@@ -101,11 +100,11 @@ type podcastScanPiece struct {
 
 type podcastChunkScanner func(context.Context, podcastScanInput, string, string, func(podcastScanPiece) error) ([]podcastScanPiece, error)
 
-func inferPodcastChunkSegments(ctx context.Context, input podcastScanInput, notes, title string, publish func(podcastScanPiece) error) ([]podcastScanPiece, error) {
-	if openrouter.DefaultClient == nil {
+func (p *Podcasts) inferPodcastChunkSegments(ctx context.Context, input podcastScanInput, notes, title string, publish func(podcastScanPiece) error) ([]podcastScanPiece, error) {
+	if p.ai == nil {
 		return nil, errors.New("segment provider unavailable")
 	}
-	d := &segmentDetector{client: openrouter.DefaultClient, cues: input.Cues, title: title, notes: notes, progressive: &input, sharedCalls: input.Calls, limiter: input.Limiter}
+	d := &segmentDetector{client: p.ai, recorder: p.recorder, cues: input.Cues, title: title, notes: notes, progressive: &input, sharedCalls: input.Calls, limiter: input.Limiter}
 	return detectPodcastChunk(ctx, d, input, publish)
 }
 
@@ -263,9 +262,9 @@ func (p *podcastProcessor) scanProgressiveCore(ctx context.Context, source podca
 			return ctx.Err()
 		}
 	}
-	result, err := p.db.GetPodcastSegmentAnalysis(ctx, source.video.ID, key, podcastModel(), podcastSegmentsPromptVersion)
+	result, err := p.DB.GetPodcastSegmentAnalysis(ctx, source.video.ID, key, p.Podcasts.model, podcastSegmentsPromptVersion)
 	if err == nil && result.Status == database.PodcastSegmentReady {
-		data, loadErr := p.db.GetPodcastSegmentAnalysisInputs(ctx, result.ID)
+		data, loadErr := p.DB.GetPodcastSegmentAnalysisInputs(ctx, result.ID)
 		var cache podcastCoreCache
 		if loadErr != nil {
 			_ = send(podcastScanEvent{Index: input.CoreIndex, Err: loadErr})
@@ -309,16 +308,16 @@ func (p *podcastProcessor) scanProgressiveCore(ctx context.Context, source podca
 		err = validatePodcastPieces(pieces, input)
 	}
 	if err == nil {
-		analysis, _, e := p.db.AcquirePodcastSegmentAnalysis(ctx, source.video.ID, key, source.video.MediaURL.String, podcastModel(), podcastSegmentsPromptVersion)
+		analysis, _, e := p.DB.AcquirePodcastSegmentAnalysis(ctx, source.video.ID, key, source.video.MediaURL.String, p.Podcasts.model, podcastSegmentsPromptVersion)
 		if e == nil {
 			data, _ := json.Marshal(podcastCoreCache{Version: podcastProgressiveVersion, SourceKey: source.transcriptKey, CoreHash: coreHash, ContextHash: contextHash, CoreIndex: input.CoreIndex, FirstChunk: input.FirstChunk, LastChunk: input.LastChunk, Pieces: pieces})
-			e = p.db.SetPodcastSegmentAnalysisInputs(ctx, analysis.ID, data)
+			e = p.DB.SetPodcastSegmentAnalysisInputs(ctx, analysis.ID, data)
 			if e == nil {
 				var segments []database.PodcastSegment
 				for _, piece := range pieces {
 					segments = append(segments, piece.Segments...)
 				}
-				e = p.db.CompletePodcastSegmentAnalysis(ctx, analysis.ID, database.PodcastSegmentReady, "", mergePodcastSegments(segments))
+				e = p.DB.CompletePodcastSegmentAnalysis(ctx, analysis.ID, database.PodcastSegmentReady, "", mergePodcastSegments(segments))
 			}
 		}
 		err = e
@@ -333,11 +332,11 @@ func (p *podcastProcessor) processProgressive(parent context.Context, job databa
 	var workers sync.WaitGroup
 	defer func() { cancel(); workers.Wait() }()
 	aggregateHash := hashTranscript(nil, source.transcriptKey, podcastProgressiveVersion, source.video.Description, source.video.Title)
-	analysis, _, err := p.db.AcquirePodcastSegmentAnalysis(ctx, job.VideoID, aggregateHash, source.video.MediaURL.String, job.Model, job.PromptVersion)
+	analysis, _, err := p.DB.AcquirePodcastSegmentAnalysis(ctx, job.VideoID, aggregateHash, source.video.MediaURL.String, job.Model, job.PromptVersion)
 	if err != nil {
 		return err
 	}
-	ok, err := p.db.UpdatePodcastProcessingJob(ctx, job.ID, job.Token, "preparing", aggregateHash, analysis.ID, job.DurationMS)
+	ok, err := p.DB.UpdatePodcastProcessingJob(ctx, job.ID, job.Token, "preparing", aggregateHash, analysis.ID, job.DurationMS)
 	if err != nil || !ok {
 		return processingError("lease_lost", err)
 	}
@@ -345,7 +344,7 @@ func (p *podcastProcessor) processProgressive(parent context.Context, job databa
 		return nil
 	}
 	inputs := map[string]any{"version": podcastProgressiveVersion, "transcript_source_key": source.transcriptKey, "scan_input_hash": aggregateHash, "source_fingerprint": source.validation.Fingerprint, "title_sha256": podcastSHA256([]byte(source.video.Title)), "notes_sha256": podcastSHA256([]byte(source.video.Description)), "model": job.Model, "prompt_version": job.PromptVersion, "prompts_sha256": podcastSHA256([]byte(segmentDiscoveryPrompt + "\x00" + segmentConfirmationPrompt + "\x00" + segmentBoundaryReviewPrompt + "\x00" + segmentResponsePrompt + "\x00" + sponsorExtractionPrompt))}
-	previousInputs, err := p.db.GetPodcastSegmentAnalysisInputs(ctx, analysis.ID)
+	previousInputs, err := p.DB.GetPodcastSegmentAnalysisInputs(ctx, analysis.ID)
 	if err != nil {
 		return err
 	}
@@ -369,7 +368,7 @@ func (p *podcastProcessor) processProgressive(parent context.Context, job databa
 		if err != nil {
 			return err
 		}
-		owned, err := p.db.SetPodcastProcessingAnalysisInputs(ctx, job.ID, job.Token, analysis.ID, data)
+		owned, err := p.DB.SetPodcastProcessingAnalysisInputs(ctx, job.ID, job.Token, analysis.ID, data)
 		if err != nil || !owned {
 			return processingError("lease_lost", err)
 		}
@@ -403,7 +402,7 @@ func (p *podcastProcessor) processProgressive(parent context.Context, job databa
 	notesCacheable := false
 	extractSponsors := p.extractSponsors
 	if extractSponsors == nil {
-		extractSponsors = extractPodcastSponsors
+		extractSponsors = p.Podcasts.extractPodcastSponsors
 	}
 	startNotes := func() {
 		notesStarted = true
@@ -445,7 +444,7 @@ func (p *podcastProcessor) processProgressive(parent context.Context, job databa
 			if resultErr != nil {
 				outcome = "failed"
 			}
-			metrics.ObservePodcastProcessingStage("scanning", outcome, time.Since(scanStart).Seconds())
+			p.Podcasts.recorder.ObservePodcastProcessingStage("scanning", outcome, time.Since(scanStart).Seconds())
 		}
 	}()
 	proofs, _ := inputs["generation_contexts"].(map[string]any)
@@ -480,7 +479,7 @@ func (p *podcastProcessor) processProgressive(parent context.Context, job databa
 		if hash == lastPublished {
 			return nil
 		}
-		ok, err := p.db.PublishPodcastSegmentAnalysis(ctx, job.ID, job.Token, analysis.ID, all)
+		ok, err := p.DB.PublishPodcastSegmentAnalysis(ctx, job.ID, job.Token, analysis.ID, all)
 		if err != nil || !ok {
 			return processingError("lease_lost", err)
 		}
@@ -488,7 +487,7 @@ func (p *podcastProcessor) processProgressive(parent context.Context, job databa
 		lastPublished = hash
 		if !firstPublished && len(all) > 0 {
 			firstPublished = true
-			metrics.ObservePodcastProcessingStage("first_confirmed", "ready", time.Since(prepStart).Seconds())
+			p.Podcasts.recorder.ObservePodcastProcessingStage("first_confirmed", "ready", time.Since(prepStart).Seconds())
 		}
 		return nil
 	}
@@ -531,7 +530,7 @@ func (p *podcastProcessor) processProgressive(parent context.Context, job databa
 				if scanStart.IsZero() {
 					scanStart = time.Now()
 				}
-				ok, e = p.db.UpdatePodcastProcessingJob(ctx, job.ID, job.Token, "scanning", aggregateHash, analysis.ID, input.DurationMS)
+				ok, e = p.DB.UpdatePodcastProcessingJob(ctx, job.ID, job.Token, "scanning", aggregateHash, analysis.ID, input.DurationMS)
 				if e != nil || !ok {
 					return processingError("lease_lost", e)
 				}
@@ -556,7 +555,7 @@ func (p *podcastProcessor) processProgressive(parent context.Context, job databa
 				if err := publish(); err != nil {
 					return err
 				}
-				ok, err := p.db.CompletePodcastProcessingAnalysis(ctx, job.ID, job.Token, analysis.ID, accepted)
+				ok, err := p.DB.CompletePodcastProcessingAnalysis(ctx, job.ID, job.Token, analysis.ID, accepted)
 				if err != nil || !ok {
 					return processingError("lease_lost", err)
 				}
@@ -564,7 +563,7 @@ func (p *podcastProcessor) processProgressive(parent context.Context, job databa
 				for _, segment := range accepted {
 					categories = append(categories, segment.Category)
 				}
-				metrics.ObservePodcastSegmentAnalysis("ready", time.Since(scanStart).Seconds(), categories)
+				p.Podcasts.recorder.ObservePodcastSegmentAnalysis("ready", time.Since(scanStart).Seconds(), categories)
 				return nil
 			}
 			return processingError("context_unresolved", nil)
@@ -592,7 +591,7 @@ func (p *podcastProcessor) processProgressive(parent context.Context, job databa
 			if result.err != nil {
 				outcome = "failed"
 			}
-			metrics.ObservePodcastProcessingStage("preparing", outcome, time.Since(prepStart).Seconds())
+			p.Podcasts.recorder.ObservePodcastProcessingStage("preparing", outcome, time.Since(prepStart).Seconds())
 			if result.err == nil {
 				completeContent = &result.content
 				if len(chunks) > 0 {
@@ -649,7 +648,7 @@ func (p *podcastProcessor) processProgressive(parent context.Context, job databa
 			if !scanStart.IsZero() {
 				phase = "scanning"
 			}
-			ok, e := p.db.UpdatePodcastProcessingJob(ctx, job.ID, job.Token, phase, aggregateHash, analysis.ID, chunk.DurationMS)
+			ok, e := p.DB.UpdatePodcastProcessingJob(ctx, job.ID, job.Token, phase, aggregateHash, analysis.ID, chunk.DurationMS)
 			if e != nil || !ok {
 				return processingError("lease_lost", e)
 			}

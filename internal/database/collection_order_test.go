@@ -1,81 +1,70 @@
 package database
 
 import (
-	"context"
-	"reflect"
 	"testing"
 
 	"github.com/cufee/feedlr-yt/internal/database/models"
+	"github.com/matryer/is"
 )
 
 func TestCollectionOrderingKeepsNewestFirstAndStablePages(t *testing.T) {
+	is, ctx := is.New(t), t.Context()
 	c := podcastProcessingFixture(t, 4)[0]
-	ctx := context.Background()
-	if _, err := c.CreateUser(ctx, "viewer", "viewer"); err != nil {
-		t.Fatal(err)
-	}
-	for _, fixture := range []struct{ id, sortID, stamp string }{
-		{"episode-0", "z", "2024-01-01 00:00:00"},
-		{"episode-1", "b", "2024-01-03 00:00:00"},
-		{"episode-2", "c", "2024-01-03 00:00:00"},
-		{"episode-3", "a", "2024-01-02 00:00:00"},
+	_, err := c.CreateUser(ctx, "viewer", "viewer")
+	is.NoErr(err)
+	for _, row := range []struct{ id, sortID, stamp string }{
+		{"episode-0", "z", "2024-01-01"},
+		{"episode-1", "b", "2024-01-03"},
+		{"episode-2", "c", "2024-01-03"},
+		{"episode-3", "a", "2024-01-02"},
 	} {
-		position := 10
-		if _, err := c.PatchViewState(ctx, "viewer", fixture.id, ViewStatePatch{Progress: &position}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := c.db.ExecContext(ctx, "UPDATE views SET id=$1,updated_at=$2 WHERE user_id='viewer' AND video_id=$3", "view-"+fixture.sortID, fixture.stamp, fixture.id); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := c.SetWatchLaterMembership(ctx, "viewer", fixture.id, true); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := c.db.ExecContext(ctx, "UPDATE playlist_items SET id=$1,created_at=$2 WHERE video_id=$3", "item-"+fixture.sortID, fixture.stamp, fixture.id); err != nil {
-			t.Fatal(err)
-		}
+		_, err := c.PatchViewState(ctx, "viewer", row.id, ViewStatePatch{Progress: new(10)})
+		is.NoErr(err)
+		_, err = c.conn.Exec(ctx, "UPDATE views SET id=?,updated_at=? WHERE video_id=?", row.sortID, row.stamp, row.id)
+		is.NoErr(err)
+		_, err = c.SetWatchLaterMembership(ctx, "viewer", row.id, true)
+		is.NoErr(err)
+		_, err = c.conn.Exec(ctx, "UPDATE playlist_items SET id=?,created_at=? WHERE video_id=?", row.sortID, row.stamp, row.id)
+		is.NoErr(err)
 	}
 	want := []string{"episode-2", "episode-1", "episode-3", "episode-0"}
-	checks := []struct {
-		name  string
-		query func() ([]*models.View, error)
-		want  []string
-	}{
-		{"all views", func() ([]*models.View, error) { return c.GetUserViews(ctx, "viewer") }, want},
-		{"recent limit", func() ([]*models.View, error) { return c.GetRecentUserViews(ctx, "viewer", 2) }, want[:2]},
-		{"filtered limit", func() ([]*models.View, error) {
-			return c.GetRecentUserViewsForVideoType(ctx, "viewer", "podcast_episode", false, 3)
-		}, want[:3]},
+	views, err := c.GetUserViews(ctx, "viewer")
+	is.NoErr(err)
+	var ids []string
+	for _, view := range views {
+		ids = append(ids, view.VideoID)
 	}
-	for _, check := range checks {
-		t.Run(check.name, func(t *testing.T) {
-			rows, err := check.query()
-			if err != nil {
-				t.Fatal(err)
-			}
-			ids := []string{}
-			for _, row := range rows {
-				ids = append(ids, row.VideoID)
-			}
-			if !reflect.DeepEqual(ids, check.want) {
-				t.Fatalf("ordering %v want %v", ids, check.want)
-			}
-		})
-	}
+	is.Equal(ids, want)
 	pl, err := c.GetPlaylistBySlug(ctx, "viewer", "watch-later")
-	if err != nil {
-		t.Fatal(err)
+	is.NoErr(err)
+	for offset, id := range want {
+		rows, err := c.GetWatchLaterItems(ctx, pl.ID, 1, offset)
+		is.NoErr(err)
+		is.Equal(len(rows), 1)
+		is.Equal(rows[0].Video.Channel.ID, "podcast")
+		is.Equal(rows[0].VideoID, id)
 	}
-	ids := []string{}
-	for _, offset := range []int{0, 2} {
-		rows, err := c.GetPlaylistItems(ctx, pl.ID, PlaylistItem.Limit(2), PlaylistItem.Offset(offset))
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, row := range rows {
-			ids = append(ids, row.VideoID)
-		}
+
+	// Only an existing playlist may clear its remote copy with an empty export.
+	exported, err := c.GetPlaylistExportVideoIDs(ctx, pl)
+	is.NoErr(err)
+	is.Equal(len(exported), 0)
+	_, err = c.conn.Exec(ctx, `UPDATE videos SET type='video', media_url=NULL, private=(id='episode-3') WHERE id <> 'episode-1'`)
+	is.NoErr(err)
+	exported, err = c.GetPlaylistExportVideoIDs(ctx, pl)
+	is.NoErr(err)
+	is.Equal(exported, []string{"episode-2", "episode-0"})
+	for source, id := range map[string]string{"all": "episode-2", "podcasts": "episode-1", "youtube": "episode-2"} {
+		page, err := c.GetRecentUserViews(ctx, "viewer", source, 1, 0)
+		is.NoErr(err)
+		is.True(len(page) == 1 && page[0].VideoID == id)
 	}
-	if !reflect.DeepEqual(ids, want) {
-		t.Fatalf("paged saved items %v want %v", ids, want)
-	}
+	page, err := c.GetRecentUserViews(ctx, "viewer", "youtube", 1, 1)
+	is.NoErr(err)
+	is.True(len(page) == 1 && page[0].VideoID == "episode-3")
+	_, err = c.GetPlaylistExportVideoIDs(ctx, &models.Playlist{ID: pl.ID, UserID: "other"})
+	is.True(IsErrNotFound(err))
+	is.NoErr(c.DeletePlaylist(ctx, pl.ID))
+	_, err = c.GetPlaylistExportVideoIDs(ctx, pl)
+	is.True(IsErrNotFound(err))
 }

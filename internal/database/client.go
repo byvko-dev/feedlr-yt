@@ -1,16 +1,15 @@
 package database
 
 import (
-	"database/sql"
-	"os"
-	"time"
+	"context"
 
-	"github.com/aarondl/sqlboiler/v4/boil"
-	"github.com/huandu/go-sqlbuilder"
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/lucsky/cuid"
+	"go.laravel.com/db"
+	"go.laravel.com/db/postgres"
 )
 
 type Client interface {
+	AuthenticationClient
 	FrontendStateClient
 	SessionsClient
 
@@ -37,45 +36,49 @@ type Client interface {
 	Close() error
 }
 
-func init() {
-	// Builders hand their SQL to sqlboiler's raw queries, which pass it through as is.
-	sqlbuilder.DefaultFlavor = sqlbuilder.PostgreSQL
-}
-
-// NewPostgresClient connects to a database migrated with
-// internal/database/migrations. Several replicas may share it.
+// NewPostgresClient opens an independent connection for tests and import tools.
 func NewPostgresClient(url string) (Client, error) {
-	boil.DebugMode = os.Getenv("DEBUG_SQL") == "true"
-
-	sqldb, err := sql.Open("pgx", url)
+	conn, err := db.Open(db.Config{URL: url}, postgres.Driver)
 	if err != nil {
 		return nil, err
 	}
-	sqldb.SetMaxOpenConns(10)
-	sqldb.SetMaxIdleConns(5)
-	sqldb.SetConnMaxIdleTime(5 * time.Minute)
-	if err := sqldb.Ping(); err != nil {
-		sqldb.Close()
+	if err := conn.Pool().Ping(); err != nil {
+		conn.Close()
 		return nil, err
 	}
+	return New(conn), nil
+}
 
-	return &postgresClient{
-		db: sqldb,
-	}, nil
+func New(conn *db.DB) Client {
+	return &postgresClient{conn: conn}
 }
 
 type postgresClient struct {
-	db *sql.DB
+	conn *db.DB
+}
+
+func (c *postgresClient) context(ctx context.Context) context.Context {
+	return c.conn.Context(ctx)
 }
 
 func (c *postgresClient) Close() error {
-	return c.db.Close()
+	return c.conn.Close()
 }
 
-func toAny[T any](v []T) []any {
-	var s []any
-	for _, v := range v {
-		s = append(s, v)
+func pointers[T any](rows []T, err error) ([]*T, error) {
+	if err != nil || len(rows) == 0 {
+		return nil, err
 	}
-	return s
+	result := make([]*T, len(rows))
+	for i := range rows {
+		result[i] = &rows[i]
+	}
+	return result, nil
+}
+
+func ensureID(value string) string {
+	if value == "" {
+		return cuid.New()
+	}
+	return value
 }

@@ -1,11 +1,10 @@
 package youtube
 
 import (
+	"context"
+	"fmt"
 	"strings"
 	"time"
-
-	"github.com/cufee/feedlr-yt/internal/metrics"
-	"github.com/friendsofgo/errors"
 )
 
 type Channel struct {
@@ -50,40 +49,37 @@ func looksLikeShortsMetadata(values ...string) bool {
 	return false
 }
 
-func (c *client) SearchChannels(query string, limit int) ([]Channel, error) {
+func channelURL(id string) string {
+	return "https://www.youtube.com/channel/" + id
+}
+
+func (c *Client) SearchChannelsContext(ctx context.Context, query string, limit int) ([]Channel, error) {
 	if limit < 1 {
 		limit = 3
 	}
-	res, err := c.service.Search.List([]string{"id", "snippet"}).Q(query).Type("channel").MaxResults((int64(limit))).Do()
-	metrics.ObserveYouTubeAPICall("data_v3", "search_channels", err)
+	res, err := c.service.Search.List([]string{"id", "snippet"}).Q(query).Type("channel").MaxResults(int64(limit)).Context(ctx).Do()
+	c.recorder.ObserveYouTubeAPICall("data_v3", "search_channels", err)
 	if err != nil {
-		return nil, errors.Wrap(err, "search failed")
+		return nil, fmt.Errorf("search failed: %w", err)
 	}
 
 	var channels []Channel
 	for _, item := range res.Items {
+		if item == nil || item.Id == nil || item.Snippet == nil {
+			continue
+		}
+		var thumbnail string
+		if images := item.Snippet.Thumbnails; images != nil && images.Default != nil {
+			thumbnail = images.Default.Url
+		}
 		channels = append(channels, Channel{
 			ID:          item.Id.ChannelId,
 			Title:       item.Snippet.Title,
 			Description: item.Snippet.Description,
-			Thumbnail:   item.Snippet.Thumbnails.Default.Url,
-			URL:         c.BuildChannelURL(item.Id.ChannelId),
+			Thumbnail:   thumbnail,
+			URL:         channelURL(item.Id.ChannelId),
 		})
 	}
 
 	return channels, nil
-}
-
-func (c *client) GetChannelVideos(channelID string, uploadedAfter time.Time, limit int, skipVideoIds ...string) ([]Video, error) {
-	uploadsID, err := ChannelUploadsPlaylistID(channelID)
-	if err != nil {
-		return nil, err
-	}
-
-	videos, err := c.GetPlaylistVideos(uploadsID, uploadedAfter, limit, skipVideoIds...)
-	metrics.ObserveYouTubeAPICall("data_v3", "get_channel_videos_playlist", err)
-	if err != nil {
-		return nil, err
-	}
-	return videos, nil
 }

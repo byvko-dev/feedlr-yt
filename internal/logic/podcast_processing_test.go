@@ -5,341 +5,294 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
-	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/aarondl/null/v9"
-	"github.com/aarondl/sqlboiler/v4/boil"
 	"github.com/cufee/feedlr-yt/internal/api/openrouter"
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/database/dbtest"
 	"github.com/cufee/feedlr-yt/internal/database/models"
+	"github.com/cufee/feedlr-yt/tests/mock"
+	"github.com/matryer/is"
 )
 
-func podcastLogicFixture(t *testing.T) database.Client {
+func podcastLogicFixture(t *testing.T) *Library {
 	t.Helper()
-	db, _ := podcastLogicFixtureDatabase(t)
-	return db
+	l, _ := podcastLogicFixtureDatabase(t)
+	return l
 }
 
-func podcastLogicFixtureDatabase(t *testing.T) (database.Client, string) {
+func podcastLogicFixtureDatabase(t *testing.T) (*Library, string) {
 	t.Helper()
+	check, ctx := is.New(t), t.Context()
 	path := dbtest.URL(t)
-	raw := boilDB(t, path)
-	if err := (&models.Channel{ID: "podcast"}).Insert(context.Background(), raw, boil.Infer()); err != nil {
-		t.Fatal(err)
-	}
-	if err := (&models.Video{ID: "episode", ChannelID: "podcast", Type: "podcast_episode", MediaURL: null.StringFrom("https://example.test/audio"), Duration: 3600}).Insert(context.Background(), raw, boil.Infer()); err != nil {
-		t.Fatal(err)
-	}
 	db, err := database.NewPostgresClient(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	check.NoErr(err)
 	t.Cleanup(func() { db.Close() })
-	// Unit processors inject generation. Mark their source freshly validated so
-	// cached POST tests do not contact an actual audio host.
-	input, err := loadPodcastInput(context.Background(), db, "episode")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.SavePodcastSourceValidation(context.Background(), database.PodcastSourceValidation{VideoID: "episode", MetadataKey: input.metadataKey, Fingerprint: "fixture", InputJSON: []byte("{}"), ValidatedAt: time.Now()}); err != nil {
-		t.Fatal(err)
-	}
-	return db, path
+	check.NoErr(db.UpsertChannel(ctx, &models.Channel{ID: "podcast"}))
+	check.NoErr(db.UpsertVideos(ctx, &models.Video{ID: "episode", ChannelID: "podcast", Type: "podcast_episode", MediaURL: null.StringFrom("https://example.test/audio"), Duration: 3600}))
+	l := &Library{DB: db, Podcasts: NewPodcasts(nil, nil, nil)}
+	l.Podcasts.transcriptionEnabled = true
+	t.Cleanup(l.Podcasts.Close)
+	// Cached playback POSTs must not contact the audio host.
+	check.NoErr(db.SavePodcastSourceValidation(ctx, database.PodcastSourceValidation{VideoID: "episode", MetadataKey: podcastEpisode(t, l).metadataKey, Fingerprint: "fixture", ValidatedAt: time.Now()}))
+	return l, path
 }
 
-func fakeGeneratedContent() database.PodcastTranscriptContent {
-	cues, _ := json.Marshal([]transcriptCue{{Index: 0, StartMS: 1000, EndMS: 3000, Text: "Welcome to the episode"}})
-	return database.PodcastTranscriptContent{Source: "generated", SourceURL: "https://example.test/audio", Model: openrouter.TranscriptionModel, DurationMS: 3600000, CuesJSON: cues, UsageJSON: []byte(`{"chunks":[{"seconds":3600,"cost":0.03}]}`)}
+func podcastEpisode(t *testing.T, l *Library) podcastInput {
+	t.Helper()
+	input, err := loadPodcastInput(t.Context(), l.DB, "episode")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return input
+}
+
+func podcastStatus(t *testing.T, l *Library, want string) PodcastSegmentStatus {
+	t.Helper()
+	s, err := l.GetPodcastSegmentStatus(t.Context(), "episode")
+	if err != nil || s.Status != want {
+		t.Fatalf("want %s, got %+v: %v", want, s, err)
+	}
+	return s
+}
+
+func TestPodcastProvidersAreScopedToLibrary(t *testing.T) {
+	t.Setenv("PODCAST_SEGMENTS_MODEL", "cached/model")
+	check, ctx := is.New(t), t.Context()
+	offline := podcastLogicFixture(t)
+	online := &Library{DB: offline.DB, Podcasts: NewPodcasts(nil, openrouter.New("test-key", "other/model"), nil)}
+	defer online.Podcasts.Close()
+	_, err := offline.DB.EnqueuePodcastProcessingJob(ctx, "episode", podcastEpisode(t, offline).jobKey, "other/model", podcastSegmentsPromptVersion)
+	check.NoErr(err)
+	podcastStatus(t, online, "pending")
+	podcastStatus(t, offline, "idle")
+	s, err := offline.EnsurePodcastSegmentAnalysis(ctx, "episode")
+	check.NoErr(err)
+	check.Equal(s, PodcastSegmentStatus{Status: "unavailable", Error: "provider_disabled"})
+	_, err = offline.SearchPodcasts(ctx, "test", 1)
+	check.True(errors.Is(err, ErrPodcastSearchUnavailable))
+}
+
+func TestPodcastCloseCancelsAndJoinsWorkersAndValidation(t *testing.T) {
+	check, ctx := is.New(t), t.Context()
+	l := podcastLogicFixture(t)
+	started := make(chan string, 3)
+	var finished atomic.Int32
+	l.Podcasts.media.Transport = mock.Transport(func(r *http.Request) (*http.Response, error) {
+		started <- r.Method + " " + r.URL.Path
+		<-r.Context().Done()
+		finished.Add(1)
+		return nil, r.Context().Err()
+	})
+	l.Podcasts.ai = openrouter.New("test", l.Podcasts.model)
+	input := podcastEpisode(t, l)
+	other := *input.video
+	other.ID, other.MediaURL = "second", null.StringFrom("https://example.test/second")
+	check.NoErr(l.DB.UpsertVideos(ctx, &other))
+	second, err := loadPodcastInput(ctx, l.DB, other.ID)
+	check.NoErr(err)
+	_, err = l.DB.EnqueuePodcastProcessingJob(ctx, other.ID, second.jobKey, l.Podcasts.model, podcastSegmentsPromptVersion)
+	check.NoErr(err)
+	listener, leave := context.WithCancel(ctx)
+	_, err = l.EnsurePodcastSegmentAnalysis(listener, "episode")
+	leave()
+	check.NoErr(err)
+	l.StartPodcastProcessingWorkers()
+	validation := make(chan error, 1)
+	go func() {
+		_, err := l.revalidatePodcastInput(ctx, input, true)
+		validation <- err
+	}()
+	want := map[string]bool{"GET /audio": true, "GET /second": true, "HEAD /audio": true}
+	for len(want) > 0 {
+		select {
+		case request := <-started:
+			if !want[request] {
+				t.Fatalf("duplicate or unexpected worker request %q", request)
+			}
+			delete(want, request)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("missing requests: %v", want)
+		}
+	}
+	l.Podcasts.Close()
+	check.Equal(finished.Load(), int32(3))
+	check.True(errors.Is(<-validation, context.Canceled))
+	for _, id := range []string{"episode", "second"} {
+		s, err := l.GetPodcastSegmentStatus(ctx, id)
+		check.NoErr(err)
+		check.Equal(s, PodcastSegmentStatus{Status: "running", Phase: "preparing"}) // Recoverable after lease expiry.
+	}
 }
 
 func TestPodcastPublisherFallbackAndCaching(t *testing.T) {
-	t.Setenv("PODCAST_TRANSCRIPTION_ENABLED", "true")
-	for _, test := range []struct {
-		name, mime, body string
-		status           int
-		generated        bool
+	l := podcastLogicFixture(t)
+	_, generated := progressiveFixtureChunks(t, 1)
+	for _, tc := range []struct {
+		name, mime, body               string
+		status, downloads, generations int
 	}{
-		{name: "usable publisher", mime: "text/vtt", body: "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nWelcome", status: 200},
-		{name: "missing publisher", generated: true},
-		{name: "untimed publisher", mime: "text/plain", body: "Welcome", status: 200, generated: true},
-		{name: "fetch failure", mime: "text/vtt", status: 503, generated: true},
-		{name: "malformed timing", mime: "text/vtt", body: "00:00:01.000 -->\nWelcome", status: 200, generated: true},
-		{name: "out of order", mime: "text/vtt", body: "00:00:03.000 --> 00:00:04.000\nA\n\n00:00:01.000 --> 00:00:02.000\nB", status: 200, generated: true},
+		{"vtt", "text/vtt; charset=utf-8", "WEBVTT\n\n00:01.250 --> 00:03.500 align:start\nHello <i>world</i>", 200, 1, 0},
+		{"srt", "application/x-subrip", "1\r\n00:00:01,250 --> 00:00:03,500\r\nHello\r\nworld", 200, 1, 0},
+		{"untimed", "text/plain", "Hello", 200, 0, 1},
+		{"failure", "text/vtt", "", 503, 1, 1},
+		{"truncated", "text/vtt", "00:00:01.000 -->\nWelcome", 200, 1, 1},
+		{"unordered", "text/vtt", "00:03.000 --> 00:04.000\nA\n\n00:01.000 --> 00:02.000\nB", 200, 1, 1},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			db := podcastLogicFixture(t)
-			var downloads atomic.Int32
-			host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				downloads.Add(1)
-				w.WriteHeader(test.status)
-				w.Write([]byte(test.body))
-			}))
-			defer host.Close()
-			if test.mime != "" {
-				if err := db.UpsertPodcastTranscript(context.Background(), database.PodcastTranscript{VideoID: "episode", URL: host.URL, MIMEType: test.mime}); err != nil {
-					t.Fatal(err)
-				}
-			}
-			input, err := loadPodcastInput(context.Background(), db, "episode")
-			if err != nil {
-				t.Fatal(err)
-			}
-			generated := 0
-			p := podcastProcessor{db: db, generate: func(context.Context, database.Client, podcastInput) (database.PodcastTranscriptContent, error) {
-				generated++
-				return fakeGeneratedContent(), nil
+		t.Run(tc.name, func(t *testing.T) {
+			check, ctx := is.New(t), t.Context()
+			url := "https://example.test/" + tc.name
+			check.NoErr(l.DB.UpsertPodcastTranscript(ctx, database.PodcastTranscript{VideoID: "episode", URL: url, MIMEType: tc.mime}))
+			input := podcastEpisode(t, l)
+			var downloads, generations int
+			l.Podcasts.media.Transport = mock.Transport(func(r *http.Request) (*http.Response, error) {
+				downloads++
+				check.Equal(r.URL.String(), url)
+				return mock.Response(tc.status, tc.body), nil
+			})
+			p := podcastProcessor{Library: l, generate: func(context.Context, database.Client, podcastInput) (database.PodcastTranscriptContent, error) {
+				generations++
+				return generated, nil
 			}}
-			content, cues, err := p.prepare(context.Background(), input)
-			if err != nil || len(cues) != 1 {
-				t.Fatalf("prepare: %v, %+v", err, cues)
-			}
-			if (content.Source == "generated") != test.generated || generated != boolToInt(test.generated) {
-				t.Fatalf("fallback source=%s generated=%d", content.Source, generated)
-			}
-			before := downloads.Load()
-			cached, _, err := p.prepare(context.Background(), input)
-			if err != nil || cached.ContentHash != content.ContentHash || downloads.Load() != before || generated != boolToInt(test.generated) {
-				t.Fatalf("cache was not reused: %v", err)
-			}
-			for i := 0; i < 3; i++ {
-				status, err := GetPodcastSegmentStatus(context.Background(), db, "episode")
-				if err != nil || status.Status != "idle" {
-					t.Fatalf("poll status: %+v, %v", status, err)
+			for range 2 {
+				content, cues, err := p.prepare(ctx, input)
+				check.NoErr(err)
+				check.Equal(content.ContentHash, podcastSHA256(content.CuesJSON))
+				if tc.generations == 0 {
+					check.Equal(content.Source, "publisher")
+					check.Equal(cues, []transcriptCue{{StartMS: 1250, EndMS: 3500, Text: "Hello world"}})
+				} else {
+					check.Equal(content.Source, "generated")
+					check.Equal(content.CuesJSON, generated.CuesJSON)
 				}
-			}
-			if downloads.Load() != before {
-				t.Fatal("polling fetched publisher transcript")
+				s := podcastStatus(t, l, "idle")
+				check.True(s.TranscriptReady && s.Source == content.Source && s.DurationMS == content.DurationMS)
+				check.Equal(downloads, tc.downloads)
+				check.Equal(generations, tc.generations)
 			}
 		})
 	}
 }
-func boolToInt(value bool) int {
-	if value {
-		return 1
-	}
-	return 0
-}
 
 func TestPodcastTranscriptionFlagAndInputInvalidation(t *testing.T) {
-	db := podcastLogicFixture(t)
-	input, err := loadPodcastInput(context.Background(), db, "episode")
-	if err != nil {
-		t.Fatal(err)
-	}
-	p := podcastProcessor{db: db, generate: func(context.Context, database.Client, podcastInput) (database.PodcastTranscriptContent, error) {
-		t.Fatal("disabled flag generated transcript")
-		return database.PodcastTranscriptContent{}, nil
-	}}
+	check, ctx := is.New(t), t.Context()
+	l := podcastLogicFixture(t)
+	first := podcastEpisode(t, l)
 	t.Setenv("PODCAST_TRANSCRIPTION_ENABLED", "false")
-	_, _, err = p.prepare(context.Background(), input)
+	l.Podcasts = NewPodcasts(nil, nil, nil)
+	defer l.Podcasts.Close()
+	p := podcastProcessor{Library: l}
+	_, _, err := p.prepare(ctx, first)
 	var failure *podcastProcessingError
-	if !errors.As(err, &failure) || failure.code != "transcription_disabled" {
-		t.Fatalf("disabled: %v", err)
-	}
-	first := input
-	v := *input.video
+	check.True(errors.As(err, &failure) && failure.code == "transcription_disabled")
+	v := first.video
 	v.Description = "Updated notes"
-	if err = db.UpsertVideos(context.Background(), &v); err != nil {
-		t.Fatal(err)
-	}
-	input, err = loadPodcastInput(context.Background(), db, "episode")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if input.transcriptKey != first.transcriptKey || input.jobKey == first.jobKey {
-		t.Fatal("notes should invalidate scanning only")
-	}
+	check.NoErr(l.DB.UpsertVideos(ctx, v))
+	notes := podcastEpisode(t, l)
+	check.Equal(notes.transcriptKey, first.transcriptKey)
+	check.True(notes.jobKey != first.jobKey)
 	v.MediaURL = null.StringFrom("https://example.test/changed")
-	if err = db.UpsertVideos(context.Background(), &v); err != nil {
-		t.Fatal(err)
-	}
-	changed, err := loadPodcastInput(context.Background(), db, "episode")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if changed.transcriptKey == input.transcriptKey {
-		t.Fatal("enclosure metadata did not invalidate transcript")
-	}
-	source := database.PodcastTranscript{VideoID: "episode", URL: "https://example.test/publisher", MIMEType: "text/vtt"}
-	if err = db.UpsertPodcastTranscript(context.Background(), source); err != nil {
-		t.Fatal(err)
-	}
-	publisher, err := loadPodcastInput(context.Background(), db, "episode")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if publisher.transcriptKey == changed.transcriptKey {
-		t.Fatal("publisher metadata did not invalidate transcript")
-	}
-	if err = db.DeletePodcastTranscript(context.Background(), "episode"); err != nil {
-		t.Fatal(err)
-	}
-	removed, err := loadPodcastInput(context.Background(), db, "episode")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if removed.transcriptKey != changed.transcriptKey {
-		t.Fatal("removed publisher remained an input")
-	}
+	check.NoErr(l.DB.UpsertVideos(ctx, v))
+	audio := podcastEpisode(t, l)
+	check.True(audio.transcriptKey != notes.transcriptKey)
+	check.NoErr(l.DB.UpsertPodcastTranscript(ctx, database.PodcastTranscript{VideoID: "episode", URL: "https://example.test/publisher", MIMEType: "text/vtt"}))
+	check.True(podcastEpisode(t, l).transcriptKey != audio.transcriptKey)
+	check.NoErr(l.DB.DeletePodcastTranscript(ctx, "episode"))
+	check.Equal(podcastEpisode(t, l).transcriptKey, audio.transcriptKey)
 }
 
 func TestPodcastProgressiveRecoveryAndRetryReuseCompleteTranscript(t *testing.T) {
-	t.Setenv("PODCAST_TRANSCRIPTION_ENABLED", "true")
-	previous := openrouter.DefaultClient
-	openrouter.DefaultClient = nil
-	t.Cleanup(func() { openrouter.DefaultClient = previous })
-	db, path := podcastLogicFixtureDatabase(t)
-	ctx := context.Background()
-	input, err := loadPodcastInput(ctx, db, "episode")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var generated, scans atomic.Int32
-	preparer := podcastProcessor{db: db, generate: func(context.Context, database.Client, podcastInput) (database.PodcastTranscriptContent, error) {
-		generated.Add(1)
-		return fakeGeneratedContent(), nil
-	}}
-	job, err := db.EnqueuePodcastProcessingJob(ctx, "episode", input.jobKey, podcastModel(), podcastSegmentsPromptVersion)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Simulate crash after transcript persistence but before analysis completion.
-	old, claimed, err := db.ClaimPodcastProcessingJob(ctx, "old", 10*time.Millisecond)
-	if err != nil || !claimed {
-		t.Fatalf("claim: %v", err)
-	}
-	if _, _, err = preparer.prepare(ctx, input); err != nil {
-		t.Fatal(err)
-	}
-	recoveredDB, err := database.NewPostgresClient(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { recoveredDB.Close() })
-	joined, err := recoveredDB.EnqueuePodcastProcessingJob(ctx, "episode", input.jobKey, podcastModel(), podcastSegmentsPromptVersion)
-	if err != nil || joined.ID != job.ID || joined.Token != old.Token || joined.Status != database.PodcastSegmentRunning {
-		t.Fatalf("shared job join changed active ownership: %+v %v", joined, err)
-	}
-	p := podcastProcessor{db: recoveredDB, generateChunks: func(context.Context, database.Client, podcastInput, func(podcastTranscriptChunk) error) (database.PodcastTranscriptContent, error) {
-		t.Error("recovery or retry regenerated a persisted complete transcript")
-		return database.PodcastTranscriptContent{}, errors.New("unexpected transcription")
-	}, scanChunk: func(ctx context.Context, scan podcastScanInput, _, _ string, publish func(podcastScanPiece) error) ([]podcastScanPiece, error) {
-		attempt := scans.Add(1)
-		if scan.CoreIndex != 0 || scan.FirstChunk != 0 || scan.LastChunk != 1 || scan.TotalChunks != 6 || scan.DurationMS != 3600000 || len(scan.Cues) != 1 {
-			t.Errorf("cached transcript was not split into scan cores with neighbor context: %+v", scan)
-			return nil, errors.New("invalid scan context")
-		}
-		status, err := GetPodcastSegmentStatus(ctx, recoveredDB, "episode")
-		if err != nil || status.Phase != "scanning" || status.Source != "generated" || status.DurationMS != 3600000 {
-			t.Errorf("scanning status: %+v, %v", status, err)
-			return nil, errors.New("invalid scanning status")
-		}
-		if attempt == 1 {
-			return nil, errors.New("transient scan error")
-		}
-		cue := scan.Cues[0]
-		piece := podcastScanPiece{FirstChunk: scan.CoreIndex, LastChunk: scan.CoreIndex, Segments: []database.PodcastSegment{{Category: "sponsor", Reason: "Paid sponsor message", StartMS: cue.StartMS, EndMS: cue.EndMS, StartCue: 0, EndCue: 0, StartText: cue.Text, EndText: cue.Text}}}
-		if err := publish(piece); err != nil {
-			return nil, err
-		}
-		return []podcastScanPiece{piece}, nil
-	}}
-	time.Sleep(15 * time.Millisecond)
-	recovered, claimed, err := recoveredDB.ClaimPodcastProcessingJob(ctx, "recovered", podcastJobLease)
-	if err != nil || !claimed || recovered.ID != old.ID || recovered.Token == old.Token {
-		t.Fatalf("recover shared expired job: %+v %v", recovered, err)
-	}
-	if ok, err := db.FinishPodcastProcessingJob(ctx, old.ID, old.Token, database.PodcastSegmentReady, ""); err != nil || ok {
-		t.Fatalf("expired worker could finish the reclaimed job: %v %v", ok, err)
-	}
-	p.run(recovered)
-	for i := 0; i < 3; i++ {
-		status, err := GetPodcastSegmentStatus(ctx, db, "episode")
-		if err != nil || status.Status != "failed" || status.Error != "model_output_invalid" || scans.Load() != 1 || generated.Load() != 1 {
-			t.Fatalf("GET retried failed processing or lost its error: %+v scans=%d generated=%d err=%v", status, scans.Load(), generated.Load(), err)
-		}
-	}
-	retry, err := db.EnqueuePodcastProcessingJob(ctx, "episode", input.jobKey, podcastModel(), podcastSegmentsPromptVersion)
-	if err != nil || retry.ID != job.ID || retry.Status != database.PodcastSegmentPending || retry.Token != "" {
-		t.Fatalf("retry: %v", err)
-	}
-	claimedJob, claimed, err := recoveredDB.ClaimPodcastProcessingJob(ctx, "retry", podcastJobLease)
-	if err != nil || !claimed {
-		t.Fatalf("retry claim: %v", err)
-	}
-	p.run(claimedJob)
-	status, err := GetPodcastSegmentStatus(ctx, db, "episode")
-	if err != nil || status.Status != "ready" || len(status.Segments) != 1 || generated.Load() != 1 || scans.Load() != 2 {
-		t.Fatalf("ready: %+v, gen=%d scans=%d err=%v", status, generated.Load(), scans.Load(), err)
-	}
-	readyJob, err := db.GetPodcastProcessingJob(ctx, "episode", input.jobKey, podcastModel(), podcastSegmentsPromptVersion)
-	if err != nil || readyJob.AnalysisID == "" || readyJob.ID != job.ID {
-		t.Fatalf("completed retry lost its shared analysis identity: %+v %v", readyJob, err)
-	}
-	inputs, err := db.GetPodcastSegmentAnalysisInputs(ctx, readyJob.AnalysisID)
-	var provenance map[string]any
-	if err != nil || json.Unmarshal(inputs, &provenance) != nil || provenance["transcript_source_key"] != input.transcriptKey || provenance["source_fingerprint"] != input.validation.Fingerprint || provenance["model"] != podcastModel() || provenance["prompt_version"] != podcastSegmentsPromptVersion {
-		t.Fatalf("ready segments lost their generation inputs: %s, %v", inputs, err)
-	}
-	cached, err := EnsurePodcastSegmentAnalysis(ctx, db, "episode")
-	if err != nil || cached.Status != "ready" || len(cached.Segments) != 1 {
-		t.Fatalf("provider disabled lost completed cached scan: %+v %v", cached, err)
-	}
-	joined, err = db.EnqueuePodcastProcessingJob(ctx, "episode", input.jobKey, podcastModel(), podcastSegmentsPromptVersion)
-	if err != nil || joined.Status != "ready" || joined.ID != job.ID {
-		t.Fatalf("ready join: %+v %v", joined, err)
-	}
-	if _, claim, err := db.ClaimPodcastProcessingJob(ctx, "unneeded", podcastJobLease); err != nil || claim {
-		t.Fatalf("completed scan claimed again: %v", err)
-	}
-}
-
-func TestPodcastJobPreparationAndSilentTranscript(t *testing.T) {
-	t.Setenv("PODCAST_TRANSCRIPTION_ENABLED", "true")
-	db := podcastLogicFixture(t)
-	ctx := context.Background()
-	input, err := loadPodcastInput(ctx, db, "episode")
-	if err != nil {
-		t.Fatal(err)
-	}
-	p := podcastProcessor{db: db, generate: func(ctx context.Context, _ database.Client, _ podcastInput) (database.PodcastTranscriptContent, error) {
-		status, err := GetPodcastSegmentStatus(ctx, db, "episode")
-		if err != nil || status.Phase != "preparing" {
-			t.Fatalf("preparation phase: %+v %v", status, err)
-		}
-		content := fakeGeneratedContent()
-		content.CuesJSON = []byte("[]")
+	check, ctx := is.New(t), t.Context()
+	l, path := podcastLogicFixtureDatabase(t)
+	v := podcastEpisode(t, l).video
+	v.Description = "<p>Sponsored by Acme &amp; Co.</p>"
+	check.NoErr(l.DB.UpsertVideos(ctx, v))
+	input := podcastEpisode(t, l)
+	old := progressiveClaim(t, l)
+	chunks, content := progressiveFixtureChunks(t, 1)
+	content.DurationMS = 1200000 // Second core has only neighboring speech.
+	p := podcastProcessor{Library: l, generate: func(context.Context, database.Client, podcastInput) (database.PodcastTranscriptContent, error) {
 		return content, nil
-	}, scanChunk: func(context.Context, podcastScanInput, string, string, func(podcastScanPiece) error) ([]podcastScanPiece, error) {
-		t.Fatal("silence should not scan")
-		return nil, nil
 	}}
-	if _, err = db.EnqueuePodcastProcessingJob(ctx, "episode", input.jobKey, podcastModel(), podcastSegmentsPromptVersion); err != nil {
-		t.Fatal(err)
+	saved, _, err := p.prepare(ctx, input)
+	check.NoErr(err)
+	// The first worker crashed after saving the transcript. Expire its lease explicitly.
+	conn, err := sql.Open("pgx", path)
+	check.NoErr(err)
+	defer conn.Close()
+	_, err = conn.ExecContext(ctx, "UPDATE podcast_processing_jobs SET lease_until_ms = 0 WHERE id = $1", old.ID)
+	check.NoErr(err)
+	db, err := database.NewPostgresClient(path)
+	check.NoErr(err)
+	defer db.Close()
+	var efforts []string
+	transport := mock.Transport(func(r *http.Request) (*http.Response, error) {
+		var req struct {
+			Messages  []struct{ Content string }
+			Reasoning struct{ Effort string }
+		}
+		if r.URL.Path != "/api/v1/chat/completions" || json.NewDecoder(r.Body).Decode(&req) != nil || len(req.Messages) != 2 {
+			return nil, fmt.Errorf("unexpected provider request: %s", r.URL)
+		}
+		efforts = append(efforts, req.Reasoning.Effort)
+		prompt, body := req.Messages[0].Content, req.Messages[1].Content
+		answer := `{"windows":[]}`
+		switch {
+		case prompt == sponsorExtractionPrompt:
+			if body != "Sponsored by Acme & Co." {
+				t.Errorf("notes: %s", body)
+			}
+			answer = `{"sponsors":[" Acme ","acme","", "` + strings.Repeat("x", 161) + `"]}`
+		case strings.HasPrefix(prompt, segmentDiscoveryPrompt):
+			if !strings.Contains(body, `"show_notes_explicit_sponsors":["Acme"]`) {
+				t.Errorf("missing normalized notes: %s", body)
+			}
+		case strings.HasPrefix(prompt, segmentConfirmationPrompt):
+			if strings.Contains(body, "show_notes_explicit_sponsors") {
+				t.Errorf("biased confirmation: %s", body)
+			}
+		default:
+			return nil, errors.New("unexpected model pass")
+		}
+		if len(efforts) > 5 {
+			answer = segmentTestResponse(0, segmentTestAnswer(chunks[0].Cues, 0, 0, "sponsor")).Content
+		}
+		return mock.Response(200, fmt.Sprintf(`{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":%q}}],"usage":{"cost":0.002}}`, answer)), nil
+	})
+	ai := openrouter.NewWithHTTPClient("test", old.Model, &http.Client{Transport: transport})
+	replica := &Library{DB: db, Podcasts: NewPodcastsWithTransport(nil, ai, nil, transport)}
+	defer replica.Podcasts.Close()
+	p = podcastProcessor{Library: replica, scanChunk: replica.Podcasts.inferPodcastChunkSegments}
+	recovered, ok, err := db.ClaimPodcastProcessingJob(ctx, "replacement", podcastJobLease)
+	check.NoErr(err)
+	check.True(ok && recovered.ID == old.ID && recovered.Token != old.Token)
+	p.run(recovered)
+	s := podcastStatus(t, l, "failed")
+	check.True(s.Error == "model_output_invalid" && s.TranscriptReady && len(s.Segments) == 0)
+	check.Equal(efforts, []string{"low", "medium", "medium", "high", "high"})
+	retry := progressiveClaim(t, replica)
+	check.Equal(retry.ID, old.ID)
+	p.run(retry)
+	s = podcastStatus(t, l, "ready")
+	check.Equal(efforts, []string{"low", "medium", "medium", "high", "high", "medium", "high"})
+	check.True(s.TranscriptReady && s.Source == "generated" && s.DurationMS == 1200000)
+	check.Equal(len(s.Segments), 1)
+	segment := s.Segments[0]
+	check.True(segment.Brand == "Acme" && segment.StartMS == 2000 && segment.EndMS == 4000 && segment.StartText == chunks[0].Cues[0].Text)
+	inputs := progressiveInvalidationInputs(t, l)
+	for key, want := range map[string]string{"transcript_source_key": input.transcriptKey, "source_fingerprint": input.validation.Fingerprint, "model": old.Model, "prompt_version": old.PromptVersion, "transcript_content_sha256": saved.ContentHash} {
+		check.Equal(string(inputs[key]), fmt.Sprintf("%q", want))
 	}
-	job, claim, err := db.ClaimPodcastProcessingJob(ctx, "silence", podcastJobLease)
-	if err != nil || !claim {
-		t.Fatal(err)
-	}
-	p.run(job)
-	status, err := GetPodcastSegmentStatus(ctx, db, "episode")
-	if err != nil || status.Status != "ready" || len(status.Segments) != 0 {
-		t.Fatalf("silence: %+v %v", status, err)
-	}
-}
-
-// boilDB opens a raw connection for fixtures written through generated models.
-func boilDB(t *testing.T, url string) *sql.DB {
-	t.Helper()
-	raw, err := sql.Open("pgx", url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { raw.Close() })
-	return raw
+	cached, err := l.EnsurePodcastSegmentAnalysis(ctx, "episode")
+	check.NoErr(err)
+	check.Equal(cached, s)
+	_, claimed, err := db.ClaimPodcastProcessingJob(ctx, "unneeded", podcastJobLease)
+	check.NoErr(err)
+	check.True(!claimed)
 }

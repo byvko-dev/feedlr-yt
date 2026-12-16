@@ -1,14 +1,12 @@
 package server
 
 import (
-	"io"
+	"crypto/sha256"
+	"fmt"
 	"io/fs"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"testing/fstest"
-
-	"github.com/gofiber/fiber/v3"
 )
 
 type assetAccessFS struct {
@@ -22,66 +20,38 @@ func (f *assetAccessFS) Open(name string) (fs.File, error) {
 }
 
 func TestStaticWithCacheMiddlewareOnlyReadsConfiguredSubtree(t *testing.T) {
+	t.Setenv("FEEDLR_VITE_URL", "http://127.0.0.1:5173")
 	assets := &assetAccessFS{FS: fstest.MapFS{
 		"assets/css/fixture.css":      {Data: []byte("body { color: white; }")},
 		"web/node_modules/fixture.js": {Data: []byte("unrelated dependency")},
 		"private-fixture.txt":         {Data: []byte("unrelated document")},
 	}}
-	app := fiber.New()
-	app.Use("/assets", staticWithCacheMiddleware("assets", assets))
+	app := frontendClient(t, testFrontend(t, assets, nil))
+	app.Get("/assets/private-fixture.txt").AssertNotFound()
+	app.Get("/assets/%2e%2e/private-fixture.txt").AssertNotFound()
 	for _, name := range assets.opened {
 		if name != "assets" && !strings.HasPrefix(name, "assets/") {
-			t.Errorf("asset initialization opened unrelated path %q", name)
+			t.Errorf("asset server opened unrelated path %q", name)
 		}
-	}
-	response, err := app.Test(httptest.NewRequest("GET", "/assets/private-fixture.txt", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
-	response.Body.Close()
-	if response.StatusCode != fiber.StatusNotFound {
-		t.Fatalf("unrelated file status = %d, want 404", response.StatusCode)
 	}
 }
 
 func TestStaticWithCacheMiddlewareServesHashedAssetURL(t *testing.T) {
-	assets := fstest.MapFS{
-		"assets/css/fixture.css": &fstest.MapFile{Data: []byte("body { color: white; }")},
+	t.Setenv("FEEDLR_VITE_URL", "")
+	assets := frontendFixture()
+	css := []byte("body { color: white; }")
+	assets["assets/css/fixture.css"] = &fstest.MapFile{Data: css}
+	assets["assets/favicon.png"] = &fstest.MapFile{Data: []byte("icon")}
+	app := frontendClient(t, testFrontend(t, assets, nil))
+	t.Setenv("MAINTENANCE_MODE", "true")
+	app.Get("/app").AssertServiceUnavailable()
+	app.Get("/favicon.png").AssertOK().AssertHeader("Cache-Control", "public, max-age=86400").AssertSee("icon")
+	app.Get("/ui-assets/assets/app-123.css").AssertOK().AssertHeader("Cache-Control", "public, max-age=31536000, immutable")
+	hashedURL := fmt.Sprintf("/assets/_/%x/css/fixture.css", sha256.Sum256(css))
+	app.Get("/assets/css/fixture.css").AssertTemporaryRedirect().AssertRedirect(hashedURL).AssertHeader("Cache-Control", "no-store")
+	response := app.Get(hashedURL).AssertOK().AssertHeader("Cache-Control", "public, max-age=31536000, immutable").AssertHeader("Vary", "Accept-Encoding")
+	if response.Body != string(css) {
+		t.Fatalf("hashed asset body = %q", response.Body)
 	}
-	app := fiber.New()
-	app.Use("/assets", staticWithCacheMiddleware("assets", assets))
-
-	initialResponse, err := app.Test(httptest.NewRequest("GET", "/assets/css/fixture.css", nil))
-	if err != nil {
-		t.Fatalf("requesting stable asset URL: %v", err)
-	}
-	if initialResponse.StatusCode != fiber.StatusTemporaryRedirect {
-		t.Fatalf("stable asset status = %d, want %d", initialResponse.StatusCode, fiber.StatusTemporaryRedirect)
-	}
-	hashedURL := initialResponse.Header.Get("Location")
-	if hashedURL == "" {
-		t.Fatal("stable asset response did not include a hashed location")
-	}
-	if initialResponse.Header.Get("Cache-Control") != "no-store" {
-		t.Fatalf("stable asset cache control = %q, want no-store", initialResponse.Header.Get("Cache-Control"))
-	}
-
-	hashedResponse, err := app.Test(httptest.NewRequest("GET", hashedURL, nil))
-	if err != nil {
-		t.Fatalf("requesting hashed asset URL: %v", err)
-	}
-	defer hashedResponse.Body.Close()
-	if hashedResponse.StatusCode != fiber.StatusOK {
-		t.Fatalf("hashed asset status = %d, want %d", hashedResponse.StatusCode, fiber.StatusOK)
-	}
-	if hashedResponse.Header.Get("Cache-Control") != "public, max-age=31536000, immutable" {
-		t.Fatalf("hashed asset cache control = %q", hashedResponse.Header.Get("Cache-Control"))
-	}
-	body, err := io.ReadAll(hashedResponse.Body)
-	if err != nil {
-		t.Fatalf("reading hashed asset: %v", err)
-	}
-	if string(body) != "body { color: white; }" {
-		t.Fatalf("hashed asset body = %q", body)
-	}
+	app.Get("/assets/_/old/css/fixture.css").AssertNotFound().AssertHeader("Cache-Control", "no-store")
 }

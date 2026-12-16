@@ -24,6 +24,7 @@ import type {
   Ref,
   RefObject,
 } from "react";
+import { useRef } from "react";
 import { useOverlayPortal } from "@/lib/browser/overlay-portal";
 import { type ButtonSize, type ButtonVariant, buttonClassName, IconButton } from "./actions";
 
@@ -103,7 +104,7 @@ export type MenuProps = {
   size?: ButtonSize;
   iconOnly?: boolean;
   portalTarget?: HTMLElement | null;
-  ref?: Ref<HTMLButtonElement>;
+  ref?: RefObject<HTMLButtonElement | null>;
 };
 function MenuCommand({
   checked,
@@ -144,11 +145,13 @@ export function Menu({
   portalTarget,
   ref,
 }: MenuProps) {
+  const localTrigger = useRef<HTMLButtonElement>(null);
+  const trigger = ref ?? localTrigger;
   return (
     <Portal.Group target={{ current: portalTarget ?? document.body }}>
       <HeadlessMenu as="div" className={`relative inline-block ${className}`}>
         <MenuButton
-          ref={ref}
+          ref={trigger}
           onFocus={preserveModalFocus}
           aria-label={iconOnly && typeof label === "string" ? label : undefined}
           className={`${buttonClassName({ variant, size })} ${iconOnly ? "ui-icon-button" : ""} ${triggerClassName}`}
@@ -186,7 +189,12 @@ export function Menu({
                   checked={item.checked}
                   aria-busy={item.pending || undefined}
                   className={`ui-menu-item ${item.danger ? "ui-menu-item-danger" : ""}`}
-                  onClick={item.onSelect}
+                  onClick={() => {
+                    // A dialog opened here must restore focus to the trigger, even
+                    // if it closes while the selected item is still fading out.
+                    trigger.current?.focus({ preventScroll: true });
+                    item.onSelect?.();
+                  }}
                 >
                   {item.icon}
                   {item.label}

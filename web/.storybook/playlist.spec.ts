@@ -1,7 +1,15 @@
-import { expect, test } from "@playwright/test";
+import { expect, type Locator, test } from "@playwright/test";
 
 const firstTitle = "A small cabin, a long weekend, and no plans";
 const secondTitle = "Making room for a more thoughtful day";
+
+async function expectActiveItem(menu: Locator, item: Locator) {
+  await expect(item).toHaveAttribute("id", /\S/);
+  await expect(menu).toHaveAttribute(
+    "aria-activedescendant",
+    (await item.getAttribute("id")) ?? "",
+  );
+}
 
 test("playlist library keeps import in the compact actions menu", async ({ page }, testInfo) => {
   const viewport = testInfo.project.name === "phone" ? "mobile" : "desktop";
@@ -14,22 +22,16 @@ test("playlist library keeps import in the compact actions menu", async ({ page 
   await expect(root.getByRole("button", { name: "Import", exact: true })).toHaveCount(0);
   const createBox = await create.boundingBox();
   const actionsBox = await actions.boundingBox();
-  expect(createBox).not.toBeNull();
-  expect(actionsBox).not.toBeNull();
   if (!createBox || !actionsBox) {
     throw new Error("The playlist header controls are missing");
   }
   expect(actionsBox.x - (createBox.x + createBox.width)).toBeGreaterThanOrEqual(8);
   expect(createBox.height).toBe(testInfo.project.name === "phone" ? 44 : 40);
   expect(actionsBox.height).toBe(testInfo.project.name === "phone" ? 44 : 40);
-  await actions.focus();
-  await page.keyboard.press("Enter");
+  await actions.press("Enter");
   const item = page.getByRole("menuitem", { name: "Import playlist" });
   await expect(page.getByRole("menu")).toBeFocused();
-  await expect(page.getByRole("menu")).toHaveAttribute(
-    "aria-activedescendant",
-    (await item.getAttribute("id")) ?? "",
-  );
+  await expectActiveItem(page.getByRole("menu"), item);
   await page.keyboard.press("Escape");
   await expect(actions).toBeFocused();
   await actions.click();
@@ -99,8 +101,6 @@ test("media bookmarks stay inside artwork without played-time clutter", async ({
   await expect(bookmark).toHaveAccessibleName("Remove from Watch Later");
   const frame = await artwork.boundingBox();
   const button = await bookmark.boundingBox();
-  expect(frame).not.toBeNull();
-  expect(button).not.toBeNull();
   if (!frame || !button) {
     throw new Error("The media artwork or bookmark is missing");
   }
@@ -281,9 +281,7 @@ test("playlist deletion stays behind confirmation and restores menu focus on can
   await expect(page.getByRole("menuitem", { name: "Edit playlist" })).toBeVisible();
   await page.getByRole("menuitem", { name: "Delete playlist" }).click();
   const dialog = page.getByRole("dialog", { name: "Delete “A slower Sunday”?" });
-  await expect
-    .poll(() => dialog.evaluate((element) => element.contains(document.activeElement)))
-    .toBe(true);
+  await expect(dialog.and(page.locator(":focus-within"))).toHaveCount(1);
   await expect(dialog.getByRole("button", { name: "Delete", exact: true })).not.toBeFocused();
   await dialog.getByRole("button", { name: "Cancel" }).click();
   await expect(dialog).toHaveCount(0);
@@ -298,89 +296,78 @@ test("playlist deletion stays behind confirmation and restores menu focus on can
   await expect(root.getByRole("link", { name: /A slower Sunday/ })).toHaveCount(0);
 });
 
+test("fast Escape restores playlist actions while the menu is leaving", async ({ page }) => {
+  await page.clock.install({ time: new Date("2026-10-22T11:00:00Z") });
+  await page.goto("/iframe.html?id=app-screens--playlist-desktop&viewMode=story");
+  const trigger = page.getByRole("button", { name: "Playlist actions" });
+  await trigger.click();
+  const command = page.getByRole("menuitem", { name: "Delete playlist" });
+  await expect(command).toBeVisible();
+  // Two frames hand focus to the dialog, before the leaving menu gets removed.
+  await page.clock.pauseAt(new Date("2026-10-22T12:00:00Z"));
+  await command.click();
+  const dialog = page.getByRole("dialog", { name: "Delete “A slower Sunday”?" });
+  await expect(dialog.getByRole("heading")).toBeVisible();
+  await page.clock.runFor(32);
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Shift+Tab");
+  const menu = page.getByRole("menu", { includeHidden: true });
+  await expect(menu).toBeAttached();
+  await expect(dialog.and(page.locator(":focus-within"))).toHaveCount(1);
+  await page.keyboard.press("Escape");
+  await page.clock.resume();
+  await expect(dialog).toHaveCount(0);
+  await expect(menu).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+});
+
 for (const activation of ["pointer", "keyboard"] as const) {
   test(`menu dialogs retain focus after ${activation} handoff and restore their trigger`, async ({
     page,
+    isMobile,
   }) => {
-    for (const flow of [
-      {
-        entry: "playlists-desktop",
-        trigger: "Playlist actions",
-        command: "Import playlist",
-        title: "Import a YouTube playlist",
-        key: "Home",
-      },
-      {
-        entry: "playlist-desktop",
-        trigger: "Playlist actions",
-        command: "Edit playlist",
-        title: "Edit playlist",
-        key: "Home",
-      },
-      {
-        entry: "playlist-desktop",
-        trigger: "Playlist actions",
-        command: "Delete playlist",
-        title: "Delete “A slower Sunday”?",
-        key: "End",
-      },
-      {
-        entry: "playlist-desktop",
-        trigger: `Actions for ${firstTitle}`,
-        command: "Add to playlist",
-        title: "Add to playlist",
-        key: "Home",
-      },
-    ]) {
-      await test.step(flow.command, async () => {
-        await page.goto(`/iframe.html?id=app-screens--${flow.entry}&viewMode=story`);
-        const trigger = page.getByRole("button", { name: flow.trigger, exact: true });
+    const viewport = isMobile ? "mobile" : "desktop";
+    await page.goto(`/iframe.html?id=app-screens--playlists-${viewport}&viewMode=story`);
+    const actions = page.getByRole("button", { name: "Playlist actions", exact: true });
+    const menu = page.getByRole("menu");
+    async function check(trigger: Locator, name: string, title = name, key = "Home") {
+      await test.step(name, async () => {
+        const command = menu.getByRole("menuitem", { name, exact: true });
         if (activation === "pointer") {
-          await trigger.click();
-          await page.getByRole("menuitem", { name: flow.command, exact: true }).click();
+          const press = isMobile ? "tap" : "click";
+          await trigger[press]();
+          await command[press]();
         } else {
           await page.mouse.move(0, 0);
-          await trigger.focus();
-          await page.keyboard.press("Enter");
-          const menu = page.getByRole("menu");
+          await trigger.press("Enter");
           await expect(menu).toBeFocused();
-          await expect(menu).toHaveAttribute(
-            "aria-activedescendant",
-            (await menu.getByRole("menuitem").first().getAttribute("id")) ?? "",
-          );
-          await page.keyboard.press(flow.key);
-          const command = page.getByRole("menuitem", { name: flow.command, exact: true });
-          await expect(menu).toHaveAttribute(
-            "aria-activedescendant",
-            (await command.getAttribute("id")) ?? "",
-          );
+          await expectActiveItem(menu, menu.getByRole("menuitem").first());
+          await page.keyboard.press(key);
+          await expectActiveItem(menu, command);
           await page.keyboard.press("Enter");
         }
-        const dialog = page.getByRole("dialog", { name: flow.title, exact: true });
-        await expect(dialog.getByRole("heading", { name: flow.title, exact: true })).toBeVisible();
-        // Flush the menu's deferred restoration, then verify the modal still owns focus.
-        await page.evaluate(
-          () =>
-            new Promise<void>((resolve) =>
-              requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-            ),
-        );
-        await expect
-          .poll(() => dialog.evaluate((element) => element.contains(document.activeElement)))
-          .toBe(true);
-        await page.keyboard.press("Tab");
-        await expect
-          .poll(() => dialog.evaluate((element) => element.contains(document.activeElement)))
-          .toBe(true);
-        await page.keyboard.press("Shift+Tab");
-        await expect
-          .poll(() => dialog.evaluate((element) => element.contains(document.activeElement)))
-          .toBe(true);
+        const dialog = page.getByRole("dialog", { name: title, exact: true });
+        await expect(dialog.getByRole("heading", { name: title, exact: true })).toBeVisible();
+        await expect(page.getByRole("menu", { includeHidden: true })).toHaveCount(0);
+        await expect(dialog.and(page.locator(":focus-within"))).toHaveCount(1);
+        for (const tab of ["Tab", "Shift+Tab"]) {
+          await page.keyboard.press(tab);
+          await expect(dialog.locator(":focus")).toHaveCount(1);
+        }
         await page.keyboard.press("Escape");
         await expect(dialog).toHaveCount(0);
         await expect(trigger).toBeFocused();
       });
     }
+    await check(actions, "Import playlist", "Import a YouTube playlist");
+    await page.getByRole("link", { name: /A slower Sunday/ }).click();
+    await expect(page).toHaveTitle("A slower Sunday · Feedlr");
+    await check(actions, "Edit playlist");
+    await check(actions, "Delete playlist", "Delete “A slower Sunday”?", "End");
+    await check(
+      page.getByRole("button", { name: `Actions for ${firstTitle}`, exact: true }),
+      "Add to playlist",
+    );
   });
 }
 
@@ -400,15 +387,8 @@ test("persistent dialogs restore their opener and allow menus within the same mo
     }
     const dialog = page.getByRole("dialog", { name: "Playlist settings", exact: true });
     await expect(dialog.getByRole("heading", { name: "Playlist settings" })).toBeVisible();
-    await page.evaluate(
-      () =>
-        new Promise<void>((resolve) =>
-          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-        ),
-    );
-    await expect
-      .poll(() => dialog.evaluate((element) => element.contains(document.activeElement)))
-      .toBe(true);
+    await expect(page.getByRole("menu", { includeHidden: true })).toHaveCount(0);
+    await expect(dialog.and(page.locator(":focus-within"))).toHaveCount(1);
     const nestedTrigger = dialog.getByRole("button", { name: "View options", exact: true });
     await nestedTrigger.click();
     await page.getByRole("menuitem", { name: "Keep editing", exact: true }).click();

@@ -12,11 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/database/models"
-	"github.com/cufee/feedlr-yt/internal/sessions"
 	"github.com/fxamacker/cbor/v2"
 	"github.com/go-webauthn/webauthn/webauthn"
-	"github.com/gofiber/fiber/v3"
 )
 
 type assertionKey struct {
@@ -130,26 +129,27 @@ func TestDiscoverableAssertionsBindOriginRPHandleCredentialAndVerification(t *te
 		{"invalid backup state", func(i *assertionInput) { i.flags |= 16 }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			challenge, cookie, options := beginAssertion(t, f, `{}`, "")
-			if options["userVerification"] != "required" {
-				t.Fatalf("discoverable login weakened UV: %#v", options)
+			challenge, cookie, _ := beginAssertion(t, f, `{}`, "")
+			valid := assertionInput{id: key.id, handle: []byte("viewer"), challenge: challenge, origin: "http://example.com", rp: "example.com", flags: 5, count: 1}
+			invalid := valid
+			test.change(&invalid)
+			res, value := f.request(t, "POST", "/auth/login/finish", key.assertion(t, invalid), cookie, "")
+			if res.StatusCode != 401 || value.(map[string]any)["error"].(map[string]any)["code"] != "invalid_credentials" {
+				t.Fatalf("invalid assertion: %d %#v", res.StatusCode, value)
 			}
-			if allowed, ok := options["allowCredentials"]; ok && len(allowed.([]any)) != 0 {
-				t.Fatalf("discoverable login disclosed credential IDs: %#v", options)
-			}
-			input := assertionInput{id: key.id, handle: []byte("viewer"), challenge: challenge, origin: "http://example.com", rp: "example.com", flags: 5, count: 1}
-			test.change(&input)
-			body := key.assertion(t, input)
-			for range 2 {
-				res, value := f.request(t, "POST", "/auth/login/finish", body, cookie, "")
-				if res.StatusCode != 401 {
-					t.Fatalf("invalid assertion or replay: %d %#v", res.StatusCode, value)
-				}
-				f.check(t, value, "Error")
+			res, value = f.request(t, "POST", "/auth/login/finish", key.assertion(t, valid), cookie, "")
+			if res.StatusCode != 401 || value.(map[string]any)["error"].(map[string]any)["code"] != "challenge_expired" {
+				t.Fatalf("valid retry after failed verification: %d %#v", res.StatusCode, value)
 			}
 		})
 	}
-	challenge, cookie, _ := beginAssertion(t, f, `{}`, "")
+	challenge, cookie, options := beginAssertion(t, f, `{}`, "")
+	if options["userVerification"] != "required" {
+		t.Fatalf("discoverable login weakened UV: %#v", options)
+	}
+	if allowed, ok := options["allowCredentials"]; ok && len(allowed.([]any)) != 0 {
+		t.Fatalf("discoverable login disclosed credential IDs: %#v", options)
+	}
 	body := key.assertion(t, assertionInput{id: key.id, handle: []byte("viewer"), challenge: challenge, origin: "http://example.com", rp: "example.com", flags: 5, count: 1})
 	response, value := f.request(t, "POST", "/auth/login/finish", body, cookie, "")
 	if response.StatusCode != 204 {
@@ -164,7 +164,7 @@ func TestDiscoverableAssertionsBindOriginRPHandleCredentialAndVerification(t *te
 		t.Fatalf("wrong authenticated account: %#v", value)
 	}
 	response, value = f.request(t, "POST", "/auth/login/finish", body, cookie, "")
-	if response.StatusCode != 401 {
+	if response.StatusCode != 401 || value.(map[string]any)["error"].(map[string]any)["code"] != "challenge_expired" {
 		t.Fatalf("consumed anonymous session still usable: %d %#v", response.StatusCode, value)
 	}
 }
@@ -196,18 +196,11 @@ func TestLegacyFallbackCannotDowngradeNewPasskeyVerification(t *testing.T) {
 	if res.StatusCode != 204 {
 		t.Fatalf("verified modern fallback failed: %d %#v", res.StatusCode, value)
 	}
-	keys, err := f.db.GetUserPasskeys(context.Background(), "viewer")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, key := range keys {
-		var credential webauthn.Credential
-		if err := json.Unmarshal(key.Data, &credential); err != nil {
-			t.Fatal(err)
-		}
-		if string(credential.ID) == "modern" && !requiredPasskeyVerification(key.Data) {
-			t.Fatal("login dropped durable UV policy")
-		}
+	challenge, cookie, _ = beginAssertion(t, f, `{"username":"viewer"}`, "")
+	input.challenge, input.flags, input.count = challenge, 1, 2
+	res, value = f.request(t, "POST", "/auth/login/finish", modern.assertion(t, input), cookie, "")
+	if res.StatusCode != 401 {
+		t.Fatalf("login dropped durable UV policy: %d %#v", res.StatusCode, value)
 	}
 }
 
@@ -249,11 +242,15 @@ func TestAPIDeletingFinalPasskeyReturnsAnExplicitConflict(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	response, value := f.request(t, "DELETE", "/passkeys/"+keys[0].ID, "", f.session, "")
+	path := "/passkeys/" + keys[0].ID
+	response, value := f.request(t, "DELETE", path, "", f.otherSession, "")
+	if response.StatusCode != 404 {
+		t.Fatalf("another account could access the passkey: %d %#v", response.StatusCode, value)
+	}
+	response, value = f.request(t, "DELETE", path, "", f.session, "")
 	if response.StatusCode != 409 || value.(map[string]any)["error"].(map[string]any)["code"] != "last_passkey" {
 		t.Fatalf("final passkey deletion did not return recoverable conflict: %d %#v", response.StatusCode, value)
 	}
-	f.check(t, value, "Error")
 }
 
 func TestDiscoverableBeginSupersedesPriorChallengeAndServerExpiresIt(t *testing.T) {
@@ -265,11 +262,7 @@ func TestDiscoverableBeginSupersedesPriorChallengeAndServerExpiresIt(t *testing.
 	if first == second || next != cookie {
 		t.Fatal("begin did not reuse namespace with a fresh challenge")
 	}
-	sc, err := sessions.New(f.db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s, err := sc.Get(context.Background(), cookie)
+	s, err := f.api.sessions.Get(t.Context(), cookie)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -372,8 +365,13 @@ func TestRegistrationVerificationRejectsUnverifiedOrInvalidScopeBeforeCreatingAc
 			if response.StatusCode != 401 {
 				t.Fatalf("invalid creation accepted: %d %#v", response.StatusCode, value)
 			}
-			if _, err := f.db.FindUser(context.Background(), "enrollment"); err == nil {
-				t.Fatal("failed registration created an account")
+			valid := key.registration(t, challenge, "http://example.com", "example.com", 69, true)
+			response, value = f.request(t, "POST", "/auth/register/finish", valid, cookie, "")
+			if response.StatusCode != 401 || value.(map[string]any)["error"].(map[string]any)["code"] != "challenge_expired" {
+				t.Fatalf("valid retry after failed registration: %d %#v", response.StatusCode, value)
+			}
+			if _, err := f.db.FindUser(t.Context(), "enrollment"); !database.IsErrNotFound(err) {
+				t.Fatalf("expected no account after failed registration: %v", err)
 			}
 		})
 	}
@@ -404,12 +402,7 @@ func TestCeremonyOriginBindingDoesNotAcceptAnotherConfiguredOrigin(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sc, err := sessions.New(f.db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.app = fiber.New()
-	Register(f.app, f.db, sc, wa)
+	f.api.wa = wa
 	response, value := f.request(t, "POST", "/auth/login/begin", `{}`, "", "http://example.com")
 	if response.StatusCode != 200 {
 		t.Fatalf("begin: %d %#v", response.StatusCode, value)

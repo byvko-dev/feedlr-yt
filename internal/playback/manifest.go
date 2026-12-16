@@ -322,7 +322,7 @@ func (s *Service) openResource(ctx context.Context, res resources, id, method, b
 		}
 		data := aead.Seal(nil, nil, []byte(u.String()), []byte(local))
 		local += "?t=" + base64.RawURLEncoding.EncodeToString(data)
-		// Leave at least half of Fiber's 8 KiB read buffer for request headers.
+		// Leave room for the session path and request headers on the next hop.
 		if len(local) > 4000 {
 			return "", ErrInvalidManifest
 		}

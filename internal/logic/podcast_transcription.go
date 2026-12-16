@@ -21,7 +21,6 @@ import (
 
 	"github.com/cufee/feedlr-yt/internal/api/openrouter"
 	"github.com/cufee/feedlr-yt/internal/database"
-	"github.com/cufee/feedlr-yt/internal/metrics"
 	"github.com/lucsky/cuid"
 	"golang.org/x/sync/errgroup"
 )
@@ -46,13 +45,9 @@ func podcastAudioChunks(durationMS int) ([]podcastAudioChunk, error) {
 	return chunks, nil
 }
 
-func generatePodcastTranscript(ctx context.Context, db database.Client, source podcastInput) (database.PodcastTranscriptContent, error) {
-	return generatePodcastTranscriptChunks(ctx, db, source, nil)
-}
-
-func generatePodcastTranscriptChunks(ctx context.Context, db database.Client, source podcastInput, ready func(podcastTranscriptChunk) error) (database.PodcastTranscriptContent, error) {
+func (p *Podcasts) generatePodcastTranscriptChunks(ctx context.Context, db database.Client, source podcastInput, ready func(podcastTranscriptChunk) error) (database.PodcastTranscriptContent, error) {
 	v := source.video
-	if openrouter.DefaultClient == nil {
+	if p.ai == nil {
 		return database.PodcastTranscriptContent{}, processingError("provider_disabled", nil)
 	}
 	dir, err := os.MkdirTemp("", "feedlr-podcast-")
@@ -63,12 +58,12 @@ func generatePodcastTranscriptChunks(ctx context.Context, db database.Client, so
 	input := filepath.Join(dir, "enclosure")
 	started := time.Now()
 	var identity podcastSourceIdentity
-	audioHash, err := downloadPodcastAudio(ctx, v.MediaURL.String, input, maxPodcastDownloadBytes, &identity)
+	audioHash, err := p.downloadPodcastAudio(ctx, v.MediaURL.String, input, maxPodcastDownloadBytes, &identity)
 	outcome := "ready"
 	if err != nil {
 		outcome = "failed"
 	}
-	metrics.ObservePodcastProcessingStage("download", outcome, time.Since(started).Seconds())
+	p.recorder.ObservePodcastProcessingStage("download", outcome, time.Since(started).Seconds())
 	if err != nil {
 		return database.PodcastTranscriptContent{}, processingError("audio_download_failed", err)
 	}
@@ -124,14 +119,14 @@ func generatePodcastTranscriptChunks(ctx context.Context, db database.Client, so
 			if err != nil || cached {
 				return err
 			}
-			return convertPodcastChunk(ctx, input, chunk)
+			return p.convertPodcastChunk(ctx, input, chunk)
 		},
 		func(ctx context.Context, path, language string) (openrouter.TranscriptionResult, error) {
 			i := chunkByPath[path]
 			if cached, ok, err := loadChunk(i); err != nil || ok {
 				return cached, err
 			}
-			result, err := transcribePodcastChunk(ctx, db, path, language)
+			result, err := p.transcribePodcastChunk(ctx, db, path, language)
 			if err != nil {
 				return result, err
 			}
@@ -164,7 +159,7 @@ func generatePodcastTranscriptChunks(ctx context.Context, db database.Client, so
 	if err != nil {
 		return database.PodcastTranscriptContent{}, processingError("transcription_failed", err)
 	}
-	metrics.ObservePodcastProcessingStage("transcription", "ready", time.Since(started).Seconds())
+	p.recorder.ObservePodcastProcessingStage("transcription", "ready", time.Since(started).Seconds())
 	cues, err := mergePodcastTranscription(chunks, results, durationMS)
 	if err != nil {
 		return database.PodcastTranscriptContent{}, processingError("transcription_output_invalid", err)
@@ -264,7 +259,7 @@ func normalizedTranscriptionLanguage(raw string) string {
 	return ""
 }
 
-func transcribePodcastChunk(ctx context.Context, db database.Client, path, language string) (openrouter.TranscriptionResult, error) {
+func (p *Podcasts) transcribePodcastChunk(ctx context.Context, db database.Client, path, language string) (openrouter.TranscriptionResult, error) {
 	token := cuid.New()
 	// Three-minute slots outlive the provider client's 90s request and its normal
 	// backoff. Renew while Retry-After delays keep a logical request in flight.
@@ -306,7 +301,7 @@ func transcribePodcastChunk(ctx context.Context, db database.Client, path, langu
 		defer ccancel()
 		_ = db.ReleasePodcastTranscriptionSlot(cctx, token)
 	}()
-	result, err := openrouter.DefaultClient.TranscribeWithLanguage(slotCtx, path, language)
+	result, err := p.ai.TranscribeWithLanguage(slotCtx, path, language)
 	var providerError *openrouter.TranscriptionProviderError
 	if errors.As(err, &providerError) {
 		log.Printf("podcast transcription HTTP %d provider=%q message=%q detail=%q", providerError.StatusCode, providerError.ProviderName, providerError.Message, providerError.Detail)
@@ -316,7 +311,7 @@ func transcribePodcastChunk(ctx context.Context, db database.Client, path, langu
 			Cost float64 `json:"cost"`
 		}
 		if json.Unmarshal(result.Usage, &usage) == nil {
-			metrics.ObservePodcastProviderCost("transcription", usage.Cost)
+			p.recorder.ObservePodcastProviderCost("transcription", usage.Cost)
 		}
 	}
 	return result, err
@@ -401,7 +396,7 @@ func probePodcastDuration(ctx context.Context, path string) (int, error) {
 	return int(math.Round(seconds * 1000)), nil
 }
 
-func convertPodcastChunk(ctx context.Context, input string, chunk podcastAudioChunk) error {
+func (p *Podcasts) convertPodcastChunk(ctx context.Context, input string, chunk podcastAudioChunk) error {
 	started := time.Now()
 	cctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
@@ -411,15 +406,14 @@ func convertPodcastChunk(ctx context.Context, input string, chunk podcastAudioCh
 	if err != nil {
 		outcome = "failed"
 	}
-	metrics.ObservePodcastProcessingStage("ffmpeg", outcome, time.Since(started).Seconds())
+	p.recorder.ObservePodcastProcessingStage("ffmpeg", outcome, time.Since(started).Seconds())
 	if err != nil {
 		return processingError("audio_conversion_failed", err)
 	}
 	return nil
 }
 
-func downloadPodcastAudio(ctx context.Context, url, path string, limit int64, identities ...*podcastSourceIdentity) (string, error) {
-	client := &http.Client{Timeout: 5 * time.Minute}
+func (p *Podcasts) downloadPodcastAudio(ctx context.Context, url, path string, limit int64, identities ...*podcastSourceIdentity) (string, error) {
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -427,7 +421,7 @@ func downloadPodcastAudio(ctx context.Context, url, path string, limit int64, id
 			return "", err
 		}
 		req.Header.Set("Accept-Encoding", "identity")
-		resp, err := client.Do(req)
+		resp, err := p.media.Do(req)
 		delay := time.Duration(1<<attempt) * time.Second
 		if err != nil {
 			lastErr = err

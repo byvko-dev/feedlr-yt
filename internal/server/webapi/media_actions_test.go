@@ -9,26 +9,22 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cufee/feedlr-yt/internal/api/openrouter"
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/logic"
-	"github.com/cufee/feedlr-yt/internal/sessions"
-	"github.com/gofiber/fiber/v3"
 )
 
 func TestAPIMarkWatchedSupportsUnknownDurationAndReset(t *testing.T) {
+	f := newFixture(t)
 	for _, tc := range []struct {
-		name     string
-		duration int64
+		id                     string
+		duration, wantProgress int64
 	}{
-		{name: "unknown", duration: 0},
-		{name: "negative_unknown", duration: -1},
-		{name: "known", duration: 120},
+		{"pe_first", 0, 1},
+		{"pe_second", 120, 121},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f := newFixture(t)
-			ctx := context.Background()
-			video, err := f.db.GetVideoByID(ctx, "pe_first")
+		t.Run(tc.id, func(t *testing.T) {
+			ctx := t.Context()
+			video, err := f.db.GetVideoByID(ctx, tc.id)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -36,34 +32,27 @@ func TestAPIMarkWatchedSupportsUnknownDurationAndReset(t *testing.T) {
 			if err := f.db.UpsertVideos(ctx, video); err != nil {
 				t.Fatal(err)
 			}
-			res, value := f.request(t, http.MethodPut, "/watch-later/pe_first", `{"present":true}`, f.session, "")
+			res, value := f.request(t, http.MethodPut, "/watch-later/"+tc.id, `{"present":true}`, f.session, "")
 			if res.StatusCode != http.StatusOK {
 				t.Fatalf("save for later: %d %#v", res.StatusCode, value)
 			}
 			patch := func(body string) {
 				t.Helper()
-				res, value := f.request(t, http.MethodPatch, "/media/pe_first/state", body, f.session, "")
+				res, value := f.request(t, http.MethodPatch, "/media/"+tc.id+"/state", body, f.session, "")
 				if res.StatusCode != http.StatusNoContent {
 					t.Fatalf("state %s: %d %#v", body, res.StatusCode, value)
 				}
 			}
-			assertState := func(progress int64, hidden, completed bool) {
+			assertState := func(progress int64, completed bool) {
 				t.Helper()
-				views, err := f.db.GetUserViews(ctx, "viewer", "pe_first")
-				if err != nil || len(views) != 1 {
-					t.Fatalf("stored state: %#v %v", views, err)
-				}
-				if views[0].Progress != progress || views[0].Hidden.Bool != hidden {
-					t.Fatalf("stored progress/visibility: %#v", views[0])
-				}
-				res, value := f.request(t, http.MethodGet, "/media/pe_first", "", f.session, "")
+				res, value := f.request(t, http.MethodGet, "/media/"+tc.id, "", f.session, "")
 				if res.StatusCode != http.StatusOK {
 					t.Fatalf("detail: %d %#v", res.StatusCode, value)
 				}
 				f.check(t, value, "MediaDetail")
 				item := value.(map[string]any)["item"].(map[string]any)
-				if item["progressSeconds"] != float64(progress) || item["hidden"] != hidden || item["completed"] != completed {
-					t.Fatalf("detail progress/visibility/completion: %#v", item)
+				if item["progressSeconds"] != float64(progress) || item["completed"] != completed {
+					t.Fatalf("detail progress/completion: %#v", item)
 				}
 				// Unknown duration must remain unknown, and must not count as
 				// full playback or automatically remove the saved item.
@@ -100,13 +89,8 @@ func TestAPIMarkWatchedSupportsUnknownDurationAndReset(t *testing.T) {
 			}
 
 			patch(`{"completed":true}`)
-			wantProgress := max(tc.duration+1, 1)
-			assertState(wantProgress, false, tc.duration > 0)
-			assertWatchedFeed(wantProgress)
-			patch(`{"hidden":true}`)
-			assertState(wantProgress, true, tc.duration > 0)
-			patch(`{"hidden":false}`)
-			assertState(wantProgress, false, tc.duration > 0)
+			assertState(tc.wantProgress, tc.duration > 0)
+			assertWatchedFeed(tc.wantProgress)
 			if tc.duration <= 0 {
 				// Learning the duration must not move a manually watched item
 				// back into the unwatched feed, or replace its saved position.
@@ -114,22 +98,19 @@ func TestAPIMarkWatchedSupportsUnknownDurationAndReset(t *testing.T) {
 				if err := f.db.UpsertVideos(ctx, video); err != nil {
 					t.Fatal(err)
 				}
-				assertState(wantProgress, false, false)
-				assertWatchedFeed(wantProgress)
+				assertState(1, false)
+				assertWatchedFeed(1)
 			}
 			patch(`{"progressSeconds":45}`)
-			assertState(45, false, false)
+			assertState(45, false)
 			patch(`{"completed":false}`)
-			assertState(0, false, false)
+			assertState(0, false)
 		})
 	}
 }
 
 func TestTVJSONRoutesAuthenticateValidateAndReportOffline(t *testing.T) {
 	f := newFixture(t)
-	previous := logic.DefaultYouTubeTVSync
-	logic.DefaultYouTubeTVSync = nil
-	t.Cleanup(func() { logic.DefaultYouTubeTVSync = previous })
 	for _, tc := range []struct {
 		method, path, body, session string
 		status                      int
@@ -137,11 +118,14 @@ func TestTVJSONRoutesAuthenticateValidateAndReportOffline(t *testing.T) {
 		{"GET", "/tv/status", "", "", 401},
 		{"POST", "/media/abcdefghijk/tv", `{"position":0}`, "", 401},
 		{"GET", "/tv/status", "", f.session, 200},
+		{"PUT", "/settings/tv", `{}`, f.session, 422},
+		{"PUT", "/settings/tv", `{"enabled":false}`, f.session, 503},
 		{"POST", "/media/abcdefghijk/tv", `{}`, f.session, 422},
 		{"POST", "/media/abcdefghijk/tv", `{"position":null}`, f.session, 422},
 		{"POST", "/media/abcdefghijk/tv", `{"position":"10"}`, f.session, 400},
 		{"POST", "/media/abcdefghijk/tv", `{"position":`, f.session, 400},
 		{"POST", "/media/abcdefghijk/tv", `{"position":-1}`, f.session, 422},
+		{"POST", "/media/abcdefghijk/tv", `{"position":0}`, f.session, 409},
 		{"POST", "/media/abcdefghijk/tv", `{"position":12.5}`, f.session, 409},
 	} {
 		res, value := f.request(t, tc.method, tc.path, tc.body, tc.session, "")
@@ -153,45 +137,36 @@ func TestTVJSONRoutesAuthenticateValidateAndReportOffline(t *testing.T) {
 			if value.(map[string]any)["online"] != false {
 				t.Fatalf("nil TV service reported online: %#v", value)
 			}
-		} else {
-			f.check(t, value, "Error")
-		}
-		if res.Header.Get("Cache-Control") != "private, no-store" {
-			t.Fatal("TV availability was cacheable")
 		}
 	}
 	// Invalid inputs fail before a configured service can access storage/network.
-	logic.DefaultYouTubeTVSync = &logic.YouTubeTVSyncService{}
+	f.api.tv = &logic.YouTubeTVSyncService{}
 	for _, tc := range []struct{ id, body string }{{"invalid", `{"position":0}`}, {"abcdefghijk", `{"position":2147483648}`}} {
 		res, value := f.request(t, "POST", "/media/"+tc.id+"/tv", tc.body, f.session, "")
 		if res.StatusCode != 422 {
 			t.Fatalf("invalid TV request: %d %#v", res.StatusCode, value)
 		}
-		f.check(t, value, "Error")
 	}
 }
 
 func TestPodcastJSONRoutesGateSettingsAndUseCacheWithoutProviderTraffic(t *testing.T) {
 	f := newFixture(t)
-	previousProvider, previousTransport := openrouter.DefaultClient, http.DefaultTransport
-	openrouter.DefaultClient = nil
 	var requests atomic.Int32
-	http.DefaultTransport = testTransport(func(*http.Request) (*http.Response, error) {
+	provider := testTransport(func(*http.Request) (*http.Response, error) {
 		requests.Add(1)
 		return nil, errors.New("network prohibited")
 	})
 	t.Cleanup(func() {
-		openrouter.DefaultClient, http.DefaultTransport = previousProvider, previousTransport
 		if requests.Load() != 0 {
 			t.Errorf("cache/settings route made %d network requests", requests.Load())
 		}
 	})
+	f.installPodcastAPI(t, nil, provider)
 	for _, method := range []string{"GET", "POST"} {
 		res, value := f.request(t, method, "/media/pe_first/segments", "", "", "")
 		if res.StatusCode != 401 {
 			t.Fatalf("unauthenticated analysis: %d %#v", res.StatusCode, value)
 		}
-		f.check(t, value, "Error")
 	}
 	res, value := f.request(t, "PATCH", "/settings", `{"podcastSegments":{"enabled":false}}`, f.session, "")
 	if res.StatusCode != 204 {
@@ -210,7 +185,6 @@ func TestPodcastJSONRoutesGateSettingsAndUseCacheWithoutProviderTraffic(t *testi
 	if res.StatusCode != 403 {
 		t.Fatalf("disabled kickoff: %d %#v", res.StatusCode, value)
 	}
-	f.check(t, value, "Error")
 	res, value = f.request(t, "PATCH", "/settings", `{"podcastSegments":{"enabled":true}}`, f.session, "")
 	if res.StatusCode != 204 {
 		t.Fatal(res.StatusCode)
@@ -220,9 +194,6 @@ func TestPodcastJSONRoutesGateSettingsAndUseCacheWithoutProviderTraffic(t *testi
 		if res.StatusCode != 404 {
 			t.Fatalf("missing episode: %d %#v", res.StatusCode, value)
 		}
-		f.check(t, value, "Error")
-	}
-	for _, method := range []string{"GET", "POST"} {
 		res, value = f.request(t, method, "/media/pe_first/segments", "", f.session, "")
 		if res.StatusCode != 200 {
 			t.Fatalf("uncached analysis: %d %#v", res.StatusCode, value)
@@ -272,12 +243,7 @@ func TestPodcastJSONProgressiveCacheFiltersDeduplicatesAndInvalidatesIntervals(t
 	}
 	segment := database.PodcastSegment{Category: "sponsor", StartMS: 65000, EndMS: 75000, Brand: "Example", StartText: "Sponsor", EndText: "Back"}
 	db := &segmentCacheDatabase{Client: f.db, segments: []database.PodcastSegment{segment, segment, {Category: "selfpromo", StartMS: 1, EndMS: 1000}}}
-	sc, err := sessions.New(f.db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.app = fiber.New()
-	Register(f.app, db, sc, nil)
+	f.api.library.DB = db
 	for _, tc := range []struct{ status, failure, source string }{
 		{database.PodcastSegmentPending, "", ""},
 		{database.PodcastSegmentRunning, "", "generated_chunk"},

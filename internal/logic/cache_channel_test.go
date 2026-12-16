@@ -3,8 +3,9 @@ package logic
 import (
 	"context"
 	"database/sql"
-	stdErrors "errors"
+	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cufee/feedlr-yt/internal/api/youtube"
@@ -13,19 +14,15 @@ import (
 )
 
 const cacheTestChannelID = "UCYO_jab_esuFRV4b17AJtAw"
+const uploadsID = "UUYO_jab_esuFRV4b17AJtAw"
 
 type cacheChannelStore struct {
 	database.ChannelsClient
-	channel   *models.Channel
-	getErr    error
-	upsertErr error
-	upserts   []*models.Channel
+	channel *models.Channel
+	writes  int
 }
 
-func (s *cacheChannelStore) GetChannel(context.Context, string, ...database.ChannelQuery) (*models.Channel, error) {
-	if s.getErr != nil {
-		return nil, s.getErr
-	}
+func (s *cacheChannelStore) GetChannel(context.Context, string, ...string) (*models.Channel, error) {
 	if s.channel == nil {
 		return nil, sql.ErrNoRows
 	}
@@ -34,192 +31,85 @@ func (s *cacheChannelStore) GetChannel(context.Context, string, ...database.Chan
 }
 
 func (s *cacheChannelStore) UpsertChannel(_ context.Context, channel *models.Channel) error {
-	if s.upsertErr != nil {
-		return s.upsertErr
-	}
+	s.writes++
 	copy := *channel
+	copy.UpdatedAt = time.Now()
 	s.channel = &copy
-	s.upserts = append(s.upserts, &copy)
 	return nil
 }
 
-func TestCacheChannelBackfillsDerivedPlaylistWithoutFetchingFreshMetadata(t *testing.T) {
-	store := &cacheChannelStore{channel: &models.Channel{
-		ID:        cacheTestChannelID,
-		Title:     "Cached title",
-		UpdatedAt: time.Now(),
-	}}
-	fetchCalls := 0
-
-	channel, cached, err := cacheChannel(context.Background(), store, cacheTestChannelID, func(context.Context, string) (*youtube.Channel, error) {
-		fetchCalls++
-		return nil, stdErrors.New("fresh channel should not be fetched")
+func TestCacheChannelRefreshPreservesLocalState(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &cacheChannelStore{}
+		calls := 0
+		fetch := func(_ context.Context, id string) (*youtube.Channel, error) {
+			calls++
+			if calls == 1 {
+				return &youtube.Channel{ID: id, Title: "Original", Description: "Bio", Thumbnail: "avatar"}, nil
+			}
+			return &youtube.Channel{ID: id, Title: "Renamed"}, nil
+		}
+		got, cached, err := cacheChannel(t.Context(), store, cacheTestChannelID, fetch)
+		if err != nil || cached || got.Title != "Original" || got.UploadsPlaylistID != uploadsID || store.writes != 1 {
+			t.Fatalf("initial lookup: %+v cached=%v err=%v writes=%d", got, cached, err, store.writes)
+		}
+		feedUpdated := time.Now()
+		store.channel.FeedUpdatedAt = feedUpdated
+		store.channel.UploadsPlaylistID = "" // A record from before playlist backfill.
+		for range 2 {
+			_, cached, err := cacheChannel(t.Context(), store, cacheTestChannelID, fetch)
+			if err != nil || !cached || store.channel.UploadsPlaylistID != uploadsID || calls != 1 || store.writes != 2 {
+				t.Fatalf("backfill: %+v calls=%d writes=%d err=%v", store.channel, calls, store.writes, err)
+			}
+		}
+		time.Sleep(7 * 24 * time.Hour)
+		got, cached, err = cacheChannel(t.Context(), store, cacheTestChannelID, fetch)
+		if err != nil || !cached || got.Title != "Renamed" || got.Description != "Bio" || got.Thumbnail != "avatar" || !got.FeedUpdatedAt.Equal(feedUpdated) || store.writes != 3 {
+			t.Fatalf("refresh: %+v cached=%v err=%v writes=%d", got, cached, err, store.writes)
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !cached {
-		t.Fatal("expected cached channel")
-	}
-	if fetchCalls != 0 {
-		t.Fatalf("metadata fetched %d times", fetchCalls)
-	}
-	if channel.UploadsPlaylistID != "UUYO_jab_esuFRV4b17AJtAw" {
-		t.Fatalf("unexpected uploads playlist %q", channel.UploadsPlaylistID)
-	}
-	if len(store.upserts) != 1 {
-		t.Fatalf("derived playlist was persisted %d times", len(store.upserts))
-	}
 }
 
-func TestCacheChannelRefreshesFromPublicMetadataAndPreservesLocalState(t *testing.T) {
-	feedUpdatedAt := time.Now().Add(-3 * time.Hour).UTC()
-	store := &cacheChannelStore{channel: &models.Channel{
-		ID:                cacheTestChannelID,
-		Title:             "Old title",
-		Description:       "Existing description",
-		Thumbnail:         "existing-avatar",
-		FeedUpdatedAt:     feedUpdatedAt,
-		UploadsPlaylistID: "legacy-value",
-		UpdatedAt:         time.Now().Add(-8 * 24 * time.Hour),
-	}}
-
-	channel, cached, err := cacheChannel(context.Background(), store, cacheTestChannelID, func(_ context.Context, id string) (*youtube.Channel, error) {
-		return &youtube.Channel{ID: id, Title: "Public title"}, nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !cached {
-		t.Fatal("expected refresh of an existing channel to remain cached")
-	}
-	if channel.Title != "Public title" || channel.Description != "Existing description" || channel.Thumbnail != "existing-avatar" {
-		t.Fatalf("metadata was not merged safely: %+v", channel)
-	}
-	if !channel.FeedUpdatedAt.Equal(feedUpdatedAt) {
-		t.Fatalf("feed timestamp changed from %v to %v", feedUpdatedAt, channel.FeedUpdatedAt)
-	}
-	if channel.UploadsPlaylistID != "UUYO_jab_esuFRV4b17AJtAw" {
-		t.Fatalf("unexpected uploads playlist %q", channel.UploadsPlaylistID)
-	}
-}
-
-func TestCacheChannelUsesStaleRecordWhenPublicFetchFails(t *testing.T) {
-	store := &cacheChannelStore{channel: &models.Channel{
-		ID:          cacheTestChannelID,
-		Title:       "Stale but usable",
-		Description: "Keep me",
-		UpdatedAt:   time.Now().Add(-8 * 24 * time.Hour),
-	}}
-
-	channel, cached, err := cacheChannel(context.Background(), store, cacheTestChannelID, func(context.Context, string) (*youtube.Channel, error) {
-		return nil, stdErrors.New("public page throttled")
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !cached || channel.Title != "Stale but usable" || channel.Description != "Keep me" {
-		t.Fatalf("stale channel was not preserved: cached=%v channel=%+v", cached, channel)
-	}
-	if channel.UploadsPlaylistID != "UUYO_jab_esuFRV4b17AJtAw" {
-		t.Fatalf("stale channel missing derived playlist: %+v", channel)
-	}
-	if len(store.upserts) != 0 {
-		t.Fatalf("failed refresh changed the stale record %d times", len(store.upserts))
-	}
-}
-
-func TestCacheChannelStoresNewPublicChannelWithDerivedPlaylist(t *testing.T) {
-	store := &cacheChannelStore{}
-	channel, cached, err := cacheChannel(context.Background(), store, cacheTestChannelID, func(_ context.Context, id string) (*youtube.Channel, error) {
-		return &youtube.Channel{
-			ID:          id,
-			Title:       "Public title",
-			Description: "Public description",
-			Thumbnail:   "public-avatar",
-		}, nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cached {
-		t.Fatal("new channel reported as cached")
-	}
-	if channel.Title != "Public title" || channel.Description != "Public description" || channel.Thumbnail != "public-avatar" {
-		t.Fatalf("public metadata was not stored: %+v", channel)
-	}
-	if channel.UploadsPlaylistID != "UUYO_jab_esuFRV4b17AJtAw" {
-		t.Fatalf("unexpected uploads playlist %q", channel.UploadsPlaylistID)
-	}
-	if len(store.upserts) != 1 {
-		t.Fatalf("new channel persisted %d times", len(store.upserts))
-	}
-}
-
-func TestCacheChannelFallsBackOnIncompletePublicMetadata(t *testing.T) {
-	store := &cacheChannelStore{channel: &models.Channel{
-		ID:        cacheTestChannelID,
-		Title:     "Stale title",
-		UpdatedAt: time.Now().Add(-8 * 24 * time.Hour),
-	}}
-	channel, cached, err := cacheChannel(context.Background(), store, cacheTestChannelID, func(context.Context, string) (*youtube.Channel, error) {
-		return &youtube.Channel{ID: cacheTestChannelID}, nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !cached || channel.Title != "Stale title" {
-		t.Fatalf("incomplete public metadata replaced stale channel: %+v", channel)
-	}
-}
-
-func TestCacheChannelRequiresPublicMetadataForUncachedChannel(t *testing.T) {
-	store := &cacheChannelStore{}
-	_, cached, err := cacheChannel(context.Background(), store, cacheTestChannelID, func(context.Context, string) (*youtube.Channel, error) {
-		return nil, stdErrors.New("public page unavailable")
-	})
-	if err == nil {
-		t.Fatal("expected uncached channel fetch to fail")
-	}
-	if cached {
-		t.Fatal("uncached channel reported as cached")
-	}
-	if len(store.upserts) != 0 {
-		t.Fatal("failed channel fetch was persisted")
+func TestCacheChannelRejectsUnusablePublicMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		channel *youtube.Channel
+		err     error
+	}{
+		{"throttled", nil, errors.New("throttled")},
+		{"missing title", &youtube.Channel{ID: cacheTestChannelID}, nil},
+		{"wrong channel", &youtube.Channel{ID: "UC_x5XG1OV2P6uZZ5FSM9Ttw", Title: "Different"}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &cacheChannelStore{}
+			fetch := func(context.Context, string) (*youtube.Channel, error) { return tc.channel, tc.err }
+			if _, cached, err := cacheChannel(t.Context(), store, cacheTestChannelID, fetch); err == nil || cached || store.writes != 0 {
+				t.Fatalf("accepted unusable metadata: cached=%v err=%v writes=%d", cached, err, store.writes)
+			}
+			store.channel = &models.Channel{ID: cacheTestChannelID, Title: "Stale"}
+			got, cached, err := cacheChannel(t.Context(), store, cacheTestChannelID, fetch)
+			if err != nil || !cached || got.Title != "Stale" || got.UploadsPlaylistID != uploadsID || store.writes != 0 {
+				t.Fatalf("fallback: %+v cached=%v err=%v writes=%d", got, cached, err, store.writes)
+			}
+		})
 	}
 }
 
 func TestCacheChannelDoesNotHideCancellationBehindStaleData(t *testing.T) {
-	store := &cacheChannelStore{channel: &models.Channel{
-		ID:        cacheTestChannelID,
-		Title:     "Stale",
-		UpdatedAt: time.Now().Add(-8 * 24 * time.Hour),
-	}}
-	ctx, cancel := context.WithCancel(context.Background())
-
+	store := &cacheChannelStore{channel: &models.Channel{ID: cacheTestChannelID, Title: "Stale"}}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	_, _, err := cacheChannel(ctx, store, cacheTestChannelID, func(ctx context.Context, _ string) (*youtube.Channel, error) {
 		cancel()
 		return nil, ctx.Err()
 	})
-	if !stdErrors.Is(err, context.Canceled) {
-		t.Fatalf("got %v, want context cancellation", err)
-	}
-	if len(store.upserts) != 0 {
-		t.Fatal("canceled refresh persisted stale data")
+	if !errors.Is(err, context.Canceled) || store.writes != 0 {
+		t.Fatalf("canceled refresh: err=%v writes=%d", err, store.writes)
 	}
 }
 
 func TestCacheChannelRejectsInvalidIDBeforeDatabaseOrNetwork(t *testing.T) {
-	store := &cacheChannelStore{getErr: stdErrors.New("database should not be called")}
-	fetched := false
-	_, _, err := cacheChannel(context.Background(), store, "not-a-channel", func(context.Context, string) (*youtube.Channel, error) {
-		fetched = true
-		return nil, nil
-	})
-	if err == nil {
-		t.Fatal("expected invalid channel ID error")
-	}
-	if fetched {
-		t.Fatal("invalid channel ID reached metadata fetch")
+	if _, _, err := cacheChannel(t.Context(), nil, "not-a-channel", nil); err == nil {
+		t.Fatal("accepted invalid channel ID")
 	}
 }

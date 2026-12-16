@@ -116,7 +116,8 @@ func TestTVProgressCannotClearConcurrentJSONVisibilityIntent(t *testing.T) {
 	release := func() { releaseOnce.Do(func() { close(d.release) }) }
 	defer release()
 	done := make(chan error, 1)
-	go func() { _, err := logic.UpdateViewProgress(ctx, d, "viewer", "pe_first", 21); done <- err }()
+	library := &logic.Library{DB: d}
+	go func() { _, err := library.UpdateViewProgress(ctx, "viewer", "pe_first", 21); done <- err }()
 	awaitPaused(t, d.pending)
 	res, v := f.request(t, "PATCH", "/media/pe_first/state", `{"hidden":true}`, f.session, "")
 	release()
@@ -145,7 +146,8 @@ func TestLegacyToggleCannotReplaceAnotherConcurrentJSONPreference(t *testing.T) 
 	release := func() { releaseOnce.Do(func() { close(d.release) }) }
 	defer release()
 	done := make(chan error, 1)
-	go func() { _, err := logic.TogglePodcastSegments(ctx, d, "viewer"); done <- err }()
+	library := &logic.Library{DB: d}
+	go func() { _, err := library.TogglePodcastSegments(ctx, "viewer"); done <- err }()
 	awaitPaused(t, d.pending)
 	res, v = f.request(t, "PATCH", "/settings", `{"sponsorBlock":{"enabled":false}}`, f.session, "")
 	release()

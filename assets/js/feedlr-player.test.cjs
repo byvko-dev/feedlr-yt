@@ -3,7 +3,12 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const fs = require('node:fs');
 const { EventEmitter } = require('node:events');
+const { setImmediate: settle } = require('node:timers/promises');
 const { PlaybackWatchdog, applyQuality, expirationError, restoredState, initialVolume, qualityLabel, qualityHeight } = require('./feedlr-player.js');
+
+const script = new vm.Script(fs.readFileSync(require.resolve('./feedlr-player.js'), 'utf8'));
+const deferred = () => Promise.withResolvers();
+test.beforeEach(t => t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: Date.UTC(2026, 0) }));
 
 function storage() {
   const values = new Map();
@@ -23,16 +28,6 @@ test('startup and continuous stall deadlines exclude suspended playback', () => 
   assert.equal(watchdog.tick(15, true, 61, true), 'playback_stall');
 });
 
-test('manual quality selection fixes a level and Auto restores adaptive streaming', () => {
-  const hls = { levels: [{ height: 720, bitrate: 200 }], set currentLevel(_) { assert.fail('discarded playing buffer'); } };
-  applyQuality(hls, '720');
-  assert.equal(hls.nextLevel, 0);
-  applyQuality(hls, 'auto');
-  assert.equal(hls.loadLevel, -1);
-  applyQuality(hls, '2160');
-  assert.equal(hls.nextLevel, 0);
-});
-
 test('switching a fully buffered VOD replaces the old quality even without another download', () => {
   const player = { levels: [{ height: 360 }, { height: 720 }], bufferedToEnd: true, currentLevel: 1, nextLevel: 1 };
   applyQuality(player, '720');
@@ -41,16 +36,20 @@ test('switching a fully buffered VOD replaces the old quality even without anoth
   assert.equal(player.currentLevel, 0);
 });
 
-test('only expiry or authentication HTTP failures justify an expiry retry', () => {
-  for (const code of [401, 403, 500]) {
-    assert.equal(expirationError({ type: 'networkError', response: { code } }, 10000, 1), code !== 500);
+test('missing or unauthorized fragments can expire early; server errors wait for actual expiry', () => {
+  for (const code of [401, 403, 404, 410]) {
+    assert.equal(expirationError({ response: { code } }, 10000, 9999), true, String(code));
   }
-  assert.equal(expirationError({ type: 'mediaError' }, 10000, 10001), true);
+  assert.equal(expirationError({ response: { code: 500 } }, 10000, 9999), false);
+  assert.equal(expirationError({ type: 'mediaError' }, 10000, 10000), true);
 });
 
-function harness({ resolutions = [], tvStatuses = [], tvSends = [], progressResponses = [], hlsLoads = [], styleLoads = [], chapterResponses = [], segments = [], audioTracks = [], nativeAutoplay = false, authenticated = true, blocked = false, hlsLoadError, autoMount = true, legacyIframeChoice = false, mobile = false, savedVolume, storageBlocked = false, iframeSeekDelayed = false, externalUI = false, persistProgress, assetURLs } = {}) {
-  const timers = new Map();
-  let nextTimer = 1;
+function harness({
+  resolutions = [], tvStatuses = [], tvSends = [], progressResponses = [], chapterResponses = [],
+  hlsLoads = [], styleLoads = [], segments = [], audioTracks = [], nativeAutoplay = false,
+  authenticated = true, blocked = false, hlsLoadError, autoMount = true, mobile = false,
+  savedVolume, storageBlocked = false, persistProgress, assetURLs,
+} = {}) {
   const requests = [];
   const players = [];
   const iframes = [];
@@ -58,18 +57,19 @@ function harness({ resolutions = [], tvStatuses = [], tvSends = [], progressResp
   const event = (type, values = {}) => Object.assign(new Event(type), values);
   class Element extends EventTarget {
     constructor(tag) {
-      super(); this.tagName = tag; this.style = { setProperty() {} }; this.dataset = {}; this.children = [];
+      super();
+      this.tagName = tag;
+      this.style = { setProperty() {} };
+      this.dataset = {};
+      this.children = [];
       const classes = new Set();
-      this.classList = { add: (name) => classes.add(name), remove: (name) => classes.delete(name), contains: (name) => classes.has(name), toggle: (name, force) => { if (force ?? !classes.has(name)) classes.add(name); else classes.delete(name); } }; this.volume = 1; this.muted = false;
-      this.currentTime = 0; this.playbackRate = 1; this.paused = true; this.ended = false; this.duration = 5000;
+      this.classList = { add: name => classes.add(name), contains: name => classes.has(name) };
+      Object.assign(this, { volume: 1, muted: false, currentTime: 0, playbackRate: 1, paused: true, ended: false, duration: 5000 });
     }
     append(...children) { this.children.push(...children); }
-    insertBefore(child, before) { const index = this.children.indexOf(before); this.children.splice(index < 0 ? this.children.length : index, 0, child); }
     replaceChildren(...children) { this.children = children; }
     setAttribute(key, value) { this[key] = value; }
     removeAttribute() {}
-    querySelector() { return null; }
-    querySelectorAll() { return []; }
     contains(element) { return this === element || this.children.some((child) => child.contains(element)); }
     remove() { this.removed = true; }
     canPlayType(type) { return type === 'application/vnd.apple.mpegurl' ? 'maybe' : ''; }
@@ -82,12 +82,8 @@ function harness({ resolutions = [], tvStatuses = [], tvSends = [], progressResp
     pause() { if (!this.paused) { this.paused = true; this.dispatchEvent(event('pause')); } }
     requestVideoFrameCallback(callback) { this.frameCallback = callback; return 1; }
   }
-  const elements = new Map(['player', 'player-loading', 'close-button', 'send-to-tv-btn'].map((id) => [id, new Element('div')]));
-  elements.get('send-to-tv-btn').hidden = true;
-  elements.get('send-to-tv-btn').disabled = true;
   const doc = Object.assign(new EventTarget(), {
-    getElementById: (id) => elements.get(id), createElement: (tag) => new Element(tag),
-    querySelector: () => null, head: new Element('head'), hidden: false,
+    createElement: (tag) => new Element(tag), head: new Element('head'), hidden: false,
   });
   const appendAsset = doc.head.append.bind(doc.head);
   doc.head.append = (element) => {
@@ -179,18 +175,25 @@ function harness({ resolutions = [], tvStatuses = [], tvSends = [], progressResp
     mute() { this.muted = true; } unMute() { this.muted = false; } isMuted() { return this.muted; }
     getAvailablePlaybackRates() { return [0.5, 1, 1.5, 2]; }
     setPlaybackRate(value) { this.rate = value; } getPlaybackRate() { return this.rate; }
-    seekTo(value) { if (!iframeSeekDelayed) this.position = value; } getCurrentTime() { return this.position; }
+    seekTo(value) { this.position = value; } getCurrentTime() { return this.position; }
     playVideo() { if (blocked === 'iframe') { this.options.events.onAutoplayBlocked(); return; } this.state = 1; this.options.events.onStateChange({ data: 1 }); }
     pauseVideo() { this.state = 2; this.options.events.onStateChange({ data: 2 }); }
     getPlayerState() { return this.state; } unloadModule() {} destroy() { this.position = 0; this.options.events.onStateChange({ data: 0 }); }
   }
+  const intervals = new Set();
   const win = Object.assign(new EventTarget(), {
     document: doc, navigator: { onLine: true }, location: { origin: 'https://feedlr.test' }, matchMedia: () => ({ matches: mobile }),
     sessionStorage: storage(), localStorage: storage(), Hls, FeedlrControls, YT: { Player: YouTube },
-    setTimeout: (callback, ms) => { const id = nextTimer++; timers.set(id, { callback, ms }); return id; },
-    clearTimeout: (id) => timers.delete(id),
-    setInterval: (callback, ms) => { const id = nextTimer++; timers.set(id, { callback, ms }); return id; },
-    clearInterval: (id) => timers.delete(id),
+    setTimeout, clearTimeout,
+    setInterval(callback, ms) {
+      const id = setInterval(callback, ms);
+      intervals.add(id);
+      return id;
+    },
+    clearInterval(id) {
+      intervals.delete(id);
+      clearInterval(id);
+    },
   });
   const fresh = (progress = 120, audioOnly = false) => ({
     mode: 'native', reason: 'ready', progress, audioOnly, qualities: [{width:1280,height:720},{width:1920,height:1080}],
@@ -199,13 +202,10 @@ function harness({ resolutions = [], tvStatuses = [], tvSends = [], progressResp
   });
   const fetch = async (url, options) => {
     requests.push({ url, ...options });
-    if (url === '/api/v1/tv/status') {
-      const next = tvStatuses.length ? await tvStatuses.shift() : { online: false, screenName: '' };
-      if (next instanceof Error) throw next;
-      return next.ok === undefined ? { ok: true, json: async () => next } : next;
-    }
-    if (url.endsWith('/chapters')) {
-      const next = chapterResponses.length ? await chapterResponses.shift() : { chapters: [] };
+    if (url === '/api/v1/tv/status' || url.endsWith('/chapters')) {
+      const next = url.endsWith('/chapters')
+        ? await chapterResponses.shift() ?? { chapters: [] }
+        : await tvStatuses.shift() ?? { online: false };
       if (next instanceof Error) throw next;
       return next.ok === undefined ? { ok: true, json: async () => next } : next;
     }
@@ -216,24 +216,24 @@ function harness({ resolutions = [], tvStatuses = [], tvSends = [], progressResp
     }
     if (url.endsWith('/state') && progressResponses.length) return progressResponses.shift();
     if (url.endsWith('/playback')) {
-      const next = resolutions.length ? resolutions.shift() : (JSON.parse(options.body).mode === 'iframe' ? { mode: 'iframe', progress: 120 } : fresh(120, JSON.parse(options.body).audioOnly));
+      const { mode, audioOnly } = JSON.parse(options.body);
+      const next = resolutions.length ? await resolutions.shift() : (mode === 'iframe' ? { mode, progress: 120 } : fresh(120, audioOnly));
       if (next instanceof Error) throw next;
       return { ok: true, json: async () => next };
     }
     return { ok: true };
   };
   const options = { video: 'one', channel: 'channel', progress: 1, volume: 50, authenticated, withProgress: authenticated, returnURL: '/', segments,
-    externalUI, root: externalUI ? Object.assign(new Element('div'), { isConnected: true }) : undefined, persistProgress, assetURLs };
-  if (legacyIframeChoice) win.sessionStorage.setItem('feedlr-player-mode:one', 'iframe');
+    externalUI: true, root: Object.assign(new Element('div'), { isConnected: true }), persistProgress, assetURLs };
   if (savedVolume !== undefined) win.localStorage.setItem('player-volume', savedVolume);
   if (storageBlocked) Object.defineProperty(win, 'localStorage', { get() { throw new DOMException('Storage access denied', 'SecurityError'); } });
-  vm.runInNewContext(fs.readFileSync(require.resolve('./feedlr-player.js'), 'utf8'), { window: win, document: doc, fetch, performance, AbortController, URL, console });
+  script.runInNewContext({ window: win, document: doc, fetch, Date, performance: { now: Date.now }, AbortController, URL, console });
   const controller = autoMount ? win.FeedlrPlayer.mount(options) : undefined;
-  return { controller, options, win, doc, timers, requests, players, iframes, elements, order, fresh, event };
+  return { controller, options, win, doc, requests, players, iframes, order, fresh, event, resolutions, intervals };
 }
 
 test('external video views receive cached immutable snapshots and release subscriptions', async () => {
-  const h = harness({ externalUI: true });
+  const h = harness();
   await h.controller.start;
   const initial = h.controller.getSnapshot();
   assert.equal(h.controller.getSnapshot(), initial);
@@ -256,31 +256,13 @@ test('external video views receive cached immutable snapshots and release subscr
   await h.controller.cleanup();
 });
 
-test('external video root and TV handoff need no legacy toolbar and use provided progress writer', async () => {
-  const writes = [];
-  const h = harness({ externalUI: true, tvStatuses: [{ online: true, screenName: 'Living room' }], persistProgress: async (...values) => { writes.push(values); } });
+test('guest playback skips resolution and user playback clears an iframe autoplay block', async () => {
+  const h = harness({ authenticated: false, blocked: 'iframe' });
   await h.controller.start;
-  await settle();
-  assert.notEqual(h.controller.root, h.elements.get('player'));
-  assert.equal(h.elements.get('player').children.length, 0);
-  assert.equal(h.elements.get('send-to-tv-btn').hidden, true);
-  assert.equal(h.controller.getSnapshot().tvOnline, true);
-  h.controller.adapter.video.currentTime = 225;
-  h.controller.saveProgress();
-  await settle();
-  assert.deepEqual(writes.at(-1), [225, 50]);
-  assert.equal(h.requests.some(request => request.url.endsWith('/state')), false);
-  await h.controller.sendToTV();
-  assert.equal(h.requests.find(request => request.url.endsWith('/tv')).url, '/api/v1/media/one/tv');
-  assert.equal(h.controller.getSnapshot().notice, 'Sent to TV');
-  assert.equal(h.controller.getSnapshot().noticeTone, 'success');
+  assert.equal(h.controller.mode, 'iframe');
+  assert.equal(h.requests.length, 0);
+  assert.equal(h.players.length, 0);
   assert.equal(h.controller.getSnapshot().playing, false);
-  await h.controller.cleanup();
-});
-
-test('iframe user playback clears a prior autoplay block for an external view', async () => {
-  const h = harness({ externalUI: true, authenticated: false, blocked: 'iframe' });
-  await h.controller.start;
   assert.equal(h.controller.getSnapshot().blocked, true);
   h.iframes[0].state = 1;
   h.iframes[0].options.events.onStateChange({ data: 1 });
@@ -288,8 +270,6 @@ test('iframe user playback clears a prior autoplay block for an external view', 
   assert.equal(h.controller.getSnapshot().playing, true);
   await h.controller.cleanup();
 });
-
-async function settle() { for (let i = 0; i < 6; i++) await new Promise(setImmediate); }
 
 function seekKey(h, key, { target = h.doc, ...values } = {}) {
   const event = Object.assign(new Event('keydown', { bubbles: true, cancelable: true }), { key, ...values });
@@ -316,22 +296,13 @@ test('seek arrows apply once before competing native keyboard handlers, includin
   h.controller.cleanup();
 });
 
-test('seek shortcuts preserve editable controls and modifier keys', async () => {
+test('seek shortcuts leave edited fields, menus, dialogs and modified keys alone', async () => {
   const h = harness();
   await h.controller.start;
-  const input = h.doc.createElement('input');
-  input.closest = () => input;
-  for (const values of [{ target: input }, { altKey: true }, { ctrlKey: true }, { metaKey: true }]) {
+  for (const values of [{ altKey: true }, { ctrlKey: true }, { metaKey: true }]) {
     assert.equal(seekKey(h, 'ArrowRight', values).defaultPrevented, false);
   }
-  assert.equal(h.controller.getCurrentTime(), 120);
-  h.controller.cleanup();
-});
-
-test('seek arrows stay inside action menus and dialogs', async () => {
-  const h = harness();
-  await h.controller.start;
-  for (const selector of ['summary', '.ui-action-menu', 'dialog']) {
+  for (const selector of ['input', '[contenteditable=true]', 'summary', '.ui-action-menu', 'dialog']) {
     const target = h.doc.createElement('div');
     target.closest = (query) => query.split(',').includes(selector) ? target : null;
     assert.equal(seekKey(h, 'ArrowRight', { target }).defaultPrevented, false, selector);
@@ -341,62 +312,34 @@ test('seek arrows stay inside action menus and dialogs', async () => {
 });
 
 for (const mode of ['native', 'iframe']) {
-  test(`repeated ${mode} seek arrows accumulate while the player still reports a buffering position`, async () => {
-    const h = harness({ authenticated: mode === 'native', iframeSeekDelayed: mode === 'iframe' });
-    await h.controller.start;
-    const requested = [];
-    let acknowledged = h.controller.getCurrentTime();
-    if (mode === 'native') {
-      Object.defineProperty(h.controller.adapter.video, 'currentTime', {
-        get: () => acknowledged, set: (value) => requested.push(value),
-      });
-      h.controller.adapter.video.seeking = true;
-    } else {
-      const original = h.controller.adapter.seek;
-      h.controller.adapter.seek = (value) => { requested.push(value); original(value); };
-    }
-    h.controller.showLoading(true);
-    const start = acknowledged;
-    for (const key of ['ArrowRight', 'ArrowRight', 'ArrowRight', 'ArrowLeft', 'ArrowRight']) {
-      seekKey(h, key, { repeat: true });
-      h.controller.tick();
-    }
-    assert.deepEqual(requested, [start + 5, start + 10, start + 15, start + 10, start + 15]);
-    assert.equal(h.controller.getCurrentTime(), start + 15);
-    h.controller.cleanup();
-  });
-
-  test(`partial ${mode} seek acknowledgement cannot shorten the next keyboard seek`, async () => {
-    const h = harness({ authenticated: mode === 'native', iframeSeekDelayed: mode === 'iframe' });
+  test(`${mode} seek arrows accumulate through buffering until the player acknowledges the target`, async () => {
+    const h = harness({ authenticated: mode === 'native' });
     await h.controller.start;
     const start = h.controller.getCurrentTime();
     let acknowledged = start;
     const requested = [];
-    if (mode === 'native') {
-      Object.defineProperty(h.controller.adapter.video, 'currentTime', {
-        get: () => acknowledged, set: (value) => requested.push(value),
-      });
-      h.controller.adapter.video.seeking = true;
-    } else {
-      const originalSeek = h.controller.adapter.seek;
-      h.controller.adapter.seek = (value) => { requested.push(value); originalSeek(value); };
-      h.iframes[0].state = 3;
-    }
+    const media = mode === 'native' ? h.players[0].video : h.iframes[0];
+    Object.defineProperty(media, mode === 'native' ? 'currentTime' : 'position', {
+      get: () => acknowledged, set: value => requested.push(value),
+    });
+    if (mode === 'native') media.seeking = true;
+    else media.state = 3;
     seekKey(h, 'ArrowRight');
     acknowledged = start + 3;
-    if (mode === 'iframe') h.iframes[0].position = acknowledged;
     h.controller.tick();
     assert.equal(h.controller.getCurrentTime(), start + 5);
-    seekKey(h, 'ArrowRight', { repeat: true });
-    assert.deepEqual(requested, [start + 5, start + 10]);
+    for (const key of ['ArrowRight', 'ArrowRight', 'ArrowLeft']) {
+      seekKey(h, key, { repeat: true });
+      h.controller.tick();
+    }
+    assert.deepEqual(requested, [start + 5, start + 10, start + 15, start + 10]);
     // A completed seek releases the target so subsequent playback supplies
     // the base for the next key press.
     acknowledged = start + 10;
-    if (mode === 'native') h.controller.adapter.video.seeking = false;
-    else { h.iframes[0].position = acknowledged; h.iframes[0].state = 1; }
+    if (mode === 'native') media.seeking = false;
+    else media.state = 1;
     h.controller.snapshot();
     acknowledged += 3;
-    if (mode === 'iframe') h.iframes[0].position = acknowledged;
     seekKey(h, 'ArrowRight');
     assert.equal(requested.at(-1), start + 18);
     h.controller.cleanup();
@@ -470,7 +413,7 @@ test('queued seek commands keep their order and clamp each step at media boundar
   assert.equal(h.controller.getCurrentTime(), 5);
   const nextLoad = deferred();
   h.players[0].video.currentTime = 4998;
-  h.controller.resolve = () => nextLoad.promise;
+  h.resolutions.push(nextLoad.promise);
   const switching = h.controller.switchPlayer('native', h.controller.snapshot(), 'renewal');
   seekKey(h, 'ArrowRight');
   seekKey(h, 'ArrowLeft');
@@ -579,35 +522,27 @@ test('incompatible HLS manifest codecs fall back once and retain a safe failure 
   h.controller.cleanup();
 });
 
-function deferred() {
-  let resolve, reject;
-  const promise = new Promise((done, fail) => { resolve = done; reject = fail; });
-  return { promise, resolve, reject };
-}
-
-test('TV action appears for an online paired screen and waits for a ready player', async () => {
+test('TV status refreshes after 15 seconds and cannot send during a player switch', async t => {
   const h = harness({ tvStatuses: [{ online: false }, { online: true, screenName: 'Living room' }] });
-  const button = h.elements.get('send-to-tv-btn');
-  assert.equal(button.hidden, true);
   await h.controller.start;
-  assert.equal(button.hidden, true);
-  const poll = h.timers.get(h.controller.tvTimer);
-  assert.equal(poll.ms, 15000);
-  await poll.callback();
-  assert.equal(button.hidden, false);
-  assert.equal(button.disabled, false);
-  assert.equal(button['aria-label'], 'Send to TV (Living room)');
-  assert.equal(button.title, button['aria-label']);
+  const snapshot = h.controller.getSnapshot;
+  t.mock.timers.tick(14999);
+  await settle();
+  assert.equal(snapshot().tvOnline, false);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(snapshot().tvOnline, true);
+  assert.equal(snapshot().tvScreenName, 'Living room');
   const switching = h.controller.switchPlayer('iframe', h.controller.snapshot(), 'manual_switch');
-  assert.equal(button.disabled, true);
+  assert.equal(snapshot().switching, true);
   await h.controller.sendToTV();
   assert.equal(h.requests.some((request) => request.url.endsWith('/tv')), false);
   await switching;
-  assert.equal(button.disabled, false);
+  assert.equal(snapshot().switching, false);
   h.controller.cleanup();
 });
 
-test('Safari app switch resumes interrupted playback but respects explicit pauses', async () => {
+test('Safari resumes only recent interruptions and respects explicit pauses', async t => {
   const manifest = deferred();
   const h = harness({ mobile: true, autoMount: false, hlsLoads: [manifest.promise] });
   const actions = new Map();
@@ -627,6 +562,13 @@ test('Safari app switch resumes interrupted playback but respects explicit pause
   };
   assert.equal(h.win.navigator.audioSession.type, 'playback');
   video.pause();
+  t.mock.timers.tick(1000);
+  visibility(true);
+  assert.equal(video.paused, true);
+  visibility(false);
+  actions.get('play')();
+  video.pause();
+  t.mock.timers.tick(999);
   visibility(true);
   assert.equal(video.paused, false);
   actions.get('pause')();
@@ -645,15 +587,14 @@ test('Safari app switch resumes interrupted playback but respects explicit pause
   assert.equal(h.win.navigator.audioSession.type, 'auto');
 });
 
-test('TV polling pauses when hidden or offline and refreshes on visibility, pageshow and reconnect', async () => {
+test('TV polling pauses when hidden or offline and refreshes on visibility, pageshow and reconnect', async t => {
   const h = harness();
   await h.controller.start;
   const statusCount = () => h.requests.filter((request) => request.url === '/api/v1/tv/status').length;
   assert.equal(statusCount(), 1);
   h.doc.hidden = true;
   h.doc.dispatchEvent(h.event('visibilitychange'));
-  await h.controller.refreshTVStatus();
-  assert.equal(h.controller.tvTimer, null);
+  t.mock.timers.tick(15000);
   assert.equal(statusCount(), 1);
   h.doc.hidden = false;
   h.doc.dispatchEvent(h.event('visibilitychange'));
@@ -664,8 +605,7 @@ test('TV polling pauses when hidden or offline and refreshes on visibility, page
   assert.equal(statusCount(), 3);
   h.win.navigator.onLine = false;
   h.win.dispatchEvent(h.event('offline'));
-  await h.controller.refreshTVStatus();
-  assert.equal(h.controller.tvTimer, null);
+  t.mock.timers.tick(15000);
   assert.equal(statusCount(), 3);
   h.win.navigator.onLine = true;
   h.win.dispatchEvent(h.event('online'));
@@ -674,20 +614,19 @@ test('TV polling pauses when hidden or offline and refreshes on visibility, page
   h.controller.cleanup();
   h.win.dispatchEvent(h.event('online'));
   h.doc.dispatchEvent(h.event('visibilitychange'));
+  t.mock.timers.tick(15000);
   await settle();
   assert.equal(statusCount(), 4);
-  assert.equal(h.timers.size, 0);
 });
 
-test('failed TV status checks hide a previously available action', async () => {
-  const h = harness({ tvStatuses: [{ online: true }, { ok: false }, new Error('offline')] });
+test('a failed status check or malformed online flag cannot enable TV handoff', async () => {
+  const h = harness({ tvStatuses: [{ online: true }, { ok: false }, { online: 'false' }] });
   await h.controller.start;
-  const button = h.elements.get('send-to-tv-btn');
-  assert.equal(button.hidden, false);
+  assert.equal(h.controller.getSnapshot().tvOnline, true);
   await h.controller.refreshTVStatus();
-  assert.equal(button.hidden, true);
+  assert.equal(h.controller.getSnapshot().tvOnline, false);
   await h.controller.refreshTVStatus();
-  assert.equal(button.hidden, true);
+  assert.equal(h.controller.getSnapshot().tvOnline, false);
   h.controller.cleanup();
 });
 
@@ -696,16 +635,15 @@ for (const mode of ['native', 'iframe']) {
     const send = deferred();
     const h = harness({ tvStatuses: [{ online: true }], tvSends: [send.promise], resolutions: mode === 'iframe' ? [{ mode: 'iframe', progress: 120 }] : [] });
     await h.controller.start;
-    const button = h.elements.get('send-to-tv-btn');
     h.controller.seekTo(321.75);
     const progressCount = () => h.requests.filter((request) => request.url.endsWith('/state')).length;
     const savedBefore = progressCount();
     const sending = h.controller.sendToTV();
-    assert.equal(button.disabled, true);
-    assert.equal(button['aria-busy'], 'true');
+    assert.equal(h.controller.getSnapshot().tvSending, true);
     await settle();
     assert.equal(h.controller.snapshot().playing, true);
     const request = h.requests.find((item) => item.url.endsWith('/tv'));
+    assert.equal(request.url, '/api/v1/media/one/tv');
     assert.equal(request.method, 'POST');
     assert.deepEqual(JSON.parse(request.body), { position: 321.75 });
     await h.controller.sendToTV();
@@ -717,17 +655,14 @@ for (const mode of ['native', 'iframe']) {
     await sending;
     assert.equal(h.controller.snapshot().playing, false);
     assert.equal(h.controller.getSnapshot().notice, 'Sent to TV');
-    assert.equal(button.disabled, false);
-    assert.equal(button['aria-busy'], 'false');
+    assert.equal(h.controller.getSnapshot().tvSending, false);
     h.controller.saveProgress();
     // Seeking while paused must also leave the TV's newer progress alone.
     h.controller.seekTo(400);
     h.controller.saveProgress();
     assert.equal(progressCount(), savedBefore);
-    h.controller.cleanup();
-    await settle();
+    await h.controller.cleanup();
     assert.equal(progressCount(), savedBefore);
-    assert.equal(h.timers.size, 0);
   });
 
   test(`${mode} progress resumes if the user plays locally after sending to TV`, async () => {
@@ -742,17 +677,20 @@ for (const mode of ['native', 'iframe']) {
   });
 }
 
-test('TV handoff waits for older progress writes and captures position when it sends', async () => {
+test('TV handoff waits for the supplied writer and captures position when it sends', async t => {
   const progress = deferred();
-  const h = harness({ tvStatuses: [{ online: true }], progressResponses: [progress.promise] });
+  const persistProgress = t.mock.fn(() => progress.promise);
+  const h = harness({ tvStatuses: [{ online: true }], persistProgress });
   await h.controller.start;
   h.controller.seekTo(300);
   h.controller.saveProgress();
   const sending = h.controller.sendToTV();
   await settle();
+  assert.deepEqual([...persistProgress.mock.calls[0].arguments], [300, 50]);
+  assert.equal(h.requests.some(request => request.url.endsWith('/state')), false);
   assert.equal(h.requests.some((request) => request.url.endsWith('/tv')), false);
   h.controller.seekTo(301.5);
-  progress.resolve({ ok: true });
+  progress.resolve();
   await sending;
   const request = h.requests.find((item) => item.url.endsWith('/tv'));
   assert.deepEqual(JSON.parse(request.body), { position: 301.5 });
@@ -768,7 +706,7 @@ test('TV handoff failure keeps local playback and progress active with a retryab
   assert.equal(h.controller.snapshot().playing, true);
   assert.equal(h.controller.getSnapshot().notice, 'The connected TV is offline');
   assert.equal(h.controller.getSnapshot().noticeTone, 'error');
-  assert.equal(h.elements.get('send-to-tv-btn').disabled, false);
+  assert.equal(h.controller.getSnapshot().tvSending, false);
   h.controller.seekTo(500);
   h.controller.saveProgress();
   assert.equal(h.requests.some((request) => request.url.endsWith('/state') && JSON.parse(request.body).progressSeconds === 500), true);
@@ -799,11 +737,9 @@ test('navigation aborts TV status and ignores a late response after remount', as
   assert.equal(oldRequest.signal.aborted, true);
   status.resolve({ online: false });
   await settle();
-  assert.equal(h.elements.get('send-to-tv-btn').hidden, false);
-  assert.equal(h.elements.get('send-to-tv-btn').title, 'Send to TV (New TV)');
-  again.cleanup();
-  await settle();
-  assert.equal(h.timers.size, 0);
+  assert.equal(again.getSnapshot().tvOnline, true);
+  assert.equal(again.getSnapshot().tvScreenName, 'New TV');
+  await again.cleanup();
 });
 
 test('navigation aborts an in-flight handoff without pausing a newly mounted player', async () => {
@@ -820,19 +756,20 @@ test('navigation aborts an in-flight handoff without pausing a newly mounted pla
   await sending;
   assert.equal(again.snapshot().playing, true);
   assert.notEqual(h.controller.getSnapshot().notice, 'Sent to TV');
-  assert.equal(h.elements.get('send-to-tv-btn').hidden, false);
-  again.cleanup();
-  await settle();
-  assert.equal(h.timers.size, 0);
+  assert.equal(again.getSnapshot().tvOnline, true);
+  await again.cleanup();
 });
 
-test('handoff timeout while waiting for progress preserves local playback', async () => {
+test('handoff timeout while waiting for progress preserves local playback', async t => {
   const progress = deferred();
   const h = harness({ tvStatuses: [{ online: true }, { online: true }], progressResponses: [progress.promise] });
   await h.controller.start;
   h.controller.saveProgress();
   const sending = h.controller.sendToTV();
-  h.timers.get(h.controller.tvSendTimeout).callback();
+  t.mock.timers.tick(14999);
+  await settle();
+  assert.equal(h.controller.getSnapshot().tvSending, true);
+  t.mock.timers.tick(1);
   await sending;
   assert.equal(h.controller.snapshot().playing, true);
   assert.equal(h.requests.some((request) => request.url.endsWith('/tv')), false);
@@ -929,48 +866,18 @@ test('initial resolution uses fresh database progress; switch preserves full sta
   assert.equal(h.controller.getCurrentTime(), 120);
   const video = h.controller.adapter.video;
   video.currentTime = 321.75; video.volume = 0.35; video.muted = true; video.playbackRate = 1.5; video.pause();
-  h.controller.quality = '720';
+  await h.controller.selectQuality('720');
   await h.controller.switchPlayer('iframe', h.controller.snapshot(), 'manual_switch');
-  assert.deepEqual(JSON.parse(JSON.stringify(h.controller.snapshot())), { position: 321.75, playing: false, volume: 35, muted: true, rate: 1.5 });
+  assert.equal(h.players[0].controls.destroyed, true);
+  assert.equal(h.players[0].controls.signal.aborted, true);
+  assert.deepEqual({ ...h.controller.snapshot() }, { position: 321.75, playing: false, volume: 35, muted: true, rate: 1.5 });
   await h.controller.switchPlayer('native', h.controller.snapshot(), 'manual_switch');
   assert.equal(h.controller.getCurrentTime(), 321.75);
   assert.equal(h.controller.adapter.video.paused, true);
   assert.equal(h.controller.adapter.player.loadLevel, 0);
   assert.deepEqual(h.order, ['create', 'destroy', 'create']);
   assert.equal(h.requests.some((request) => request.url.endsWith('/state') && JSON.parse(request.body).progressSeconds === 0), false);
-  h.controller.cleanup();
-  await settle();
-  assert.equal(h.timers.size, 0);
-});
-
-test('guests skip resolution and native scripts', async () => {
-  const h = harness({ authenticated: false });
-  await h.controller.start;
-  assert.equal(h.controller.mode, 'iframe');
-  assert.equal(h.requests.length, 0);
-  assert.equal(h.players.length, 0);
-  h.controller.cleanup();
-});
-
-test('settings fallback preserves state for this page; remount retries native despite legacy preferences', async () => {
-  const signed = harness({ legacyIframeChoice: true });
-  await signed.controller.start;
-  assert.equal(signed.controller.mode, 'native');
-  const video = signed.controller.adapter.video;
-  video.currentTime = 321.75; video.volume = 0.35; video.muted = true; video.playbackRate = 1.5; video.pause();
-  const controls = signed.players[0].controls;
-  await signed.controller.switchPlayer('iframe', signed.controller.snapshot(), 'manual_switch');
-  assert.equal(controls.destroyed, true);
-  assert.equal(controls.signal.aborted, true);
-  assert.equal(signed.controller.mode, 'iframe');
-  assert.deepEqual(JSON.parse(JSON.stringify(signed.controller.snapshot())), { position: 321.75, playing: false, volume: 35, muted: true, rate: 1.5 });
-  signed.controller.tick();
-  signed.controller.checkRenewal();
-  assert.equal(signed.controller.mode, 'iframe');
-  const again = signed.win.FeedlrPlayer.mount(signed.controller.options);
-  await again.start;
-  assert.equal(again.mode, 'native');
-  again.cleanup();
+  await h.controller.cleanup();
 });
 
 test('server-side failure stays on iframe until a fresh mount checks native again', async () => {
@@ -981,6 +888,7 @@ test('server-side failure stays on iframe until a fresh mount checks native agai
   h.controller.tick();
   h.controller.checkRenewal();
   assert.equal(h.requests.filter((request) => request.url.endsWith('/playback')).length, 1);
+  h.win.sessionStorage.setItem('feedlr-player-mode:one', 'iframe');
   const again = h.win.FeedlrPlayer.mount(h.controller.options);
   await again.start;
   assert.equal(again.mode, 'native');
@@ -1012,42 +920,59 @@ test('desktop retains its saved volume', async () => {
   h.controller.cleanup();
 });
 
-test('expired media retries resolution once, preserves position, then falls back', async () => {
-  const h = harness();
-  await h.controller.start;
-  h.controller.adapter.video.currentTime = 567;
-  h.controller.adapter.video.pause();
-  await h.controller.nativeError({ type: 'networkError', response: { code: 403 } });
-  assert.equal(h.controller.mode, 'native');
-  assert.equal(h.controller.getCurrentTime(), 567);
-  await h.controller.nativeError({ type: 'networkError', response: { code: 403 } });
-  assert.equal(h.controller.mode, 'iframe');
-  assert.equal(h.controller.getCurrentTime(), 567);
-  assert.equal(h.controller.snapshot().playing, false);
-  assert.equal(h.requests.filter((request) => request.url.endsWith('/playback') && JSON.parse(request.body).mode === 'native').length, 2);
-  h.controller.cleanup();
-});
+for (const [reason, error] of [
+  ['expired media', { type: 'networkError', response: { code: 403 } }],
+  ['fatal media error', { type: 'mediaError', fatal: true }],
+]) {
+  test(`${reason} retries once and keeps the paused state through fallback`, async () => {
+    const h = harness();
+    await h.controller.start;
+    const video = h.players[0].video;
+    Object.assign(video, { currentTime: 444.75, volume: 0.35, muted: true, playbackRate: 1.5 });
+    video.pause();
+    const expected = { position: 444.75, playing: false, volume: 35, muted: true, rate: 1.5 };
+    for (const mode of ['native', 'iframe']) {
+      await h.controller.nativeError(error);
+      assert.equal(h.controller.mode, mode);
+      assert.equal(h.players.length, 2);
+      assert.deepEqual({ ...h.controller.snapshot() }, expected);
+    }
+    await h.controller.cleanup();
+  });
+}
 
-test('renewal rejects unchanged expired responses and does not restore older database progress', async () => {
-  const h = harness();
-  await h.controller.start;
-  h.controller.adapter.video.currentTime = 750;
-  h.controller.resolve = async () => ({ ...h.fresh(1), expiresAt: new Date(Date.now() - 1).toISOString() });
-  await h.controller.switchPlayer('native', h.controller.snapshot(), 'renewal');
-  assert.equal(h.controller.mode, 'iframe');
-  assert.equal(h.controller.getCurrentTime(), 750);
-  h.controller.cleanup();
-});
+for (const [reason, invalid] of [
+  ['expired', { expiresAt: new Date(0).toISOString() }],
+  ['cross-origin', { manifestUrl: 'https://another.example/api/playback/manifest.m3u8' }],
+  ['outside the API', { manifestUrl: '/api/../login' }],
+]) {
+  test(`renewal rejects a manifest that is ${reason} without restoring older progress`, async () => {
+    const h = harness();
+    await h.controller.start;
+    h.controller.seekTo(750);
+    h.resolutions.push({ ...h.fresh(1), ...invalid });
+    await h.controller.switchPlayer('native', h.controller.snapshot(), 'renewal');
+    assert.equal(h.players.length, 1);
+    assert.equal(h.controller.mode, 'iframe');
+    assert.equal(h.controller.getCurrentTime(), 750);
+    await h.controller.cleanup();
+  });
+}
 
-test('autoplay rejection suspends deadlines and keeps manual native playback available', async () => {
+test('autoplay rejection suspends deadlines and keeps manual native playback available', async t => {
   const h = harness({ blocked: true });
   await h.controller.start;
   assert.equal(h.controller.mode, 'native');
   assert.equal(h.controller.blocked, true);
   assert.equal(h.controller.snapshot().playing, false);
-  for (let i = 0; i < 100; i++) h.controller.tick();
-  assert.equal(h.controller.watchdog.startup, 0);
-  assert.equal(h.controller.mode, 'native');
+  for (let i = 0; i < 40; i++) t.mock.timers.tick(500);
+  await settle();
+  assert.equal(h.players.length, 1);
+  const video = h.players[0].video;
+  video.paused = false;
+  video.dispatchEvent(h.event('play'));
+  assert.equal(h.controller.getSnapshot().blocked, false);
+  assert.equal(h.controller.getSnapshot().playing, true);
   h.controller.cleanup();
 });
 
@@ -1118,44 +1043,21 @@ test('a native load interrupted in the background recovers even before the adapt
   h.controller.cleanup();
 });
 
-test('an interrupted renewal resolution waits for foreground recovery instead of selecting iframe', async () => {
-  const resolution = deferred();
-  const h = harness();
-  await h.controller.start;
-  h.controller.adapter.video.currentTime = 654;
-  h.controller.resolve = () => resolution.promise;
-  const switching = h.controller.switchPlayer('native', h.controller.snapshot(), 'renewal');
-  await settle();
-  h.doc.hidden = true;
-  resolution.reject(new Error('network interrupted'));
-  await switching;
-  assert.equal(h.controller.mode, 'native');
-  assert.ok(h.controller.pendingNativeError);
-  h.controller.resolve = async () => h.fresh(1);
-  h.doc.hidden = false;
-  h.doc.dispatchEvent(h.event('visibilitychange'));
-  await settle();
-  assert.equal(h.controller.mode, 'native');
-  assert.equal(h.controller.ready, true);
-  assert.equal(h.controller.getCurrentTime(), 654);
-  h.controller.cleanup();
-});
-
-for (const reason of ['busy', 'resolution_timeout', 'health_unavailable']) {
+for (const reason of ['busy', 'resolution_timeout', 'health_unavailable', 'network interruption']) {
   test(`a background renewal receiving ${reason} retries native on return`, async () => {
     const resolution = deferred();
     const h = harness();
     await h.controller.start;
     h.controller.adapter.video.currentTime = 654;
-    h.controller.resolve = () => resolution.promise;
+    h.resolutions.push(resolution.promise, h.fresh(1));
     const switching = h.controller.switchPlayer('native', h.controller.snapshot(), 'renewal');
     await settle();
     h.doc.hidden = true;
-    resolution.resolve({ mode: 'iframe', reason, progress: 1 });
+    if (reason === 'network interruption') resolution.reject(new Error(reason));
+    else resolution.resolve({ mode: 'iframe', reason, progress: 1 });
     await switching;
     assert.equal(h.controller.mode, 'native');
-    assert.ok(h.controller.pendingNativeError);
-    h.controller.resolve = async () => h.fresh(1);
+    assert.equal(h.players.length, 1);
     h.doc.hidden = false;
     h.doc.dispatchEvent(h.event('visibilitychange'));
     await settle();
@@ -1173,21 +1075,6 @@ test('persistent temporary server failures retry once and then settle on iframe'
   assert.equal(h.controller.mode, 'iframe');
   assert.equal(h.controller.getCurrentTime(), 456);
   assert.equal(h.players.length, 0);
-  assert.equal(h.requests.filter((request) => request.url.endsWith('/playback') && JSON.parse(request.body).mode === 'native').length, 2);
-  h.controller.cleanup();
-});
-
-test('a foreground native error retries once before falling back and preserves a paused snapshot', async () => {
-  const h = harness();
-  await h.controller.start;
-  const video = h.controller.adapter.video;
-  video.currentTime = 444; video.volume = 0.35; video.muted = true; video.playbackRate = 1.5; video.pause();
-  await h.controller.nativeError({ type: 'mediaError', fatal: true });
-  assert.equal(h.controller.mode, 'native');
-  assert.equal(h.players.length, 2);
-  await h.controller.nativeError({ type: 'mediaError', fatal: true });
-  assert.equal(h.controller.mode, 'iframe');
-  assert.deepEqual(JSON.parse(JSON.stringify(h.controller.snapshot())), { position: 444, playing: false, volume: 35, muted: true, rate: 1.5 });
   assert.equal(h.requests.filter((request) => request.url.endsWith('/playback') && JSON.parse(request.body).mode === 'native').length, 2);
   h.controller.cleanup();
 });
@@ -1230,82 +1117,60 @@ test('persistent native load failures exhaust recovery without a retry loop', as
   h.controller.cleanup();
 });
 
-test('sustained advancing playback re-arms native and expiry recovery for independent interruptions', async () => {
+test('only five uninterrupted seconds of playback re-arm native and expiry recovery', async t => {
   const h = harness();
   await h.controller.start;
-  await h.controller.nativeError({ type: 'mediaError', fatal: true });
-  await h.controller.nativeError({ type: 'networkError', response: { code: 403 } });
+  const fatal = { type: 'mediaError', fatal: true };
+  const expired = { type: 'networkError', response: { code: 403 } };
+  await h.controller.nativeError(fatal);
+  await h.controller.nativeError(expired);
+  const video = h.controller.adapter.video;
+  const playFor = (seconds, step = 0.5) => {
+    for (let elapsed = 0; elapsed < seconds; elapsed += 0.5) {
+      video.currentTime += step;
+      t.mock.timers.tick(500);
+    }
+  };
+  playFor(4.5);
+  video.pause();
+  t.mock.timers.tick(500);
+  await h.controller.playVideo();
+  playFor(2);
+  video.seeking = true;
+  playFor(6);
+  video.seeking = false;
+  playFor(6, 100);
+  playFor(4.5);
   assert.equal(h.controller.nativeRetryUsed, true);
   assert.equal(h.controller.expiryRetryUsed, true);
-  const video = h.controller.adapter.video;
-  for (let i = 0; i < 6; i++) {
-    video.currentTime += 1;
-    h.controller.lastTick = performance.now() - 1000;
-    h.controller.tick();
-  }
-  assert.equal(h.controller.nativeRetryUsed, false);
-  assert.equal(h.controller.expiryRetryUsed, false);
-  await h.controller.nativeError({ type: 'mediaError', fatal: true });
-  await h.controller.nativeError({ type: 'networkError', response: { code: 403 } });
+  playFor(0.5);
+  await h.controller.nativeError(fatal);
+  await h.controller.nativeError(expired);
   assert.equal(h.controller.mode, 'native');
   assert.equal(h.players.length, 5);
   h.controller.cleanup();
 });
 
-test('pauses and seeking cannot re-arm recovery without sustained playback', async () => {
+test('foreground recovery gets a fresh watchdog deadline and a stalled retry remains bounded', async t => {
   const h = harness();
   await h.controller.start;
-  await h.controller.nativeError({ type: 'mediaError', fatal: true });
-  const video = h.controller.adapter.video;
-  const tick = (advance) => {
-    video.currentTime += advance;
-    h.controller.lastTick = performance.now() - 1000;
-    h.controller.tick();
+  // Each interval must see its own timestamp, even when the media position is stationary.
+  const stall = async seconds => {
+    for (let elapsed = 0; elapsed < seconds; elapsed += 0.5) t.mock.timers.tick(500);
+    await settle();
   };
-  for (let i = 0; i < 4; i++) tick(1);
-  assert.equal(h.controller.recoveryProgress, 3);
-  video.pause();
-  tick(0);
-  assert.equal(h.controller.recoveryProgress, 0);
-  await h.controller.adapter.play();
-  for (let i = 0; i < 2; i++) tick(1);
-  assert.equal(h.controller.nativeRetryUsed, true);
-  video.seeking = true;
-  for (let i = 0; i < 6; i++) tick(1);
-  assert.equal(h.controller.nativeRetryUsed, true);
-  video.seeking = false;
-  for (let i = 0; i < 6; i++) tick(100);
-  assert.equal(h.controller.nativeRetryUsed, true);
-  for (let i = 0; i < 5; i++) tick(1);
-  assert.equal(h.controller.nativeRetryUsed, false);
-  h.controller.cleanup();
-});
-
-test('foreground recovery gets a fresh watchdog deadline and a stalled retry remains bounded', async () => {
-  const h = harness();
-  await h.controller.start;
-  h.controller.watchdog.firstFrame = true;
-  h.controller.watchdog.stall = 14;
-  h.controller.watchdog.position = h.controller.getCurrentTime();
+  await stall(14);
   h.doc.hidden = true;
   h.doc.dispatchEvent(h.event('visibilitychange'));
-  h.controller.tick();
+  await stall(20);
   h.doc.hidden = false;
   h.doc.dispatchEvent(h.event('visibilitychange'));
-  assert.equal(h.controller.watchdog.stall, 0);
-  assert.equal(h.controller.watchdog.firstFrame, true);
-  for (let i = 0; i < 15; i++) {
-    h.controller.lastTick = performance.now() - 1000;
-    h.controller.tick();
-  }
-  await settle();
+  await stall(14.5);
+  assert.equal(h.players.length, 1);
+  await stall(0.5);
   assert.equal(h.controller.mode, 'native');
   assert.equal(h.players.length, 2);
-  for (let i = 0; i < 15; i++) {
-    h.controller.lastTick = performance.now() - 1000;
-    h.controller.tick();
-  }
-  await settle();
+  await stall(15);
   assert.equal(h.controller.mode, 'iframe');
   assert.equal(h.players.length, 2);
   h.controller.cleanup();
@@ -1348,43 +1213,29 @@ test('an explicit player switch clears deferred recovery and visibility cannot o
   h.controller.cleanup();
 });
 
-test('history restoration resolves again while retaining the current paused position', async () => {
-  const h = harness({ externalUI: true });
-  await h.controller.start;
-  h.controller.adapter.video.currentTime = 892;
-  h.controller.adapter.video.pause();
-  h.win.dispatchEvent(h.event('pagehide', { persisted: true }));
-  h.win.dispatchEvent(h.event('pageshow', { persisted: true }));
-  await settle();
-  assert.equal(h.controller.getCurrentTime(), 892);
-  assert.equal(h.controller.snapshot().playing, false);
-  assert.equal(h.requests.filter((request) => request.url.endsWith('/playback')).length, 2);
-  h.controller.cleanup();
-});
-
-test('cached document restoration resumes an external video view without reviving a disposed mount', async () => {
-  const h = harness({ externalUI: true });
-  await h.controller.start;
-  h.controller.seekTo(325.5);
-  const previous = h.controller.adapter.video;
-  h.win.dispatchEvent(h.event('pagehide', { persisted: true }));
-  assert.equal(previous.paused, true);
-  assert.equal(h.controller.disposed, false);
-  h.win.dispatchEvent(h.event('pageshow', { persisted: true }));
-  await settle();
-  assert.equal(h.controller.snapshot().playing, true);
-  assert.equal(h.controller.getCurrentTime(), 325.5);
-  assert.equal(h.players.length, 2);
-  await h.controller.cleanup();
-  h.win.dispatchEvent(h.event('pageshow', { persisted: true }));
-  await settle();
-  assert.equal(h.players.length, 2);
-  assert.equal(h.timers.size, 0);
-});
+for (const playing of [true, false]) {
+  test(`history re-resolves a ${playing ? 'playing' : 'paused'} video without reviving a disposed mount`, async () => {
+    const h = harness();
+    await h.controller.start;
+    h.controller.seekTo(325.5);
+    if (!playing) h.controller.pauseVideo();
+    h.win.dispatchEvent(h.event('pagehide', { persisted: true }));
+    assert.equal(h.players[0].video.paused, true);
+    h.win.dispatchEvent(h.event('pageshow', { persisted: true }));
+    await settle();
+    assert.equal(h.controller.getSnapshot().playing, playing);
+    assert.equal(h.controller.getCurrentTime(), 325.5);
+    assert.equal(h.requests.filter(request => request.url.endsWith('/playback')).length, 2);
+    await h.controller.cleanup();
+    h.win.dispatchEvent(h.event('pageshow', { persisted: true }));
+    await settle();
+    assert.equal(h.players.length, 2);
+  });
+}
 
 test('a video load completing after pagehide cannot autoplay into a cached document', async () => {
   const loading = deferred();
-  const h = harness({ externalUI: true, hlsLoads: [loading.promise] });
+  const h = harness({ hlsLoads: [loading.promise] });
   await settle();
   const video = h.controller.adapter.video;
   assert.equal(h.controller.ready, false);
@@ -1403,7 +1254,7 @@ test('a video load completing after pagehide cannot autoplay into a cached docum
 });
 
 test('failed JSON progress writes remain retryable and preserve omitted visibility', async () => {
-  const h = harness({ externalUI: true, progressResponses: [{ ok: false, status: 503 }] });
+  const h = harness({ progressResponses: [{ ok: false, status: 503 }] });
   await h.controller.start;
   h.controller.seekTo(234.9);
   h.controller.saveProgress();
@@ -1476,14 +1327,6 @@ test('hidden, offline, and paused native players do not proactively renew', asyn
   h.controller.cleanup();
 });
 
-test('iframe autoplay policy updates the pending restored play state', async () => {
-  const h = harness({ blocked: 'iframe', authenticated: false });
-  await h.controller.start;
-  assert.equal(h.controller.mode, 'iframe');
-  assert.equal(h.controller.snapshot().playing, false);
-  h.controller.cleanup();
-});
-
 test('native UI pause overrides an unacknowledged requested play state', async () => {
   const h = harness();
   await h.controller.start;
@@ -1515,6 +1358,7 @@ test('manual and automatic quality choices update the current HLS session and sa
   const player = h.players[0];
   for (const [quality, level] of [['1080', 1], ['720', 0], ['auto', -1]]) {
     await h.controller.selectQuality(quality);
+    assert.equal(player.currentLevel, -1, 'keep the playing buffer');
     assert.equal(quality === 'auto' ? player.loadLevel : player.nextLevel, level);
     assert.equal(h.win.localStorage.getItem('feedlr-player-quality'), quality);
   }
@@ -1570,11 +1414,11 @@ test('portrait and ultrawide quality names and ceilings use displayed resolution
   assert.equal(player.levels[player.nextLevel].width, 720);
 });
 
-test('loading the video runtime waits for an explicit mount', async () => {
-  const h = harness({ autoMount: false, externalUI: true });
+test('loading the video runtime waits for an explicit mount', async t => {
+  const h = harness({ autoMount: false });
+  t.mock.timers.tick(15000);
   assert.equal(h.win.feedlr_player, undefined);
   assert.equal(h.requests.length, 0);
-  assert.equal(h.timers.size, 0);
   const controller = h.win.FeedlrPlayer.mount(h.options);
   await controller.start;
   assert.equal(controller.root, h.options.root);
@@ -1583,16 +1427,18 @@ test('loading the video runtime waits for an explicit mount', async () => {
   await controller.cleanup();
 });
 
-test('leaving the document flushes progress and releases an external video view', async () => {
-  const h = harness({ externalUI: true });
+test('leaving the document flushes progress and releases all intervals across remounts', async () => {
+  const h = harness();
   await h.controller.start;
+  const active = h.intervals.size;
+  assert.ok(active > 0);
   h.controller.seekTo(195.75);
   const video = h.controller.adapter.video;
   h.win.dispatchEvent(h.event('pagehide', { persisted: false }));
   await settle();
   assert.equal(h.controller.disposed, true);
   assert.equal(h.win.feedlr_player, undefined);
-  assert.equal(h.timers.size, 0);
+  assert.equal(h.intervals.size, 0);
   assert.equal(video.paused, true);
   const progress = h.requests.find((request) => request.url.endsWith('/state'));
   assert.equal(progress.url, '/api/v1/media/one/state');
@@ -1603,8 +1449,9 @@ test('leaving the document flushes progress and releases an external video view'
   await remounted.start;
   assert.equal(remounted.ready, true);
   assert.equal(h.players.length, 2);
+  assert.equal(h.intervals.size, active);
   await remounted.cleanup();
-  assert.equal(h.timers.size, 0);
+  assert.equal(h.intervals.size, 0);
 });
 
 
@@ -1694,34 +1541,21 @@ test('a missing saved audio track leaves the new manifest default selected', asy
 });
 
 
-test('chapter metadata reaches controls alongside sponsors without delaying playback', async () => {
+test('chapters do not block playback, update only the current controls and survive renewal', async () => {
   const metadata = deferred();
   const segments = [{ start: 20.5, end: 43, category: 'sponsor' }];
   const h = harness({ chapterResponses: [metadata.promise], segments });
   await h.controller.start;
   assert.equal(h.controller.ready, true);
-  const controls = h.players[0].controls;
-  assert.equal(controls.chapters?.length ?? 0, 0);
+  await h.controller.switchPlayer('native', h.controller.snapshot(), 'renewal');
   const chapters = [{ start: 0, end: 30, title: 'Setup' }, { start: 30, end: 5000, title: 'Build' }];
   metadata.resolve({ chapters });
-  await settle();
-  assert.deepEqual(controls.chapters, chapters);
-  assert.deepEqual(controls.segments, segments);
-  h.controller.cleanup();
-});
-
-test('a late chapter response installs only on the current adapter and renewals reuse its metadata', async () => {
-  const metadata = deferred();
-  const h = harness({ chapterResponses: [metadata.promise] });
-  await h.controller.start;
-  await h.controller.switchPlayer('native', h.controller.snapshot(), 'renewal');
-  metadata.resolve({ chapters: [{ start: 0, end: 5000, title: 'Chapter' }] });
-  await settle();
+  await h.controller.chapterRequest;
   assert.equal(h.players[0].controls.chapters?.length ?? 0, 0);
-  assert.equal(h.players[1].controls.chapters[0].title, 'Chapter');
+  assert.deepEqual(h.players[1].controls.chapters, chapters);
+  assert.deepEqual(h.players[1].controls.segments, segments);
   await h.controller.switchPlayer('native', h.controller.snapshot(), 'renewal');
-  await settle();
-  assert.equal(h.players[2].controls.chapters[0].title, 'Chapter');
+  assert.deepEqual(h.players[2].controls.chapters, chapters);
   assert.equal(h.requests.filter(request => request.url.endsWith('/chapters')).length, 1);
   h.controller.cleanup();
 });
@@ -1781,35 +1615,25 @@ test('native initialization waits for the pinned style, HLS runtime and controls
   controller.cleanup();
 });
 
-test('failed native styles are removed and requested again before native retry succeeds', async () => {
-  const h = harness({ styleLoads: ['error'] });
-  await h.controller.start;
-  const styles = h.doc.head.children.filter(element => element.tagName === 'link');
-  const playerStyles = styles.filter(element => element.href === '/assets/css/player.css');
-  assert.equal(playerStyles.length, 2);
-  assert.equal(playerStyles[0].removed, true);
-  assert.equal(playerStyles[0].onload, null);
-  assert.equal(h.controller.ready, true);
-  assert.equal(h.controller.mode, 'native');
-  assert.equal(h.players.length, 1);
-  h.controller.cleanup();
-});
-
-test('timed-out native styles discard their cached promise and recover on retry', async () => {
-  const h = harness({ styleLoads: ['pending'] });
-  await settle();
-  const first = h.doc.head.children.find(element => element.tagName === 'link');
-  assert.equal(h.players.length, 0);
-  const timeout = [...h.timers].find(([id, timer]) => id !== h.controller.progressTimer && timer.ms === 10000)?.[1];
-  assert.ok(timeout);
-  timeout.callback();
-  await h.controller.start;
-  assert.equal(first.removed, true);
-  assert.equal(first.onerror, null);
-  assert.equal(h.doc.head.children.filter(element => element.href === first.href).length, 2);
-  assert.equal(h.controller.ready, true);
-  h.controller.cleanup();
-});
+for (const failure of ['error', 'timeout']) {
+  test(`native retry replaces a failed stylesheet after ${failure}`, async t => {
+    const h = harness({ styleLoads: [failure === 'timeout' ? 'pending' : 'error'] });
+    if (failure === 'timeout') {
+      await settle();
+      t.mock.timers.tick(9999);
+      assert.equal(h.players.length, 0);
+      assert.equal(h.doc.head.children.length, 1);
+      t.mock.timers.tick(1);
+    }
+    await h.controller.start;
+    const styles = h.doc.head.children.filter(element => element.href === '/assets/css/player.css');
+    assert.equal(styles.length, 2);
+    assert.equal(styles[0].removed, true);
+    assert.equal(h.controller.getSnapshot().ready, true);
+    assert.equal(h.players.length, 1);
+    await h.controller.cleanup();
+  });
+}
 
 test('cleanup while native styles are loading prevents a late player mount', async () => {
   const h = harness({ styleLoads: ['pending'] });

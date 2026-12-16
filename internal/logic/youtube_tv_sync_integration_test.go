@@ -3,97 +3,50 @@ package logic
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
-	"github.com/aarondl/null/v9"
 	"github.com/cufee/feedlr-yt/internal/api/youtube/lounge"
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/database/models"
+	"github.com/matryer/is"
 )
 
 type mockTVSyncStore struct {
-	mu sync.Mutex
-
-	account  *database.YouTubeTVSyncAccount
-	settings *models.Setting
+	youTubeTVSyncStore
+	mu      sync.Mutex
+	account *database.YouTubeTVSyncAccount
+	readErr error
 }
 
 func (m *mockTVSyncStore) GetYouTubeTVSyncAccountByUserID(_ context.Context, userID string) (*database.YouTubeTVSyncAccount, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.readErr != nil {
+		return nil, m.readErr
+	}
 	if m.account == nil || m.account.UserID != userID {
 		return nil, sql.ErrNoRows
 	}
 	cp := *m.account
-	cp.LoungeTokenEnc = append([]byte(nil), m.account.LoungeTokenEnc...)
 	return &cp, nil
 }
 
-func (m *mockTVSyncStore) UpsertYouTubeTVSyncCredentials(_ context.Context, userID, screenID, screenName string, loungeTokenEnc []byte, secretHash string) error {
+func (m *mockTVSyncStore) UpdateYouTubeTVSyncLoungeToken(_ context.Context, userID, screenID, name string, token []byte, hash string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.account = &database.YouTubeTVSyncAccount{
-		UserID:          userID,
-		ScreenID:        screenID,
-		ScreenName:      screenName,
-		LoungeTokenEnc:  append([]byte(nil), loungeTokenEnc...),
-		EncSecretHash:   secretHash,
-		SyncEnabled:     true,
-		ConnectionState: tvSyncStateDisconnected,
-	}
-	return nil
-}
-
-func (m *mockTVSyncStore) UpdateYouTubeTVSyncLoungeToken(_ context.Context, userID, screenID, screenName string, loungeTokenEnc []byte, secretHash string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.account == nil || m.account.UserID != userID {
+	if m.account.UserID != userID || m.account.ScreenID != screenID {
 		return sql.ErrNoRows
 	}
-	m.account.ScreenID = screenID
-	m.account.ScreenName = screenName
-	m.account.LoungeTokenEnc = append([]byte(nil), loungeTokenEnc...)
-	m.account.EncSecretHash = secretHash
+	m.account.ScreenName, m.account.LoungeTokenEnc, m.account.EncSecretHash = name, token, hash
 	return nil
-}
-
-func (m *mockTVSyncStore) SetYouTubeTVSyncAccountEnabled(_ context.Context, userID string, enabled bool) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.account == nil || m.account.UserID != userID {
-		return sql.ErrNoRows
-	}
-	m.account.SyncEnabled = enabled
-	return nil
-}
-
-func (m *mockTVSyncStore) DeleteYouTubeTVSyncAccount(_ context.Context, userID string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.account == nil || m.account.UserID != userID {
-		return sql.ErrNoRows
-	}
-	m.account = nil
-	return nil
-}
-
-func (m *mockTVSyncStore) ListEnabledYouTubeTVSyncAccounts(_ context.Context, _ int) ([]*database.YouTubeTVSyncAccount, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.account == nil || !m.account.SyncEnabled {
-		return nil, nil
-	}
-	cp := *m.account
-	cp.LoungeTokenEnc = append([]byte(nil), m.account.LoungeTokenEnc...)
-	return []*database.YouTubeTVSyncAccount{&cp}, nil
 }
 
 func (m *mockTVSyncStore) UpdateYouTubeTVSyncState(_ context.Context, userID string, update database.YouTubeTVSyncStateUpdate) error {
@@ -103,19 +56,9 @@ func (m *mockTVSyncStore) UpdateYouTubeTVSyncState(_ context.Context, userID str
 		return sql.ErrNoRows
 	}
 	m.account.ConnectionState = update.ConnectionState
-	m.account.StateReason = update.StateReason
 	m.account.LastError = update.LastError
-	if update.LastConnectedAt.Valid {
-		m.account.LastConnectedAt = update.LastConnectedAt
-	}
-	if update.LastEventAt.Valid {
-		m.account.LastEventAt = update.LastEventAt
-	}
 	if update.LastDisconnectAt.Valid {
 		m.account.LastDisconnectAt = update.LastDisconnectAt
-	}
-	if update.LastUserActivity.Valid {
-		m.account.LastUserActivity = update.LastUserActivity
 	}
 	if update.LastVideoID.Valid {
 		m.account.LastVideoID = update.LastVideoID
@@ -123,255 +66,136 @@ func (m *mockTVSyncStore) UpdateYouTubeTVSyncState(_ context.Context, userID str
 	return nil
 }
 
-func (m *mockTVSyncStore) GetUserLastSessionActivity(_ context.Context, _ string) (null.Time, error) {
-	return null.Time{}, sql.ErrNoRows
+func (m *mockTVSyncStore) GetUserSettings(_ context.Context, userID string) (*models.Setting, error) {
+	return &models.Setting{UserID: userID, Data: []byte(`{}`)}, nil
 }
 
-func (m *mockTVSyncStore) GetUserViews(_ context.Context, _ string, _ ...string) ([]*models.View, error) {
-	return nil, nil
-}
-
-func (m *mockTVSyncStore) GetRecentUserViews(_ context.Context, _ string, _ int) ([]*models.View, error) {
-	return nil, nil
-}
-
-func (m *mockTVSyncStore) GetRecentUserViewsForVideoType(_ context.Context, _ string, _ string, _ bool, _ int) ([]*models.View, error) {
-	return nil, nil
-}
-
-func (m *mockTVSyncStore) UpsertView(_ context.Context, _ *models.View) error {
-	return nil
-}
-
-func (m *mockTVSyncStore) GetUserSettings(_ context.Context, _ string) (*models.Setting, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.settings == nil {
-		return nil, sql.ErrNoRows
+func newTVSession(t *testing.T, client *http.Client, url string) (*YouTubeTVSyncService, *tvMetadataTestStore) {
+	t.Helper()
+	crypto := newYouTubeSyncCrypto("secret")
+	token, err := crypto.Encrypt([]byte("original"), "user")
+	is.New(t).NoErr(err)
+	store := newTVMetadataTestStore()
+	store.account = &database.YouTubeTVSyncAccount{
+		UserID: "user", ScreenID: "screen", ScreenName: "Living Room", SyncEnabled: true,
+		LoungeTokenEnc: token, EncSecretHash: crypto.secretHash,
 	}
-	cp := *m.settings
-	cp.Data = append([]byte(nil), m.settings.Data...)
-	return &cp, nil
+	s := &YouTubeTVSyncService{db: store, crypto: crypto, metrics: &tvSyncMetrics{},
+		lounge: lounge.NewClientWithBaseURL(client, url, nil), noEventTimeout: tvSyncNoEventTimeout}
+	return s, store
 }
 
-func (m *mockTVSyncStore) UpsertSettings(_ context.Context, settings *models.Setting) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	cp := *settings
-	cp.Data = append([]byte(nil), settings.Data...)
-	m.settings = &cp
-	return nil
+func TestTVRefreshAndNoEventPause(t *testing.T) {
+	const fresh = `{"screens":[{"screenId":"screen","loungeToken":"fresh"}]}`
+	readErr := errors.New("account reload failed")
+	for _, tc := range []struct {
+		name, response                  string
+		reload                          error
+		wantError, wantToken, wantState string
+	}{
+		{"empty screens", `{"screens":[]}`, nil, "no screens", "original", tvSyncStateError},
+		{"reload failed", fresh, readErr, readErr.Error(), "fresh", tvSyncStateError},
+		{"reconnect", fresh, nil, "no events", "fresh", tvSyncStatePausedNoEvents},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				is := is.New(t)
+				var binds []string
+				handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.URL.Path == "/pairing/get_lounge_token_batch":
+						is.Equal(r.FormValue("screen_ids"), "screen")
+						fmt.Fprint(w, tc.response)
+					case r.Method == http.MethodGet:
+						<-r.Context().Done()
+					default:
+						token := r.FormValue("loungeIdToken")
+						binds = append(binds, token)
+						if token == "original" {
+							w.WriteHeader(http.StatusUnauthorized)
+							return
+						}
+						chunk := `[[1,["c","sid"]],[2,["S","gsid"]]]`
+						fmt.Fprintf(w, "%d\n%s\n", len(chunk)+1, chunk)
+					}
+				})
+				s, db := newTVSession(t, &http.Client{Transport: youtubeTransport{handler}}, "https://tv.invalid")
+				account := *db.account
+				db.readErr = tc.reload
+				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+				defer cancel()
+				start := time.Now()
+				err := s.connectAndRunOnce(ctx, &account)
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("connect error = %v, want %q", err, tc.wantError)
+				}
+				is.True(db.account.LastDisconnectAt.Valid)
+				is.Equal(db.account.ConnectionState, tc.wantState)
+				token, decryptErr := s.DecryptLoungeToken(db.account)
+				is.NoErr(decryptErr)
+				is.Equal(string(token), tc.wantToken)
+				is.Equal(db.account.ScreenName, "Living Room")
+				if tc.wantState == tvSyncStatePausedNoEvents {
+					is.Equal(binds, []string{"original", "fresh"})
+					is.Equal(s.metrics.connects.Load(), uint64(1))
+					is.Equal(s.metrics.disconnects.Load(), uint64(1))
+					idle := db.account.LastDisconnectAt.Time.Sub(start)
+					is.True(idle >= time.Minute && idle <= 65*time.Second)
+				} else {
+					is.Equal(binds, []string{"original"})
+					is.True(strings.Contains(db.account.LastError, tc.wantError))
+				}
+			})
+		})
+	}
 }
 
-func TestConnectAndRunOnce_RefreshReconnectAndNoEventPause(t *testing.T) {
-	const userID = "user-1"
-	const screenID = "screen-1"
-
-	secret := "test-tv-sync-secret"
-	crypto := newYouTubeSyncCrypto(secret)
-
-	encryptedToken, err := crypto.Encrypt([]byte("expired-token"), userID)
-	if err != nil {
-		t.Fatalf("encrypt token: %v", err)
-	}
-
-	store := &mockTVSyncStore{
-		account: &database.YouTubeTVSyncAccount{
-			UserID:          userID,
-			ScreenID:        screenID,
-			ScreenName:      "Living Room",
-			LoungeTokenEnc:  encryptedToken,
-			EncSecretHash:   crypto.secretHash,
-			SyncEnabled:     true,
-			ConnectionState: tvSyncStateDisconnected,
-		},
-	}
-
-	var connectCalls atomic.Uint64
+func TestTVPresenceFromInitialBindAndDisconnect(t *testing.T) {
+	is := is.New(t)
+	subscribed := make(chan string, 1)
+	disconnect := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/lounge/pairing/get_lounge_token_batch":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"screens":[{"screenId":"screen-1","name":"Living Room","loungeToken":"fresh-token"}]}`))
-		case "/api/lounge/bc/bind":
-			if r.Method == http.MethodPost && r.URL.Query().Get("RID") == "1" {
-				_ = r.ParseForm()
-				token := r.FormValue("loungeIdToken")
-				connectCalls.Add(1)
-				if token == "expired-token" {
-					w.WriteHeader(http.StatusUnauthorized)
-					_, _ = w.Write([]byte("Expired"))
-					return
-				}
-				if token != "fresh-token" {
-					w.WriteHeader(http.StatusBadRequest)
-					_, _ = w.Write([]byte("unexpected token"))
-					return
-				}
-
-				chunk := `[[1,["c","sid-1"]],[2,["S","gs-1"]]]`
-				_, _ = fmt.Fprintf(w, "%d\n%s\n", len(chunk)+1, chunk)
-				return
-			}
-
-			if r.Method == http.MethodGet {
-				if f, ok := w.(http.Flusher); ok {
-					f.Flush()
-				}
-				<-r.Context().Done()
-				return
-			}
-
-			w.WriteHeader(http.StatusOK)
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer server.Close()
-
-	service := &YouTubeTVSyncService{
-		db:                   store,
-		crypto:               crypto,
-		lounge:               lounge.NewClientWithBaseURL(server.Client(), server.URL+"/api/lounge"),
-		noEventTimeout:       120 * time.Millisecond,
-		watchdogPollInterval: 20 * time.Millisecond,
-		reconnectMin:         50 * time.Millisecond,
-		reconnectMax:         100 * time.Millisecond,
-		metrics:              &tvSyncMetrics{},
-		workers:              map[string]*tvSyncWorker{},
-	}
-
-	account, err := store.GetYouTubeTVSyncAccountByUserID(context.Background(), userID)
-	if err != nil {
-		t.Fatalf("load account: %v", err)
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	err = service.connectAndRunOnce(ctx, account)
-	if err == nil || !strings.Contains(err.Error(), "no events") {
-		t.Fatalf("expected no events error, got %v", err)
-	}
-
-	finalAccount, err := store.GetYouTubeTVSyncAccountByUserID(context.Background(), userID)
-	if err != nil {
-		t.Fatalf("load final account: %v", err)
-	}
-	if finalAccount.ConnectionState != tvSyncStatePausedNoEvents {
-		t.Fatalf("expected connection state %s, got %s", tvSyncStatePausedNoEvents, finalAccount.ConnectionState)
-	}
-	if !finalAccount.LastDisconnectAt.Valid {
-		t.Fatal("expected last disconnect timestamp to be set")
-	}
-
-	decrypted, err := crypto.Decrypt(finalAccount.LoungeTokenEnc, userID)
-	if err != nil {
-		t.Fatalf("decrypt final token: %v", err)
-	}
-	if string(decrypted) != "fresh-token" {
-		t.Fatalf("expected refreshed token to be persisted, got %q", string(decrypted))
-	}
-	if connectCalls.Load() < 2 {
-		t.Fatalf("expected at least 2 connect attempts (refresh flow), got %d", connectCalls.Load())
-	}
-
-	if service.metrics.connects.Load() != 1 {
-		t.Fatalf("expected connect counter 1, got %d", service.metrics.connects.Load())
-	}
-	if service.metrics.disconnects.Load() != 1 {
-		t.Fatalf("expected disconnect counter 1, got %d", service.metrics.disconnects.Load())
-	}
-}
-
-func TestConnectAndRunOnce_RefreshEndpointMalformed(t *testing.T) {
-	const userID = "user-2"
-	secret := "test-tv-sync-secret"
-	crypto := newYouTubeSyncCrypto(secret)
-	encryptedToken, _ := crypto.Encrypt([]byte("expired-token"), userID)
-
-	store := &mockTVSyncStore{
-		account: &database.YouTubeTVSyncAccount{
-			UserID:         userID,
-			ScreenID:       "screen-2",
-			ScreenName:     "Bedroom",
-			LoungeTokenEnc: encryptedToken,
-			EncSecretHash:  crypto.secretHash,
-			SyncEnabled:    true,
-		},
-	}
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/lounge/bc/bind":
-			if r.Method == http.MethodPost && r.URL.Query().Get("RID") == "1" {
-				w.WriteHeader(http.StatusUnauthorized)
-				_, _ = w.Write([]byte("Expired"))
-				return
-			}
-		case "/api/lounge/pairing/get_lounge_token_batch":
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"screens": []any{}})
+		if r.Method == http.MethodPost {
+			chunk := `[[1,["c","sid"]],[2,["S","gsid"]],[3,["loungeStatus",{"devices":"[{\"type\":\"LOUNGE_SCREEN\"}]"}]],[4,["nowPlaying",{"videoId":"video","currentTime":"1200","state":"1"}]]]`
+			fmt.Fprintf(w, "%d\n%s\n", len(chunk)+1, chunk)
 			return
 		}
-		w.WriteHeader(http.StatusNotFound)
+		subscribed <- r.URL.Query().Get("AID")
+		select {
+		case <-r.Context().Done():
+		case <-disconnect:
+			chunk := `[[5,["loungeScreenDisconnected"]]]`
+			fmt.Fprintf(w, "%d\n%s\n", len(chunk)+1, chunk)
+		}
 	}))
 	defer server.Close()
-
-	service := &YouTubeTVSyncService{
-		db:      store,
-		crypto:  crypto,
-		lounge:  lounge.NewClientWithBaseURL(server.Client(), server.URL+"/api/lounge"),
-		metrics: &tvSyncMetrics{},
-		workers: map[string]*tvSyncWorker{},
+	s, db := newTVSession(t, server.Client(), server.URL)
+	db.videos["video"] = &models.Video{ID: "video"}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	account := *db.account
+	go func() { done <- s.connectAndRunOnce(ctx, &account) }()
+	select {
+	case aid := <-subscribed:
+		is.Equal(aid, "4")
+	case err := <-done:
+		t.Fatalf("subscription ended before initial playback: %v", err)
 	}
-
-	account, _ := store.GetYouTubeTVSyncAccountByUserID(context.Background(), userID)
-	err := service.connectAndRunOnce(context.Background(), account)
-	if err == nil {
-		t.Fatal("expected connectAndRunOnce to fail on malformed refresh response")
-	}
-
-	finalAccount, _ := store.GetYouTubeTVSyncAccountByUserID(context.Background(), userID)
-	if finalAccount.ConnectionState != tvSyncStateError {
-		t.Fatalf("expected error state, got %s", finalAccount.ConnectionState)
-	}
-}
-
-type tvSyncAccountListStore struct {
-	*mockTVSyncStore
-	accounts []*database.YouTubeTVSyncAccount
-	limit    int
-}
-
-func (s *tvSyncAccountListStore) ListEnabledYouTubeTVSyncAccounts(_ context.Context, limit int) ([]*database.YouTubeTVSyncAccount, error) {
-	s.limit = limit
-	if limit > 0 && limit < len(s.accounts) {
-		return s.accounts[:limit], nil
-	}
-	return s.accounts, nil
-}
-
-func TestConnectionTickPreservesWorkersBeyondFirstHundred(t *testing.T) {
-	store := &tvSyncAccountListStore{mockTVSyncStore: &mockTVSyncStore{}}
-	service := &YouTubeTVSyncService{db: store, workers: map[string]*tvSyncWorker{}}
-	var stopped int
-	for i := range 105 {
-		id := fmt.Sprintf("user-%03d", i)
-		store.accounts = append(store.accounts, &database.YouTubeTVSyncAccount{UserID: id, SyncEnabled: true})
-		service.workers[id] = &tvSyncWorker{cancel: func() { stopped++ }}
-	}
-	if err := service.RunConnectionTick(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if store.limit != 0 || stopped != 0 || len(service.workers) != 105 {
-		t.Fatalf("partial reconciliation: limit=%d stopped=%d workers=%d", store.limit, stopped, len(service.workers))
-	}
-	// Actual removal still cancels a worker, even when the rest span many users.
-	store.accounts = store.accounts[1:]
-	if err := service.RunConnectionTick(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if stopped != 1 || len(service.workers) != 104 {
-		t.Fatalf("removed worker not stopped: %d, %d", stopped, len(service.workers))
-	}
+	status, err := s.PlayerStatus(ctx, "user")
+	is.NoErr(err)
+	is.Equal(status, TVPlayerStatus{Online: true, ScreenName: "Living Room"})
+	updated, err := db.GetYouTubeTVSyncAccountByUserID(ctx, "user")
+	is.NoErr(err)
+	is.Equal(updated.LastVideoID.String, "video")
+	views, err := db.GetUserViews(ctx, "user", "video")
+	is.NoErr(err)
+	is.Equal(len(views), 1)
+	is.Equal(views[0].Progress, int64(1200))
+	close(disconnect)
+	err = <-done
+	is.True(err != nil && strings.Contains(err.Error(), "screen disconnected"))
+	status, err = s.PlayerStatus(ctx, "user")
+	is.NoErr(err)
+	is.Equal(status, TVPlayerStatus{})
 }

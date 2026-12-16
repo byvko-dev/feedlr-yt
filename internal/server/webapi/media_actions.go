@@ -8,87 +8,88 @@ import (
 
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/logic"
-	"github.com/cufee/feedlr-yt/internal/metrics"
 	"github.com/cufee/feedlr-yt/internal/types"
-	"github.com/gofiber/fiber/v3"
+	"go.laravel.com/validation/rule"
+	"go.laravel.com/web"
 )
 
-func (a *API) tvPlayerStatus(c fiber.Ctx) error {
-	service := logic.DefaultYouTubeTVSync
-	if service == nil {
-		return c.JSON(logic.TVPlayerStatus{})
+func (a *API) tvPlayerStatus(r *web.Request) (*web.Response, error) {
+	if a.tv == nil {
+		return web.JSON(logic.TVPlayerStatus{}), nil
 	}
-	ctx, cancel := context.WithTimeout(c.Context(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(r, 2*time.Second)
 	defer cancel()
-	status, err := service.PlayerStatus(ctx, viewer(c))
+	status, err := a.tv.PlayerStatus(ctx, viewer(r))
 	if err != nil {
-		return fail(503, "tv_unavailable", "Could not check TV availability")
+		return nil, fail(503, "tv_unavailable", "Could not check TV availability")
 	}
-	return c.JSON(status)
+	return web.JSON(status), nil
 }
 
-func (a *API) sendToTV(c fiber.Ctx) error {
+func (a *API) sendToTV(r *web.Request) (*web.Response, error) {
 	var request struct {
 		Position *float64 `json:"position"`
 	}
-	if err := body(c, &request); err != nil {
-		return err
+	const message = "Choose a valid playback position"
+	if err := validatedBody(r, &request, rule.Field(&request.Position, rule.Required.Message(message), rule.Min(0).Message(message))); err != nil {
+		return nil, err
 	}
-	if request.Position == nil || *request.Position < 0 {
-		return invalid("position", "Choose a valid playback position")
+	if a.tv == nil {
+		return nil, fail(409, "tv_offline", "Your TV is offline")
 	}
-	service := logic.DefaultYouTubeTVSync
-	if service == nil {
-		return fail(409, "tv_offline", "Your TV is offline")
-	}
-	if err := service.SendVideo(c.Context(), viewer(c), c.Params("id"), *request.Position); err != nil {
-		metrics.IncUserAction("send_video_to_tv", "error")
+	if err := a.tv.SendVideo(r, viewer(r), r.PathValue("id"), *request.Position); err != nil {
+		a.library.Metrics.IncUserAction("send_video_to_tv", "error")
 		switch {
 		case errors.Is(err, logic.ErrTVOffline):
-			return fail(409, "tv_offline", "Your TV is offline")
+			return nil, fail(409, "tv_offline", "Your TV is offline")
 		case errors.Is(err, logic.ErrInvalidTVVideo):
-			return invalid("mediaId", "Choose a playable YouTube video and position")
+			return nil, invalid("mediaId", "Choose a playable YouTube video and position")
 		default:
-			return fail(502, "tv_send_failed", "Could not send the video to your TV. Please try again.")
+			return nil, fail(502, "tv_send_failed", "Could not send the video to your TV. Please try again.")
 		}
 	}
-	metrics.IncUserAction("send_video_to_tv", "success")
-	return c.SendStatus(fiber.StatusNoContent)
+	a.library.Metrics.IncUserAction("send_video_to_tv", "success")
+	return web.NoContent(), nil
 }
 
 type segmentAnalysisReply struct {
 	types.PodcastSegmentAnalysisProps
-	PollAfterMS int `json:"poll_after_ms,omitempty"`
+	PollAfterMS int `json:"poll_after_ms,omitzero"`
 }
 
-func (a *API) podcastSegments(c fiber.Ctx) error      { return a.segmentAnalysis(c, false) }
-func (a *API) startPodcastSegments(c fiber.Ctx) error { return a.segmentAnalysis(c, true) }
+func (a *API) podcastSegments(r *web.Request) (*web.Response, error) {
+	return a.segmentAnalysis(r, false)
+}
 
-func (a *API) segmentAnalysis(c fiber.Ctx, start bool) error {
-	settings, err := logic.GetUserSettings(c.Context(), a.db, viewer(c))
+func (a *API) startPodcastSegments(r *web.Request) (*web.Response, error) {
+	return a.segmentAnalysis(r, true)
+}
+
+func (a *API) segmentAnalysis(r *web.Request, start bool) (*web.Response, error) {
+	settings, err := logic.GetUserSettings(r, a.db, viewer(r))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	response := segmentAnalysisReply{PodcastSegmentAnalysisProps: types.PodcastSegmentAnalysisProps{
 		Enabled: settings.PodcastSegments.Enabled, Status: "disabled", Segments: []types.PodcastSegmentProps{},
 	}}
 	if !settings.PodcastSegments.Enabled {
 		if start {
-			return fail(403, "skipping_disabled", "Enable smart skipping in your podcast settings first")
+			return nil, fail(403, "skipping_disabled", "Enable smart skipping in your podcast settings first")
 		}
-		return c.JSON(response)
+		return web.JSON(response), nil
 	}
 	var status logic.PodcastSegmentStatus
 	if start {
-		status, err = logic.EnsurePodcastSegmentAnalysis(c.Context(), a.db, c.Params("id"))
+		status, err = a.library.EnsurePodcastSegmentAnalysis(r, r.PathValue("id"))
 	} else {
-		status, err = logic.GetPodcastSegmentStatus(c.Context(), a.db, c.Params("id"))
+		status, err = a.library.GetPodcastSegmentStatus(r, r.PathValue("id"))
 	}
 	if err != nil {
 		if database.IsErrNotFound(err) {
-			return fail(404, "not_found", "This episode is unavailable")
+			return nil, fail(404, "not_found", "This episode is unavailable")
 		}
-		return fail(400, "analysis_unavailable", "Could not load segment analysis for this episode")
+		return nil, fail(400, "analysis_unavailable", "Could not load segment analysis for this episode")
 	}
 	response.Status, response.Phase, response.Error = status.Status, status.Phase, status.Error
 	response.Source, response.TranscriptReady, response.DurationMS = status.Source, status.TranscriptReady, status.DurationMS
@@ -116,5 +117,5 @@ func (a *API) segmentAnalysis(c fiber.Ctx, start bool) error {
 		})
 	}
 	response.HasSegments = len(response.Segments) > 0
-	return c.JSON(response)
+	return web.JSON(response), nil
 }

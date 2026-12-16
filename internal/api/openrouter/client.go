@@ -33,29 +33,32 @@ type Result struct {
 	Usage   Usage
 }
 
-var DefaultClient *Client
-
-func init() {
-	DefaultClient = NewFromEnvironment()
-}
-
 // NewFromEnvironment constructs the narrowly configured client after callers
 // load deployment configuration (useful for local tools and tests).
-func NewFromEnvironment() *Client {
+func NewFromEnvironment(transport http.RoundTripper) *Client {
 	key := strings.TrimSpace(os.Getenv("PODCAST_SEGMENTS_OPENROUTER_API_KEY"))
 	if key == "" || strings.EqualFold(strings.TrimSpace(os.Getenv("PODCAST_SEGMENTS_ENABLED")), "false") {
 		return nil
 	}
-	model := strings.TrimSpace(os.Getenv("PODCAST_SEGMENTS_MODEL"))
-	if model == "" {
-		model = DefaultModel
+	return NewWithHTTPClient(key, ModelFromEnvironment(), &http.Client{Transport: transport, Timeout: 90 * time.Second})
+}
+
+// ModelFromEnvironment also identifies cached analyses when the provider is disabled.
+func ModelFromEnvironment() string {
+	if model := strings.TrimSpace(os.Getenv("PODCAST_SEGMENTS_MODEL")); model != "" {
+		return model
 	}
-	return New(key, model)
+	return DefaultModel
 }
 
 func New(key, model string) *Client {
-	return &Client{key: strings.TrimSpace(key), model: strings.TrimSpace(model), http: &http.Client{Timeout: 90 * time.Second}}
+	return NewWithHTTPClient(key, model, &http.Client{Timeout: 90 * time.Second})
 }
+
+func NewWithHTTPClient(key, model string, client *http.Client) *Client {
+	return &Client{key: strings.TrimSpace(key), model: strings.TrimSpace(model), http: client}
+}
+
 func (c *Client) Model() string { return c.model }
 
 func (c *Client) Complete(ctx context.Context, system, input string) (Result, error) {

@@ -264,30 +264,60 @@ test("playlist completion has a contrasting persistent track", async ({ page }, 
   });
 });
 
-test("podcast progress remains aligned after increasing its visible track", async ({
+test("podcast seek track and sponsor markers share native thumb geometry", async ({
   page,
+  isMobile,
 }, info) => {
-  const viewport = info.project.name === "phone" ? "mobile" : "desktop";
+  const viewport = isMobile ? "mobile" : "desktop";
   await page.goto(`/iframe.html?id=playback-screens--podcast-${viewport}&viewMode=story`);
-  await expect(page.getByRole("slider", { name: "Episode progress" })).toHaveAttribute("max", "60");
-  await page.locator("audio").evaluate((audio: HTMLMediaElement) => audio.pause());
-  for (const width of info.project.name === "phone" ? [390, 320, 844] : [1440]) {
-    await page.setViewportSize({ width, height: width === 844 ? 390 : 1000 });
-    const bounds = await page.locator(".playback-range-track").boundingBox();
-    const marker = await page.locator(".playback-segment-markers span").first().boundingBox();
-    if (!bounds || !marker) {
-      throw new Error("The episode track or sponsor marker is missing");
+  const progress = page.getByRole("slider", { name: "Episode progress" });
+  const audio = page.locator("audio");
+  const track = page.locator(".playback-range-track");
+  const fill = track.locator(".playback-range-progress");
+  await expect(progress).toHaveAttribute("max", "60");
+  await audio.evaluate((element: HTMLAudioElement) => element.pause());
+  const sizes = isMobile
+    ? ([
+        [390, 844],
+        [320, 740],
+        [844, 390],
+      ] as const)
+    : ([[1440, 1000]] as const);
+  for (const [width, height] of sizes) {
+    await page.setViewportSize({ width, height });
+    const bounds = await track.boundingBox();
+    const marker = await track.locator(".playback-segment-markers span").first().boundingBox();
+    const range = await progress.boundingBox();
+    if (!bounds || !marker || !range) {
+      throw new Error("Missing seek track, marker or slider");
     }
+    // The thumb is 16px wide. The sponsor spans 10–20 seconds of the 60s fixture.
+    expect(Math.abs(bounds.x - range.x - 8)).toBeLessThan(1);
+    expect(Math.abs(bounds.width - range.width + 16)).toBeLessThan(1);
     expect(bounds.height).toBeGreaterThanOrEqual(8);
     expect(Math.abs(marker.x - bounds.x - bounds.width / 6)).toBeLessThan(1);
     expect(Math.abs(marker.width - bounds.width / 6)).toBeLessThan(1);
     expect(Math.abs(marker.y + marker.height / 2 - bounds.y - bounds.height / 2)).toBeLessThan(1);
-    const colors = await page.locator(".playback-range-track").evaluate((element) => ({
-      track: getComputedStyle(element).backgroundColor,
-      fill: getComputedStyle(element.querySelector(".playback-range-progress") ?? element)
-        .backgroundColor,
-    }));
-    expect(contrast(colors.fill, colors.track)).toBeGreaterThanOrEqual(4.5);
+    const background = (element: Element) => getComputedStyle(element).backgroundColor;
+    expect(
+      contrast(await fill.evaluate(background), await track.evaluate(background)),
+    ).toBeGreaterThanOrEqual(4.5);
+    for (const [key, seconds] of [
+      ["Home", 0],
+      ["center", 30],
+      ["ArrowLeft", 29],
+      ["End", 60],
+    ] as const) {
+      if (key === "center") {
+        await progress[isMobile ? "tap" : "click"]();
+      } else {
+        await progress.press(key);
+      }
+      await expect(progress).toHaveValue(String(seconds));
+      await expect(audio).toHaveJSProperty("currentTime", seconds);
+      const filled = await fill.evaluate((element) => element.getBoundingClientRect().width);
+      expect(Math.abs(filled - (bounds.width * seconds) / 60)).toBeLessThan(1);
+    }
     await page.screenshot({
       path: info.outputPath(`podcast-progress-${width}.png`),
       fullPage: true,

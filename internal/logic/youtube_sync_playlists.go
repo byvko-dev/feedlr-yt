@@ -6,10 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cufee/feedlr-yt/internal/api/youtube"
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/database/models"
-	"github.com/cufee/feedlr-yt/internal/metrics"
 	"github.com/pkg/errors"
 	ytv3 "google.golang.org/api/youtube/v3"
 )
@@ -56,7 +54,7 @@ func (s *YouTubeSyncService) playlistSources(ctx context.Context, account *model
 	if err != nil && !database.IsErrNotFound(err) {
 		return nil, err
 	}
-	if err == nil {
+	if err == nil && watchLater.System {
 		playlists = append(playlists, watchLater)
 	}
 	for _, playlist := range playlists {
@@ -116,38 +114,17 @@ func (s *YouTubeSyncService) syncPlaylists(ctx context.Context, service *ytv3.Se
 	return nil
 }
 
-func (s *YouTubeSyncService) playlistSourceVideos(ctx context.Context, source youtubePlaylistSource) ([]string, error) {
-	if source.playlist == nil {
-		return source.feed, nil
-	}
-	opts := []database.PlaylistItemQuery{database.PlaylistItem.WithVideo()}
-	if source.playlist.Slug != WatchLaterSlug || !source.playlist.System {
-		opts = append(opts, database.PlaylistItem.OrderByPosition())
-	}
-	items, err := s.db.GetPlaylistItems(ctx, source.playlist.ID, opts...)
-	if err != nil {
-		return nil, err
-	}
-	var desired []string
-	seen := make(map[string]bool, len(items))
-	for _, item := range items {
-		if item.VideoID == "" || seen[item.VideoID] || item.R == nil || item.R.Video == nil {
-			continue
-		}
-		video := item.R.Video
-		if video.Type == string(youtube.VideoTypePodcastEpisode) || video.Private {
-			continue
-		}
-		seen[item.VideoID] = true
-		desired = append(desired, item.VideoID)
-	}
-	return desired, nil
-}
-
 func (s *YouTubeSyncService) syncPlaylistSource(ctx context.Context, service *ytv3.Service, account *models.YoutubeSyncAccount, source youtubePlaylistSource, callsLeft *int) error {
-	desired, err := s.playlistSourceVideos(ctx, source)
-	if err != nil {
-		return err
+	desired := source.feed
+	var err error
+	if source.playlist != nil {
+		desired, err = s.db.GetPlaylistExportVideoIDs(ctx, source.playlist)
+		if database.IsErrNotFound(err) {
+			return nil // Deleted since enumeration, not an empty playlist to mirror.
+		}
+		if err != nil {
+			return err
+		}
 	}
 	state := source.state
 	create := func() error {
@@ -155,7 +132,7 @@ func (s *YouTubeSyncService) syncPlaylistSource(ctx context.Context, service *yt
 			return errors.New("no write calls left to create playlist")
 		}
 		*callsLeft-- // Failed writes also consume the run's budget.
-		id, err := createYouTubeSyncPlaylist(ctx, service, source.title, source.description)
+		id, err := s.createYouTubeSyncPlaylist(ctx, service, source.title, source.description)
 		if err != nil {
 			return err
 		}
@@ -171,7 +148,7 @@ func (s *YouTubeSyncService) syncPlaylistSource(ctx context.Context, service *yt
 			return err
 		}
 	} else {
-		remote, err = listPlaylistItemsWithRetry(ctx, service, state.PlaylistID, 50)
+		remote, err = s.listPlaylistItemsWithRetry(ctx, service, state.PlaylistID, 50)
 		if isYouTubePlaylistNotFound(err) {
 			err = create()
 			remote = nil
@@ -192,7 +169,7 @@ func (s *YouTubeSyncService) syncPlaylistSource(ctx context.Context, service *yt
 			Id:      state.PlaylistID,
 			Snippet: &ytv3.PlaylistSnippet{Title: source.title, Description: source.description},
 		}).Context(ctx).Do()
-		metrics.ObserveYouTubeAPICall("playlist_sync", "update_playlist", err)
+		s.recorder.ObserveYouTubeAPICall("playlist_sync", "update_playlist", err)
 		if err != nil {
 			return err
 		}
@@ -204,13 +181,13 @@ func (s *YouTubeSyncService) syncPlaylistSource(ctx context.Context, service *yt
 	plan := buildPlaylistSyncPlan(desired, remote, *callsLeft)
 	for _, itemID := range plan.ToDelete {
 		*callsLeft--
-		if err := deletePlaylistItem(ctx, service, itemID); err != nil {
+		if err := s.deletePlaylistItem(ctx, service, itemID); err != nil {
 			return err
 		}
 	}
 	for _, add := range plan.ToAdd {
 		*callsLeft--
-		if err := insertVideoIntoPlaylist(ctx, service, state.PlaylistID, add.VideoID, add.Position); err != nil {
+		if err := s.insertVideoIntoPlaylist(ctx, service, state.PlaylistID, add.VideoID, add.Position); err != nil {
 			// Later insert positions assume every earlier insert succeeded.
 			return err
 		}
@@ -218,10 +195,10 @@ func (s *YouTubeSyncService) syncPlaylistSource(ctx context.Context, service *yt
 	if len(plan.ToAdd) != 0 || len(plan.ToDelete) != 0 {
 		return nil // Re-read positions before reordering on a later run.
 	}
-	return reorderYouTubePlaylist(ctx, service, state.PlaylistID, desired, remote, callsLeft)
+	return s.reorderYouTubePlaylist(ctx, service, state.PlaylistID, desired, remote, callsLeft)
 }
 
-func reorderYouTubePlaylist(ctx context.Context, service *ytv3.Service, playlistID string, desired []string, remote []playlistRemoteItem, callsLeft *int) error {
+func (s *YouTubeSyncService) reorderYouTubePlaylist(ctx context.Context, service *ytv3.Service, playlistID string, desired []string, remote []playlistRemoteItem, callsLeft *int) error {
 	work := slices.Clone(remote)
 	for position, videoID := range desired {
 		if *callsLeft <= 0 || position >= len(work) {
@@ -242,7 +219,7 @@ func reorderYouTubePlaylist(ctx context.Context, service *ytv3.Service, playlist
 				ForceSendFields: []string{"Position"},
 			},
 		}).Context(ctx).Do()
-		metrics.ObserveYouTubeAPICall("playlist_sync", "update_playlist_item", err)
+		s.recorder.ObserveYouTubeAPICall("playlist_sync", "update_playlist_item", err)
 		if err != nil {
 			return err
 		}

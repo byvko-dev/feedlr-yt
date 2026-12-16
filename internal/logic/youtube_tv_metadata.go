@@ -33,6 +33,9 @@ type tvMetadataImporter struct {
 	persistProgress func(context.Context, string, string, int) error
 
 	mu          sync.Mutex
+	ctx         context.Context
+	cancel      context.CancelFunc
+	tasks       sync.WaitGroup
 	jobs        map[string]*tvMetadataJob
 	retryAfter  map[string]time.Time
 	channels    singleflight.Group
@@ -40,24 +43,23 @@ type tvMetadataImporter struct {
 	retryDelays []time.Duration
 }
 
-func newTVMetadataImporter(db tvMetadataStore, persist func(context.Context, string, string, int) error) *tvMetadataImporter {
+func newTVMetadataImporter(db tvMetadataStore, yt *youtube.Client, persist func(context.Context, string, string, int) error) *tvMetadataImporter {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &tvMetadataImporter{
-		db: db, persistProgress: persist,
-		fetchVideo: func(ctx context.Context, id string) (*youtube.VideoDetails, error) {
-			if youtube.DefaultClient == nil {
-				return nil, fmt.Errorf("YouTube player client is unavailable")
-			}
-			return youtube.DefaultClient.GetVideoPlayerDetailsContext(ctx, id)
-		},
-		fetchChannel: func(ctx context.Context, id string) (*youtube.Channel, error) {
-			if youtube.DefaultClient == nil {
-				return nil, fmt.Errorf("YouTube player client is unavailable")
-			}
-			return youtube.DefaultClient.GetChannelPage(ctx, id)
-		},
-		jobs: make(map[string]*tvMetadataJob), retryAfter: make(map[string]time.Time),
+		db: db, ctx: ctx, cancel: cancel,
+		persistProgress: persist,
+		fetchVideo:      yt.GetVideoPlayerDetailsContext,
+		fetchChannel:    yt.GetChannelPage,
+		jobs:            make(map[string]*tvMetadataJob), retryAfter: make(map[string]time.Time),
 		slots: make(chan struct{}, 3), retryDelays: []time.Duration{2 * time.Second, 10 * time.Second},
 	}
+}
+
+func (m *tvMetadataImporter) shutdown() {
+	m.mu.Lock()
+	m.cancel()
+	m.mu.Unlock()
+	m.tasks.Wait()
 }
 
 // queue updates an existing import before any direct progress write can overtake
@@ -68,6 +70,9 @@ func (m *tvMetadataImporter) queue(ctx context.Context, userID, videoID string, 
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.ctx.Err() != nil {
+		return false
+	}
 	if job := m.jobs[videoID]; job != nil {
 		job.progress[userID] = second
 		return true
@@ -79,11 +84,11 @@ func (m *tvMetadataImporter) queue(ctx context.Context, userID, videoID string, 
 	m.jobs[videoID] = job
 	// A final playback event must survive the lounge session disconnecting.
 	// Imports are bounded in time and count; they are not a durable job queue.
-	jobCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
-	go func() {
+	jobCtx, cancel := context.WithTimeout(m.ctx, 90*time.Second)
+	m.tasks.Go(func() {
 		defer cancel()
 		m.run(jobCtx, videoID, job)
-	}()
+	})
 	return true
 }
 
@@ -241,13 +246,12 @@ func (m *tvMetadataImporter) cooldown(key string) {
 }
 
 func (s *YouTubeTVSyncService) persistTVProgress(ctx context.Context, userID, videoID string, second int) error {
-	resolved, err := UpdateViewProgress(ctx, s.db, userID, videoID, second)
+	// Patch only progress. The same transaction preserves hidden state and
+	// removes completed videos from Watch Later.
+	state, err := s.db.PatchViewState(ctx, userID, videoID, database.ViewStatePatch{Progress: &second})
 	if err != nil {
 		return err
 	}
-	s.recordProgressUpdate(userID, videoID, second, resolved)
-	if cleanupDB, ok := s.db.(watchLaterCleanupDB); ok {
-		_ = RemoveFromWatchLaterIfFullyWatched(ctx, cleanupDB, userID, videoID, resolved)
-	}
+	s.recordProgressUpdate(userID, videoID, second, state.Progress)
 	return nil
 }

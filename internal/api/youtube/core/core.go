@@ -32,14 +32,20 @@ type answer struct {
 	Error  *Error          `json:"error"`
 }
 
-// A canceled caller cannot interrupt the synchronous C call. Bound actual
-// calls (including those still unwinding) as well as the service's waiters.
-var calls = make(chan struct{}, 10)
+// Client bounds actual C calls per playback service. A canceled caller
+// cannot interrupt a synchronous call, which holds its slot until it exits.
+type Client struct {
+	calls chan struct{}
+}
+
+func NewClient() *Client {
+	return &Client{calls: make(chan struct{}, 10)}
+}
 
 // Player resolves one video anonymously. baseURL is intended for loopback tests and is empty in
 // production. The returned JSON is the public player response, including direct formats and the
 // media request headers.
-func Player(ctx context.Context, videoID, baseURL string) (json.RawMessage, error) {
+func (c *Client) Player(ctx context.Context, videoID, baseURL string) (json.RawMessage, error) {
 	request := map[string]any{"type": "player", "video_id": videoID}
 	if baseURL != "" {
 		request["config"] = map[string]any{"auth_base_url": baseURL}
@@ -55,12 +61,12 @@ func Player(ctx context.Context, videoID, baseURL string) (json.RawMessage, erro
 	}
 	done := make(chan result, 1)
 	select {
-	case calls <- struct{}{}:
+	case c.calls <- struct{}{}:
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
 	go func() {
-		defer func() { <-calls }()
+		defer func() { <-c.calls }()
 		input := C.CString(string(encoded))
 		defer C.free(unsafe.Pointer(input))
 		output := C.yttv_player_call(input)

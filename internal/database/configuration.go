@@ -2,51 +2,25 @@ package database
 
 import (
 	"context"
+	"time"
 
-	"github.com/aarondl/sqlboiler/v4/boil"
 	"github.com/cufee/feedlr-yt/internal/database/models"
+	"go.laravel.com/db"
 )
 
 type ConfigurationClient interface {
-	CreateConfiguration(ctx context.Context, key string, value []byte) (*models.AppConfiguration, error)
 	GetConfiguration(ctx context.Context, id string) (*models.AppConfiguration, error)
-	UpdateConfiguration(ctx context.Context, config *models.AppConfiguration) error
-	UpsertConfiguration(ctx context.Context, config *models.AppConfiguration) (*models.AppConfiguration, error)
+	UpsertConfiguration(ctx context.Context, config models.AppConfiguration) error
 }
 
 func (c *postgresClient) GetConfiguration(ctx context.Context, key string) (*models.AppConfiguration, error) {
-	config, err := models.AppConfigurations(models.AppConfigurationWhere.ID.EQ(key)).One(ctx, c.db)
-	if err != nil {
-		return nil, err
-	}
-	return config, nil
+	return oneRecord(db.Table("app_configuration").Find[models.AppConfiguration](c.context(ctx), key))
 }
 
-func (c *postgresClient) UpdateConfiguration(ctx context.Context, config *models.AppConfiguration) error {
-	_, err := config.Update(ctx, c.db, boil.Whitelist(models.AppConfigurationColumns.Data, models.AppConfigurationColumns.Version))
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func (c *postgresClient) UpsertConfiguration(ctx context.Context, config *models.AppConfiguration) (*models.AppConfiguration, error) {
-	err := config.Upsert(ctx, c.db, true, []string{models.AppConfigurationColumns.ID}, boil.Whitelist(models.AppConfigurationColumns.Data, models.AppConfigurationColumns.Version), boil.Infer())
-	if err != nil {
-		return nil, err
-	}
-	return config, nil
-}
-
-func (c *postgresClient) CreateConfiguration(ctx context.Context, key string, value []byte) (*models.AppConfiguration, error) {
-	data := &models.AppConfiguration{
-		ID:      key,
-		Data:    value,
-		Version: 1,
-	}
-	err := data.Insert(ctx, c.db, boil.Infer())
-	if err != nil {
-		return nil, err
-	}
-	return data, nil
+func (c *postgresClient) UpsertConfiguration(ctx context.Context, config models.AppConfiguration) error {
+	now := time.Now().UTC()
+	_, err := db.Table("app_configuration").Upsert(c.context(ctx), []db.Values{{
+		"id": config.ID, "data": config.Data, "version": config.Version, "created_at": now, "updated_at": now,
+	}}, []string{"id"}, []string{"version", "data"})
+	return err
 }
