@@ -2,13 +2,14 @@ package youtube
 
 import (
 	"encoding/json"
-	"io"
 	"math"
 	"net/http"
 	"net/url"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/cufee/feedlr-yt/tests/mock"
 )
 
 const storyboardTemplate = "https://i.ytimg.com/sb/abcdefghijk/storyboard3_L$L/$N.jpg?keep=value&sigh=old"
@@ -28,12 +29,12 @@ func TestVideoTimelineIncludesEveryStoryboardSheetWithoutChapters(t *testing.T) 
 	}
 	page := `<script>var ytInitialPlayerResponse = ` + string(encoded) + `;</script>`
 	calls := 0
-	c := &Client{http: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+	c := &Client{http: &http.Client{Transport: mock.Transport(func(r *http.Request) (*http.Response, error) {
 		calls++
 		if r.URL.Host != "www.youtube.com" || r.Header.Get("Authorization") != "" {
 			t.Fatalf("timeline must use the public watch page: %s", r.URL)
 		}
-		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(page)), Header: make(http.Header)}, nil
+		return mock.Response(200, page), nil
 	})}}
 	timeline, err := c.GetVideoTimeline(t.Context(), "abcdefghijk", 99)
 	if err != nil || calls != 1 || len(timeline.Chapters) != 0 || timeline.Storyboard == nil {

@@ -2,7 +2,6 @@ package lounge
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -268,8 +267,9 @@ func (c *Client) Connect(ctx context.Context, screenID, loungeToken, deviceName 
 	}
 	defer res.Body.Close()
 
-	body, _ := io.ReadAll(res.Body)
-	if err := sessionResponseError(res.StatusCode, string(body)); err != nil {
+	if res.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+		err := sessionResponseError(res.StatusCode, string(body))
 		c.recorder.ObserveYouTubeTVCall("connect", err)
 		return nil, err
 	}
@@ -281,7 +281,7 @@ func (c *Client) Connect(ctx context.Context, screenID, loungeToken, deviceName 
 		commandOffset: 1,
 	}
 
-	err = parseEventChunks(bytes.NewReader(body), func(events []Event) error {
+	err = parseEventChunks(res.Body, func(events []Event) error {
 		session.applyEvents(events)
 		session.initialEvents = append(session.initialEvents, events...)
 		return nil

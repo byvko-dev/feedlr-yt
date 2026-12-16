@@ -2,52 +2,50 @@ package auth
 
 import (
 	"context"
-	"io"
+	"errors"
 	"net/http"
-	"os"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/cufee/feedlr-yt/internal/database/models"
 	"github.com/cufee/feedlr-yt/tests/mock"
-	"github.com/matryer/is"
-	"github.com/pkg/errors"
 )
 
-func TestLoginFlow(t *testing.T) {
-	if os.Getenv("FEEDLR_INTEGRATION_TESTS") == "" {
-		t.Skip("set FEEDLR_INTEGRATION_TESTS=1 to run integration tests against live services")
-	}
-
-	is := is.New(t)
-	client, err := NewClientWithHTTPClient(&mock.AuthStore{}, &http.Client{Timeout: 15 * time.Second}, nil)
-	is.NoErr(err)
-	defer client.Close()
-
-	// First obtain device approval, then refresh the cache through the same API used at startup.
-	for _, skipCache := range []bool{true, false} {
-		done, err := client.Authenticate(t.Context(), skipCache)
-		is.NoErr(err)
-		<-done
-		is.Equal(client.AuthStatus(), authStatus(AuthStatusAuthenticated))
-		token, err := client.Token(t.Context())
-		is.NoErr(err)
-		is.True(token != "")
+func TestFailedRefreshDoesNotAuthenticateStaleCache(t *testing.T) {
+	for name, resp := range map[string]*http.Response{
+		"expired grant":  mock.Response(400, `{"error":"invalid_grant"}`),
+		"unavailable":    mock.Response(503, `{"access_token":"new","expires_in":60}`),
+		"truncated":      mock.Response(200, `{"access_token":"new",`),
+		"missing expiry": mock.Response(200, `{"access_token":"new"}`),
+		"missing token":  mock.Response(200, `{"expires_in":60}`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := &mock.AuthStore{}
+			if err := store.UpsertConfiguration(t.Context(), models.AppConfiguration{Data: []byte(`{"token":{"Access":"stale","Refresh":"refresh"}}`)}); err != nil {
+				t.Fatal(err)
+			}
+			c, err := NewClientWithHTTPClient(store, &http.Client{Transport: mock.Transport(func(*http.Request) (*http.Response, error) { return resp, nil })}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.Authenticate(t.Context(), false); err == nil || c.AuthStatus() != AuthStatusExpired {
+				t.Fatalf("refresh: %v, status=%v", err, c.AuthStatus())
+			}
+			if token, err := c.Token(t.Context()); err == nil || token != "" {
+				t.Fatal("failed refresh exposed a token")
+			}
+		})
 	}
 }
-
-type authTransport func(*http.Request) (*http.Response, error)
-
-func (f authTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
 func TestDeviceLoginCancellationAndRetry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		attempts := 0
 		polls := 0
-		httpClient := &http.Client{Transport: authTransport(func(req *http.Request) (*http.Response, error) {
+		httpClient := &http.Client{Transport: mock.Transport(func(req *http.Request) (*http.Response, error) {
 			status, body := 200, ""
 			switch req.URL.Path {
 			case "/tv":
@@ -62,15 +60,18 @@ func TestDeviceLoginCancellationAndRetry(t *testing.T) {
 				body = `{"device_code":"device","expires_in":60,"interval":5}`
 			case "/o/oauth2/token":
 				polls++
-				if polls == 1 {
+				switch polls {
+				case 1:
 					status, body = 400, `{"error":"authorization_pending"}`
-				} else {
+				case 2:
+					status, body = 400, `{"error":"slow_down"}`
+				default:
 					body = `{"access_token":"token","refresh_token":"refresh","expires_in":3600}`
 				}
 			default:
 				t.Errorf("unexpected path %q", req.URL.Path)
 			}
-			return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+			return mock.Response(status, body), nil
 		})}
 		client, err := NewClientWithHTTPClient(&mock.AuthStore{}, httpClient, nil)
 		if err != nil {
@@ -98,13 +99,14 @@ func TestDeviceLoginCancellationAndRetry(t *testing.T) {
 		default:
 			t.Fatal("device login didn't stop immediately")
 		}
+		start := time.Now()
 		done, err = client.Authenticate(t.Context(), true)
 		if err != nil {
 			t.Fatal(err)
 		}
 		<-done
-		if token, err := client.Token(t.Context()); err != nil || token != "token" || polls != 2 {
-			t.Fatalf("device login after cancellation: %v, polls=%d", err, polls)
+		if token, err := client.Token(t.Context()); err != nil || token != "token" || polls != 3 || time.Since(start) != 20*time.Second {
+			t.Fatalf("device login after cancellation: %v, polls=%d, elapsed=%v", err, polls, time.Since(start))
 		}
 	})
 }
@@ -112,10 +114,10 @@ func TestDeviceLoginCancellationAndRetry(t *testing.T) {
 func TestConcurrentTokenRequestsShareRefresh(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var requests atomic.Int32
-		client, err := NewClientWithHTTPClient(&mock.AuthStore{}, &http.Client{Transport: authTransport(func(req *http.Request) (*http.Response, error) {
+		client, err := NewClientWithHTTPClient(&mock.AuthStore{}, &http.Client{Transport: mock.Transport(func(req *http.Request) (*http.Response, error) {
 			requests.Add(1)
 			time.Sleep(time.Second)
-			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"access_token":"new","expires_in":3600}`))}, nil
+			return mock.Response(200, `{"access_token":"new","expires_in":3600}`), nil
 		})}, nil)
 
 		if err != nil {

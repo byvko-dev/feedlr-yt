@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -18,16 +17,42 @@ import (
 	"github.com/cufee/feedlr-yt/tests/mock"
 )
 
+func authenticatedClient(t *testing.T, ctx context.Context, key string, transport mock.Transport) *Client {
+	t.Helper()
+	store := &mock.AuthStore{}
+	if err := store.UpsertConfiguration(ctx, models.AppConfiguration{ID: "youtube-oauth-store", Version: 1, Data: []byte(`{"token":{"Refresh":"refresh"}}`)}); err != nil {
+		t.Fatal(err)
+	}
+	h := &http.Client{Transport: transport}
+	session, err := auth.NewClientWithHTTPClient(store, h, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := NewClientWithHTTPClient(key, session, h, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done, err := session.Authenticate(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	return client
+}
+
+func webContextResponse(version string) *http.Response {
+	device := make([]any, 17)
+	device[16] = version
+	data, _ := json.Marshal([]any{[]any{nil, nil, []any{[]any{device}, "web-key"}}})
+	return mock.Response(200, ")]}'"+string(data))
+}
+
 func TestProviderCredentialsAndContextStayWithClient(t *testing.T) {
 	type requestKey struct{}
 	for _, name := range []string{"first", "second"} {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.WithValue(t.Context(), requestKey{}, name)
-			store := &mock.AuthStore{}
-			if err := store.UpsertConfiguration(ctx, models.AppConfiguration{ID: "youtube-oauth-store", Version: 1, Data: []byte(`{"token":{"Refresh":"refresh"}}`)}); err != nil {
-				t.Fatal(err)
-			}
-			httpClient := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			client := authenticatedClient(t, ctx, name, func(req *http.Request) (*http.Response, error) {
 				if req.Context().Value(requestKey{}) != name {
 					t.Error("lost caller context")
 				}
@@ -43,12 +68,17 @@ func TestProviderCredentialsAndContextStayWithClient(t *testing.T) {
 				case "/o/oauth2/token":
 					body = fmt.Sprintf(`{"access_token":"token-%s","expires_in":3600}`, name)
 				case "/youtube/v3/playlistItems":
-					body = `{"items":[{}, {"snippet":{"resourceId":{"videoId":"skipped"}}}, {"snippet":{"title":"#shorts","resourceId":{"videoId":"short"}}}, {"snippet":{"title":"Video","resourceId":{"videoId":"expected"}}}]}`
+					if got := req.URL.Query().Get("playlistId"); got != "UUYO_jab_esuFRV4b17AJtAw" {
+						t.Errorf("uploads playlist: %q", got)
+					}
+					body = `{"items":[null,{}, {"snippet":{}}, {"snippet":{"resourceId":{}}},
+						{"snippet":{"resourceId":{"videoId":"skipped"}}},
+						{"snippet":{"title":"#Shorts","resourceId":{"videoId":"short"}}},
+						{"snippet":{"description":"/shorts/clip","resourceId":{"videoId":"clip"}}},
+						{"snippet":{"thumbnails":{"medium":{"width":405,"height":720}},"resourceId":{"videoId":"portrait"}}},
+						{"snippet":{"title":"Video","thumbnails":{"medium":{"height":720}},"resourceId":{"videoId":"expected"}}}]}`
 				case "/sw.js_data":
-					device := make([]any, 17)
-					device[16] = name
-					data, _ := json.Marshal([]any{[]any{nil, nil, []any{[]any{device}, "web-key"}}})
-					body = ")]}'" + string(data)
+					return webContextResponse(name), nil
 				case "/youtubei/v1/player":
 					var payload struct {
 						VideoID, Continuation string
@@ -63,23 +93,14 @@ func TestProviderCredentialsAndContextStayWithClient(t *testing.T) {
 				default:
 					return nil, fmt.Errorf("unexpected request: %s", req.URL.Path)
 				}
-				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
-			})}
-			session, err := auth.NewClientWithHTTPClient(store, httpClient, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			client, err := NewClientWithHTTPClient(name, session, httpClient, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
+				return mock.Response(200, body), nil
+			})
 			t.Parallel()
-			done, err := session.Authenticate(ctx, false)
+			uploads, err := ChannelUploadsPlaylistID(testPageChannelID)
 			if err != nil {
 				t.Fatal(err)
 			}
-			<-done
-			videos, err := client.GetPlaylistVideosContext(ctx, "uploads", time.Time{}, 3, "skipped")
+			videos, err := client.GetPlaylistVideosContext(ctx, uploads, time.Time{}, 3, "skipped")
 			if err != nil || len(videos) != 1 || videos[0].ID != "expected" || videos[0].Duration != 600 {
 				t.Fatalf("channel videos: %v, %v", videos, err)
 			}
@@ -90,33 +111,33 @@ func TestProviderCredentialsAndContextStayWithClient(t *testing.T) {
 func TestDataAPIForwardsContextThroughPagination(t *testing.T) {
 	type requestKey struct{}
 	ctx := context.WithValue(t.Context(), requestKey{}, "import")
-	httpClient := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+	httpClient := &http.Client{Transport: mock.Transport(func(req *http.Request) (*http.Response, error) {
 		if req.Context().Value(requestKey{}) != "import" {
 			t.Errorf("lost caller context on %s", req.URL.Path)
 		}
 		var body string
 		switch req.URL.Path {
 		case "/youtube/v3/search":
-			body = `{"items":[{"id":{"channelId":"channel"},"snippet":{"title":"Channel"}}]}`
+			body = `{"items":[null,{}, {"id":{}}, {"id":{"channelId":"channel"},"snippet":{"title":"Channel","thumbnails":{"default":{"url":"cover"}}}}]}`
 		case "/youtube/v3/playlists":
 			body = `{"items":[{"snippet":{"title":"Title","description":"Description"}}]}`
 		case "/youtube/v3/playlistItems":
 			if req.URL.Query().Get("pageToken") == "next" {
-				body = `{"items":[{"snippet":{"resourceId":{"videoId":"b"}}}]}`
+				body = `{"items":[{"snippet":{"resourceId":{"videoId":"b"}}},{"snippet":{"resourceId":{"videoId":"extra"}}}]}`
 			} else {
-				body = `{"items":[{"snippet":{"resourceId":{"videoId":"a"}}}],"nextPageToken":"next"}`
+				body = `{"items":[null,{}, {"snippet":{}},{"snippet":{"resourceId":{"videoId":"a"}}}],"nextPageToken":"next"}`
 			}
 		default:
 			return nil, fmt.Errorf("unexpected request: %s", req.URL.Path)
 		}
-		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+		return mock.Response(200, body), nil
 	})}
 	client, err := NewClientWithHTTPClient("key", &auth.Client{}, httpClient, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	channels, err := client.SearchChannelsContext(ctx, "channel", 1)
-	if err != nil || len(channels) != 1 || channels[0].ID != "channel" {
+	if err != nil || len(channels) != 1 || channels[0].ID != "channel" || channels[0].Thumbnail != "cover" {
 		t.Fatalf("search returned %v, %v", channels, err)
 	}
 	title, description, err := client.GetPlaylistMetadataContext(ctx, "playlist")
@@ -129,27 +150,55 @@ func TestDataAPIForwardsContextThroughPagination(t *testing.T) {
 	}
 }
 
+func TestPlaylistImportReportsPartialPageFailure(t *testing.T) {
+	for name, resp := range map[string]*http.Response{
+		"truncated": mock.Response(200, `{"items":[`),
+		"quota":     mock.Response(403, `{"error":{"message":"quota exceeded"}}`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			calls := 0
+			h := &http.Client{Transport: mock.Transport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if calls == 1 {
+					return mock.Response(200, `{"items":[{"snippet":{"resourceId":{"videoId":"first"}}}],"nextPageToken":"next"}`), nil
+				}
+				if r.URL.Query().Get("pageToken") != "next" || calls > 2 {
+					t.Fatalf("unexpected page: %s", r.URL)
+				}
+				return resp, nil
+			})}
+			c, err := NewClientWithHTTPClient("key", &auth.Client{}, h, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ids, err := c.GetAllPlaylistVideoIDsContext(t.Context(), "playlist", 10); err == nil || !slices.Equal(ids, []string{"first"}) {
+				t.Fatalf("partial import: %v, %v", ids, err)
+			}
+		})
+	}
+}
+
 func TestPlayerPacingIsLocalAndCancelable(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		a, err := NewClientWithHTTPClient("one", &auth.Client{}, &http.Client{}, nil)
-		if err != nil {
-			t.Fatal(err)
+		calls := 0
+		respond := func(*http.Request) (*http.Response, error) {
+			calls++
+			return mock.Response(200, `{"videoDetails":{"lengthSeconds":"300"}}`), nil
 		}
-		b, err := NewClientWithHTTPClient("two", &auth.Client{}, &http.Client{}, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+		a, b := playerClient(t, respond), playerClient(t, respond)
 		start := time.Now()
-		if a.waitForPlayer(t.Context()) != nil || b.waitForPlayer(t.Context()) != nil || time.Since(start) != 0 {
-			t.Fatal("first requests should be independent")
+		for _, client := range []*Client{a, b} {
+			if _, err := client.GetVideoPlayerDetailsContext(t.Context(), "video"); err != nil || time.Since(start) != 0 {
+				t.Fatalf("first request after %v: %v", time.Since(start), err)
+			}
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
 		defer cancel()
-		if _, err := a.GetVideoPlayerDetailsContext(ctx, "video"); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("expected deadline, got %v", err)
+		if _, err := a.GetVideoPlayerDetailsContext(ctx, "video"); !errors.Is(err, context.DeadlineExceeded) || calls != 2 {
+			t.Fatalf("expected deadline before dispatch, got %v after %d calls", err, calls)
 		}
-		if a.waitForPlayer(t.Context()) != nil || time.Since(start) != time.Second/25 {
-			t.Fatal("canceled request consumed a player slot")
+		if _, err := a.GetVideoPlayerDetailsContext(t.Context(), "video"); err != nil || time.Since(start) != 40*time.Millisecond || calls != 3 {
+			t.Fatalf("after cancellation: %v, elapsed=%v, calls=%d", err, time.Since(start), calls)
 		}
 	})
 }
