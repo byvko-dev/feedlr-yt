@@ -268,11 +268,18 @@
     background: #141419;
     padding: 10px 12px;
     color: var(--color-text);
-    font-size: 0.875rem;
+    font-size: var(--input-font-size, 0.875rem);
     line-height: 1.5;
     transition:
       border-color var(--motion-control),
       box-shadow var(--motion-control);
+  }
+
+  /* iOS zooms on focus when the field text is smaller than 16px. */
+  @media (any-pointer: coarse) {
+    .ui-input {
+      font-size: max(16px, 1rem);
+    }
   }
 
   .ui-input::placeholder {

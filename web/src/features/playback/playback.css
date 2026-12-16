@@ -479,12 +479,14 @@
 }
 
 .playback-preferences .ui-select {
-  width: 5rem;
+  width: auto;
+  min-width: 5rem;
   min-height: 2.75rem;
   padding-inline: 0.75rem;
   border-color: transparent;
   background-color: transparent;
-  font-size: 0.8125rem;
+
+  --input-font-size: 0.8125rem;
 }
 
 .playback-volume {
