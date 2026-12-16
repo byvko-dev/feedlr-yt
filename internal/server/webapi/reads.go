@@ -4,7 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -20,7 +20,7 @@ import (
 )
 
 func (a *API) session(r *web.Request) (*web.Response, error) {
-	data := Session{Capabilities: Capabilities{PodcastSearch: a.index != nil, YouTubeSync: a.sync != nil, TVSync: a.tv != nil}}
+	data := Session{Capabilities: Capabilities{PodcastSearch: a.library.Podcasts.SearchAvailable(), YouTubeSync: a.sync != nil, TVSync: a.tv != nil}}
 	if id := viewer(r); id != "" {
 		u, err := a.db.GetUser(r, id)
 		if err != nil {
@@ -50,7 +50,7 @@ func source(r *web.Request, fallback types.MediaSource) (types.MediaSource, erro
 
 func (a *API) enrich(ctx context.Context, props []types.VideoProps, userID string) ([]MediaItem, error) {
 	items := mediaDTOs(props)
-	if userID == "" {
+	if userID == "" || len(items) == 0 {
 		return items, nil
 	}
 	pinned, err := a.library.GetWatchLaterVideoIDs(ctx, userID)
@@ -93,19 +93,12 @@ func (a *API) feed(r *web.Request) (*web.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	n, err := a.enrich(r, p.New, userID)
+	items, err := a.enrich(r, slices.Concat(p.New, p.Watched, watch), userID)
 	if err != nil {
 		return nil, err
 	}
-	w, err := a.enrich(r, p.Watched, userID)
-	if err != nil {
-		return nil, err
-	}
-	later, err := a.enrich(r, watch, userID)
-	if err != nil {
-		return nil, err
-	}
-	return web.JSON(Feed{New: n, Watched: w, WatchLater: later, Onboarding: len(n)+len(w) == 0}), nil
+	n, end := len(p.New), len(p.New)+len(p.Watched)
+	return web.JSON(Feed{New: items[:n], Watched: items[n:end], WatchLater: items[end:], Onboarding: end == 0}), nil
 }
 
 func (a *API) history(r *web.Request) (*web.Response, error) {
@@ -118,34 +111,9 @@ func (a *API) history(r *web.Request) (*web.Response, error) {
 		return nil, err
 	}
 	userID := viewer(r)
-	var views []*models.View
-	switch s {
-	case types.MediaSourceYouTube:
-		views, err = a.db.GetRecentUserViewsForVideoType(r, userID, string(youtube.VideoTypePodcastEpisode), true, limit+offset+1)
-	case types.MediaSourcePodcasts:
-		views, err = a.db.GetRecentUserViewsForVideoType(r, userID, string(youtube.VideoTypePodcastEpisode), false, limit+offset+1)
-	default:
-		views, err = a.db.GetRecentUserViews(r, userID, limit+offset+1)
-	}
+	props, hasMore, err := a.library.GetRecentVideosProps(r, userID, s, limit, offset)
 	if err != nil {
 		return nil, err
-	}
-	hasMore := len(views) > offset+limit
-	if offset >= len(views) {
-		views = nil
-	} else {
-		views = views[offset:min(len(views), offset+limit)]
-	}
-	props := make([]types.VideoProps, 0, len(views))
-	for _, v := range views {
-		p, err := a.db.GetVideoByID(r, v.VideoID, database.Video.WithChannel())
-		if err != nil {
-			return nil, err
-		}
-		vp := types.VideoModelToProps(p, types.ChannelModelToProps(p.R.Channel))
-		vp.Progress = int(v.Progress)
-		vp.Hidden = v.Hidden.Bool
-		props = append(props, vp)
 	}
 	items, err := a.enrich(r, props, userID)
 	if err != nil {
@@ -190,7 +158,7 @@ func (a *API) media(r *web.Request) (*web.Response, error) {
 		}
 	}
 	userID := viewer(r)
-	p, err := a.library.GetPlayerPropsWithOpts(r, userID, id, logic.GetPlayerOptions{WithProgress: userID != "", WithSegments: true})
+	p, err := a.library.Player(r, userID, id)
 	if err != nil {
 		return nil, err
 	}
@@ -199,11 +167,8 @@ func (a *API) media(r *web.Request) (*web.Response, error) {
 		return nil, err
 	}
 	detail := MediaDetail{
-		Item: items[0], Authenticated: userID != "", ReportProgress: userID != "", Volume: 100,
+		Item: items[0], Authenticated: userID != "", ReportProgress: userID != "", Volume: p.Volume,
 		SkipSegments: p.SkipSegments, PodcastSegments: p.PodcastSegments, Playlists: []Playlist{}, MembershipIDs: []string{},
-	}
-	if detail.SkipSegments == nil {
-		detail.SkipSegments = []types.SegmentProps{}
 	}
 	if detail.PodcastSegments.Status == "" {
 		detail.PodcastSegments.Status = "idle"
@@ -212,26 +177,16 @@ func (a *API) media(r *web.Request) (*web.Response, error) {
 		detail.PodcastSegments.Segments = []types.PodcastSegmentProps{}
 	}
 	if userID != "" {
-		settings, err := logic.GetUserSettings(r, a.db, userID)
-		if err != nil {
-			return nil, err
-		}
-		detail.Volume = settings.PlayerVolume
-		playlists, err := a.library.GetUserPlaylistsProps(r, userID)
+		playlists, err := a.db.GetPlaylistSummaries(r, userID)
 		if err != nil {
 			return nil, err
 		}
 		detail.Playlists = playlistDTOs(playlists)
-		membership, err := a.library.GetVideoPlaylistMembership(r, userID, id)
+		membership, err := a.db.GetVideoPlaylistIDs(r, userID, id)
 		if err != nil {
 			return nil, err
 		}
-		for id, present := range membership {
-			if present {
-				detail.MembershipIDs = append(detail.MembershipIDs, id)
-			}
-		}
-		sort.Strings(detail.MembershipIDs)
+		detail.MembershipIDs = append(detail.MembershipIDs, membership...)
 	}
 	return web.JSON(detail), nil
 }
@@ -317,13 +272,7 @@ func (a *API) subscriptions(r *web.Request) (*web.Response, error) {
 			continue
 		}
 		d := channelDTO(p, true)
-		if p.IsPodcast {
-			show, err := a.db.GetPodcastShow(r, p.ID)
-			if err != nil {
-				return nil, err
-			}
-			d.FeedURL = show.FeedURL
-		}
+		d.FeedURL = p.FeedURL
 		items = append(items, d)
 	}
 	return web.JSON(map[string]any{"items": items}), nil
@@ -347,10 +296,10 @@ func (a *API) search(r *web.Request) (*web.Response, error) {
 	}
 	items := []Channel{}
 	if s == types.MediaSourcePodcasts {
-		if a.index == nil {
+		results, err := a.library.SearchPodcasts(r, q, 12)
+		if errors.Is(err, logic.ErrPodcastSearchUnavailable) {
 			return nil, fail(503, "catalog_unavailable", "Podcast search is unavailable. Add an RSS feed URL instead.")
 		}
-		results, err := a.library.SearchPodcasts(r, q, 12)
 		if err != nil {
 			return nil, fail(502, "search_failed", "The podcast catalog could not be searched")
 		}
@@ -365,20 +314,14 @@ func (a *API) search(r *web.Request) (*web.Response, error) {
 				continue
 			}
 			byID[sub.ID] = sub
-			show, err := a.db.GetPodcastShow(r, sub.ID)
-			if err != nil {
-				return nil, err
-			}
-			byFeed[show.FeedURL] = sub
+			byFeed[sub.FeedURL] = sub
 		}
 		for _, p := range results {
 			d := Channel{ID: rss.ShowID(p.FeedURL), Title: p.Title, Description: p.Description, ArtworkURL: p.ArtworkURL, FeedURL: p.FeedURL, IsPodcast: true, Source: "podcasts", VideoFilter: "all"}
-			if aliases, ok := a.db.(database.PodcastFeedAliasesClient); ok {
-				if id, err := aliases.GetPodcastFeedAlias(r, p.FeedURL); err == nil {
-					d.ID = id
-				} else if !database.IsErrNotFound(err) {
-					return nil, err
-				}
+			if id, err := a.db.GetPodcastFeedAlias(r, p.FeedURL); err == nil {
+				d.ID = id
+			} else if !database.IsErrNotFound(err) {
+				return nil, err
 			}
 			sub, ok := byID[d.ID]
 			if !ok {
@@ -387,10 +330,7 @@ func (a *API) search(r *web.Request) (*web.Response, error) {
 			if ok {
 				d.ID = sub.ID
 				d.Subscribed = true
-				d.VideoFilter = string(sub.VideoFilter)
-				if d.VideoFilter == "" {
-					d.VideoFilter = "all"
-				}
+				d.VideoFilter = cmp.Or(string(sub.VideoFilter), "all")
 			}
 			items = append(items, d)
 		}
@@ -418,15 +358,9 @@ func (a *API) channel(r *web.Request) (*web.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	d := channelDTO(p.Channel.ChannelProps, p.Subscribed)
-	if d.IsPodcast {
-		show, err := a.db.GetPodcastShow(r, id)
-		if err != nil {
-			return nil, err
-		}
-		d.FeedURL = show.FeedURL
-	}
-	items, err := a.enrich(r, p.Channel.Videos, userID)
+	d := channelDTO(p.Channel, p.Subscribed)
+	d.FeedURL = p.Channel.FeedURL
+	items, err := a.enrich(r, p.Videos, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -434,40 +368,37 @@ func (a *API) channel(r *web.Request) (*web.Response, error) {
 }
 
 func (a *API) playlists(r *web.Request) (*web.Response, error) {
-	p, err := a.library.GetUserPlaylistsProps(r, viewer(r))
+	p, err := a.db.GetPlaylistSummaries(r, viewer(r))
 	if err != nil {
 		return nil, err
 	}
 	return web.JSON(map[string]any{"items": playlistDTOs(p)}), nil
 }
 
-func (a *API) ownedPlaylist(r *web.Request, editable bool) (*models.Playlist, error) {
-	p, err := a.db.GetPlaylistByID(r, r.PathValue("id"))
-	if err != nil {
-		return nil, err
-	}
-	if p.UserID != viewer(r) {
-		return nil, fail(404, "not_found", "This playlist is unavailable")
-	}
-	if editable && p.System {
-		return nil, fail(403, "system_playlist", "Use the dedicated Watch Later action for this playlist")
-	}
-	return p, nil
+func (a *API) ownedPlaylist(next func(*web.Request, *models.Playlist) (*web.Response, error)) web.Handler {
+	return handle(func(r *web.Request) (*web.Response, error) {
+		p, err := a.db.PlaylistFromRoute(r)
+		if err != nil {
+			return nil, err
+		}
+		if p.UserID != viewer(r) {
+			return nil, fail(404, "not_found", "This playlist is unavailable")
+		}
+		if p.System && r.Method != "GET" && r.Method != "HEAD" {
+			return nil, fail(403, "system_playlist", "Use the dedicated Watch Later action for this playlist")
+		}
+		return next(r, p)
+	})
 }
 
-func (a *API) playlist(r *web.Request) (*web.Response, error) {
-	model, err := a.ownedPlaylist(r, false)
-	if err != nil {
-		return nil, err
-	}
-	userID := viewer(r)
-	p, err := a.library.GetPlaylistPageProps(r, userID, model.ID)
+func (a *API) playlist(r *web.Request, playlist *models.Playlist) (*web.Response, error) {
+	p, err := a.library.GetPlaylistPageProps(r, playlist)
 	if err != nil {
 		return nil, err
 	}
 	d := playlistDTO(p.Playlist)
-	d.System = model.System
-	items, err := a.enrich(r, p.Videos, userID)
+	d.System = playlist.System
+	items, err := a.enrich(r, p.Videos, playlist.UserID)
 	if err != nil {
 		return nil, err
 	}

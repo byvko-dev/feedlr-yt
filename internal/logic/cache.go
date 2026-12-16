@@ -30,15 +30,10 @@ func (l *Library) CacheChannelVideos(ctx context.Context, limit int, channelIDs 
 
 		// Exclude successful imports, but retry failed videos from an overlapping window.
 		queryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		existing, err := l.DB.FindVideos(queryCtx, database.Video.Limit(24), database.Video.Channel(channelID),
-			database.Video.TypeNot(string(youtube.VideoTypeFailed)), database.Video.Select("id", "channel_id", "type"))
+		skip, err := l.DB.GetCachedVideoIDs(queryCtx, channelID, 24)
 		cancel()
-		if err != nil && !database.IsErrNotFound(err) {
+		if err != nil {
 			return nil, fmt.Errorf("find cached videos: %w", err)
-		}
-		skip := make([]string, len(existing))
-		for i, video := range existing {
-			skip[i] = video.ID
 		}
 		// A new channel has no cutoff; doubling the age of a zero time overflows.
 		var since time.Time

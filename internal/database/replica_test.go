@@ -3,6 +3,7 @@ package database
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -40,7 +41,7 @@ func TestBackgroundJobRunsOncePerSlotAcrossReplicas(t *testing.T) {
 		t.Fatal("jobs with different names must not share slots")
 	}
 	var owner string
-	if err := clients[0].db.QueryRow(`SELECT owner FROM background_job_runs WHERE name = 'cache'`).Scan(&owner); err != nil {
+	if err := clients[0].conn.SelectOneInto(ctx, &owner, `SELECT owner FROM background_job_runs WHERE name = 'cache'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := clients[0].FinishBackgroundJobRun(ctx, "cache", slot, owner); err != nil {
@@ -55,7 +56,7 @@ func TestBackgroundJobRunsOncePerSlotAcrossReplicas(t *testing.T) {
 
 	// A replica that dies mid-run stops renewing; its lease expires.
 	later := next.Add(15 * time.Minute)
-	if _, err := clients[0].db.Exec(`UPDATE background_job_runs SET locked_until = now() - interval '1 second' WHERE name = 'cache'`); err != nil {
+	if _, err := clients[0].conn.Exec(ctx, `UPDATE background_job_runs SET locked_until = now() - interval '1 second' WHERE name = 'cache'`); err != nil {
 		t.Fatal(err)
 	}
 	if ok, _ := clients[1].RenewBackgroundJobRun(ctx, "cache", later, "b", time.Minute); ok {
@@ -81,6 +82,9 @@ func TestTVSyncLeaseHasOneOwnerAndEndsOnDisableOrRepair(t *testing.T) {
 	clients := newTestClients(t, 2)
 	ctx := context.Background()
 	seedTVAccount(t, clients[0], "viewer")
+	if online, err := clients[1].YouTubeTVReceiverOnline(ctx, "viewer", time.Minute); online || err != nil {
+		t.Fatalf("unclaimed account presence = %v, %v", online, err)
+	}
 
 	var owners []string
 	var mu sync.Mutex
@@ -140,7 +144,7 @@ func TestTVSyncLeaseHasOneOwnerAndEndsOnDisableOrRepair(t *testing.T) {
 		t.Fatal("free lease not claimable")
 	}
 	// An expired lease is taken over; the old owner learns at renewal.
-	if _, err := clients[0].db.Exec(`UPDATE youtube_tv_sync_accounts SET lease_until = now() - interval '1 second'`); err != nil {
+	if _, err := clients[0].conn.Exec(ctx, `UPDATE youtube_tv_sync_accounts SET lease_until = now() - interval '1 second'`); err != nil {
 		t.Fatal(err)
 	}
 	if online, _ := clients[0].YouTubeTVReceiverOnline(ctx, "viewer", time.Minute); online {
@@ -165,6 +169,9 @@ func TestTVCommandsReachOnlyTheOwnerOnce(t *testing.T) {
 	ctx := context.Background()
 	seedTVAccount(t, clients[0], "viewer")
 	seedTVAccount(t, clients[0], "someone-else")
+	if _, _, err := clients[0].GetYouTubeTVCommand(ctx, "missing"); err != sql.ErrNoRows {
+		t.Fatalf("missing command: got %v, want sql.ErrNoRows", err)
+	}
 
 	id, err := clients[0].CreateYouTubeTVCommand(ctx, "viewer", "dQw4w9WgXcQ", 12.5)
 	if err != nil {
@@ -186,7 +193,7 @@ func TestTVCommandsReachOnlyTheOwnerOnce(t *testing.T) {
 	}
 	wg.Wait()
 	all := append(claims[0], claims[1]...)
-	if len(all) != 1 || all[0].ID != id || all[0].VideoID != "dQw4w9WgXcQ" || all[0].Position != 12.5 {
+	if len(all) != 1 || all[0].ID != id || all[0].UserID != "viewer" || all[0].VideoID != "dQw4w9WgXcQ" || all[0].Position != 12.5 {
 		t.Fatalf("claims = %+v", claims)
 	}
 	if expired, _ := clients[0].ExpireYouTubeTVCommand(ctx, id); expired {
@@ -226,8 +233,8 @@ func TestPlaybackSessionsAreSharedUntilExpiry(t *testing.T) {
 	if err := clients[1].DeleteExpiredReplicaState(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, _, err := clients[0].GetPlaybackSession(ctx, "old"); !IsErrNotFound(err) {
-		t.Fatalf("expired session kept: %v", err)
+	if _, _, _, _, err := clients[0].GetPlaybackSession(ctx, "old"); err != sql.ErrNoRows {
+		t.Fatalf("expired session: got %v, want sql.ErrNoRows", err)
 	}
 	if _, _, _, _, err := clients[0].GetPlaybackSession(ctx, "s1"); err != nil {
 		t.Fatalf("live session deleted: %v", err)

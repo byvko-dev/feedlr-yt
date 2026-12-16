@@ -117,9 +117,9 @@ func TestImportCopiesEveryTableAndReadsBackThroughTheApplication(t *testing.T) {
 	if err != nil || !never.FeedUpdatedAt.IsZero() {
 		t.Fatalf("feed_updated_at default '0' should read as zero time: %v %v", never.FeedUpdatedAt, err)
 	}
-	videos, err := db.FindVideos(ctx, database.Video.ID("v1"))
-	if err != nil || len(videos) != 1 || videos[0].Duration != 9876543210 || videos[0].Private {
-		t.Fatalf("video = %+v, %v", videos, err)
+	video, err := db.GetVideoByID(ctx, "v1")
+	if err != nil || video == nil || video.Duration != 9876543210 || video.Private {
+		t.Fatalf("video = %+v, %v", video, err)
 	}
 	views, err := db.GetUserViews(ctx, "u1")
 	if err != nil || len(views) != 2 {

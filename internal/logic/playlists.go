@@ -23,7 +23,7 @@ const WatchLaterSlug = "watch-later"
 var ErrSyncTooSoon = errors.New("playlist was synced recently")
 
 type PlaylistPageProps struct {
-	Playlist types.PlaylistProps
+	Playlist models.PlaylistSummary
 	Videos   []types.VideoProps
 }
 
@@ -35,21 +35,19 @@ func (l *Library) GetWatchLaterVideos(ctx context.Context, userID string, limit,
 	if err != nil {
 		return nil, false, fmt.Errorf("get watch later playlist: %w", err)
 	}
-	items, err := l.DB.GetPlaylistItems(ctx, playlist.ID,
-		database.PlaylistItem.Limit(limit+1), database.PlaylistItem.Offset(offset),
-		database.PlaylistItem.WithVideo(), database.PlaylistItem.WithChannel())
+	playlist.Items, err = l.DB.GetWatchLaterItems(ctx, playlist.ID, limit+1, offset)
 	if err != nil {
 		return nil, false, fmt.Errorf("get watch later items: %w", err)
 	}
-	hasMore := len(items) > limit
+	hasMore := len(playlist.Items) > limit
 	if hasMore {
-		items = items[:limit]
+		playlist.Items = playlist.Items[:limit]
 	}
-	views, err := l.playlistViews(ctx, userID, items)
+	views, err := l.playlistViews(ctx, playlist)
 	if err != nil {
 		return nil, false, err
 	}
-	return playlistVideos(items, views, true), hasMore, nil
+	return playlistVideos(playlist.Items, views, true), hasMore, nil
 }
 
 func (l *Library) GetWatchLaterVideoIDs(ctx context.Context, userID string) (map[string]bool, error) {
@@ -60,89 +58,58 @@ func (l *Library) GetWatchLaterVideoIDs(ctx context.Context, userID string) (map
 	if err != nil {
 		return nil, fmt.Errorf("get watch later playlist: %w", err)
 	}
-	items, err := l.DB.GetPlaylistItems(ctx, playlist.ID)
+	videoIDs, err := l.DB.GetPlaylistVideoIDs(ctx, playlist.ID)
 	if err != nil {
 		return nil, fmt.Errorf("get watch later items: %w", err)
 	}
-	ids := make(map[string]bool, len(items))
-	for _, item := range items {
-		ids[item.VideoID] = true
+	ids := make(map[string]bool, len(videoIDs))
+	for _, id := range videoIDs {
+		ids[id] = true
 	}
 	return ids, nil
 }
 
-func (l *Library) GetUserPlaylistsProps(ctx context.Context, userID string) ([]types.PlaylistProps, error) {
-	playlists, err := l.DB.GetUserPlaylists(ctx, userID)
-	if err != nil {
-		return nil, fmt.Errorf("get user playlists: %w", err)
-	}
-	result := make([]types.PlaylistProps, 0, len(playlists))
-	for _, playlist := range playlists {
-		items, err := l.DB.GetPlaylistItems(ctx, playlist.ID, database.PlaylistItem.OrderByPosition(), database.PlaylistItem.WithVideo())
-		if err != nil {
-			// A failed progress lookup should not prevent opening the player.
-			count, _ := l.DB.GetPlaylistItemCount(ctx, playlist.ID)
-			thumbnail, _ := l.DB.GetPlaylistFirstVideoID(ctx, playlist.ID)
-			result = append(result, types.PlaylistModelToProps(playlist, int(count), 0, thumbnail))
-			continue
-		}
-		views, _ := l.playlistViews(ctx, userID, items)
-		result = append(result, playlistProps(playlist, items, views))
-	}
-	return result, nil
-}
-
-func (l *Library) GetPlaylistPageProps(ctx context.Context, userID, playlistID string) (*PlaylistPageProps, error) {
-	playlist, err := l.DB.GetPlaylistByID(ctx, playlistID)
-	if err != nil {
-		return nil, fmt.Errorf("get playlist: %w", err)
-	}
-	if playlist.UserID != userID {
-		return nil, errors.New("playlist not found")
-	}
-	items, err := l.DB.GetPlaylistItems(ctx, playlistID, database.PlaylistItem.OrderByPosition(),
-		database.PlaylistItem.WithVideo(), database.PlaylistItem.WithChannel())
+func (l *Library) GetPlaylistPageProps(ctx context.Context, playlist *models.Playlist) (*PlaylistPageProps, error) {
+	items, err := l.DB.GetPlaylistItems(ctx, playlist.ID)
 	if err != nil {
 		return nil, fmt.Errorf("get playlist items: %w", err)
 	}
-	views, err := l.playlistViews(ctx, userID, items)
+	playlist.Items = items
+	views, err := l.playlistViews(ctx, playlist)
 	if err != nil {
 		return nil, err
 	}
 	return &PlaylistPageProps{
-		Playlist: playlistProps(playlist, items, views),
-		Videos:   playlistVideos(items, views, false),
+		Playlist: playlistProps(playlist, views),
+		Videos:   playlistVideos(playlist.Items, views, false),
 	}, nil
 }
 
-func (l *Library) playlistViews(ctx context.Context, userID string, items []*models.PlaylistItem) (map[string]*models.View, error) {
-	if len(items) == 0 {
+func (l *Library) playlistViews(ctx context.Context, playlist *models.Playlist) (map[string]*models.View, error) {
+	if len(playlist.Items) == 0 {
 		return nil, nil
 	}
-	ids := make([]string, len(items))
-	for i, item := range items {
+	ids := make([]string, len(playlist.Items))
+	for i, item := range playlist.Items {
 		ids[i] = item.VideoID
 	}
-	views, err := l.GetUserViews(ctx, userID, ids...)
-	if database.IsErrNotFound(err) {
-		return nil, nil
-	}
-	return views, err
+	return l.GetUserViews(ctx, playlist.UserID, ids...)
 }
 
 // Count and progress include hidden items. Only known durations contribute
 // to the watch time, and each item's contribution is capped at its duration.
-func playlistProps(playlist *models.Playlist, items []*models.PlaylistItem, views map[string]*models.View) types.PlaylistProps {
+func playlistProps(playlist *models.Playlist, views map[string]*models.View) models.PlaylistSummary {
+	items := playlist.Items
 	var thumbnail string
 	if len(items) > 0 {
 		thumbnail = items[0].VideoID
 	}
 	var watched, total int64
 	for _, item := range items {
-		if item.R == nil || item.R.Video == nil || item.R.Video.Duration <= 0 {
+		if item.Video == nil || item.Video.Duration <= 0 {
 			continue
 		}
-		duration := item.R.Video.Duration
+		duration := item.Video.Duration
 		total += duration
 		if view := views[item.VideoID]; view != nil {
 			watched += min(max(view.Progress, 0), duration)
@@ -152,16 +119,20 @@ func playlistProps(playlist *models.Playlist, items []*models.PlaylistItem, view
 	if total > 0 {
 		progress = int(watched * 100 / total)
 	}
-	return types.PlaylistModelToProps(playlist, len(items), progress, thumbnail)
+	return models.PlaylistSummary{
+		ID: playlist.ID, Name: playlist.Name, Description: playlist.Description, Slug: playlist.Slug,
+		VideoCount: len(items), Progress: progress, ThumbnailVideoID: thumbnail,
+		YouTubePlaylistID: playlist.YoutubePlaylistID.String, UpdatedAt: playlist.UpdatedAt,
+	}
 }
 
-func playlistVideos(items []*models.PlaylistItem, views map[string]*models.View, watchLater bool) []types.VideoProps {
+func playlistVideos(items []models.PlaylistItem, views map[string]*models.View, watchLater bool) []types.VideoProps {
 	var videos []types.VideoProps
 	for _, item := range items {
-		if item.R == nil || item.R.Video == nil {
+		if item.Video == nil {
 			continue
 		}
-		video := videoProps(item.R.Video)
+		video := videoProps(item.Video)
 		video.InWatchLater = watchLater
 		if view := views[item.VideoID]; view != nil {
 			video.Progress = int(view.Progress)
@@ -172,20 +143,6 @@ func playlistVideos(items []*models.PlaylistItem, views map[string]*models.View,
 		}
 	}
 	return videos
-}
-
-func (l *Library) GetVideoPlaylistMembership(ctx context.Context, userID, videoID string) (map[string]bool, error) {
-	playlists, err := l.DB.GetUserPlaylists(ctx, userID)
-	if err != nil {
-		return nil, fmt.Errorf("get user playlists: %w", err)
-	}
-	result := make(map[string]bool, len(playlists))
-	for _, playlist := range playlists {
-		if present, err := l.DB.IsVideoInPlaylist(ctx, playlist.ID, videoID); err == nil && present {
-			result[playlist.ID] = true
-		}
-	}
-	return result, nil
 }
 
 func (l *Library) CreateUserPlaylist(ctx context.Context, userID, name, description string) (*models.Playlist, error) {
@@ -222,53 +179,15 @@ func (l *Library) createPlaylist(ctx context.Context, userID, name, description 
 	return playlist, nil
 }
 
-func (l *Library) editablePlaylist(ctx context.Context, userID, playlistID string) (*models.Playlist, error) {
-	playlist, err := l.DB.GetPlaylistByID(ctx, playlistID)
-	if err != nil {
-		return nil, fmt.Errorf("get playlist: %w", err)
-	}
-	if playlist.UserID != userID || playlist.System {
-		return nil, errors.New("cannot modify this playlist")
-	}
-	return playlist, nil
-}
+var ErrPlaylistDestinationMissing = errors.New("playlist destination no longer exists")
 
-func (l *Library) UpdateUserPlaylist(ctx context.Context, userID, playlistID, name, description string) error {
-	playlist, err := l.editablePlaylist(ctx, userID, playlistID)
-	if err != nil {
-		return err
-	}
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return errors.New("playlist name is required")
-	}
-	playlist.Name = name
-	playlist.Description = strings.TrimSpace(description)
-	playlist.UpdatedAt = time.Now()
-	return l.DB.UpdatePlaylist(ctx, playlist)
-}
-
-func (l *Library) DeleteUserPlaylist(ctx context.Context, userID, playlistID string) error {
-	if _, err := l.editablePlaylist(ctx, userID, playlistID); err != nil {
-		return err
-	}
-	return l.DB.DeletePlaylist(ctx, playlistID)
-}
-
-func (l *Library) MovePlaylistItem(ctx context.Context, userID, playlistID, videoID, direction string) error {
-	if _, err := l.editablePlaylist(ctx, userID, playlistID); err != nil {
-		return err
-	}
-	return l.DB.SwapPlaylistItemPositions(ctx, playlistID, videoID, direction)
-}
-
-func (l *Library) ImportYouTubePlaylist(ctx context.Context, userID, youtubePlaylistID string) (string, error) {
+func (l *Library) ImportYouTubePlaylist(ctx context.Context, userID, youtubePlaylistID string) (*models.Playlist, error) {
 	if l.YouTube == nil {
-		return "", errors.New("youtube client is unavailable")
+		return nil, errors.New("youtube client is unavailable")
 	}
 	title, description, err := l.YouTube.GetPlaylistMetadataContext(ctx, youtubePlaylistID)
 	if err != nil {
-		return "", fmt.Errorf("fetch YouTube playlist metadata: %w", err)
+		return nil, fmt.Errorf("fetch YouTube playlist metadata: %w", err)
 	}
 	runes := []rune(strings.TrimSpace(description))
 	description = strings.Map(func(r rune) rune {
@@ -279,39 +198,38 @@ func (l *Library) ImportYouTubePlaylist(ctx context.Context, userID, youtubePlay
 	}, string(runes[:min(500, len(runes))]))
 	playlist, err := l.CreateImportedPlaylist(ctx, userID, title, description, youtubePlaylistID)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	_, err = l.importPlaylistItems(ctx, playlist, nil)
-	if err != nil {
-		return playlist.ID, fmt.Errorf("playlist import was incomplete: %w", err)
+	if errors.Is(err, ErrPlaylistDestinationMissing) {
+		return nil, err
 	}
-	return playlist.ID, nil
+	if err != nil {
+		return playlist, fmt.Errorf("playlist import was incomplete: %w", err)
+	}
+	return playlist, nil
 }
 
-func (l *Library) SyncYouTubePlaylist(ctx context.Context, userID, playlistID string) (int, error) {
-	playlist, err := l.editablePlaylist(ctx, userID, playlistID)
-	if err != nil {
-		return 0, err
-	}
+func (l *Library) SyncYouTubePlaylist(ctx context.Context, playlist *models.Playlist) (int, error) {
 	if !playlist.YoutubePlaylistID.Valid || playlist.YoutubePlaylistID.String == "" {
 		return 0, errors.New("playlist is not imported from YouTube")
 	}
-	items, err := l.DB.GetPlaylistItems(ctx, playlistID)
+	existing, err := l.DB.GetPlaylistVideoIDs(ctx, playlist.ID)
 	if err != nil {
 		return 0, fmt.Errorf("get existing playlist items: %w", err)
 	}
 	// Empty playlists can retry a failed initial import immediately.
-	if len(items) > 0 && time.Since(playlist.UpdatedAt) < time.Hour {
+	if len(existing) > 0 && time.Since(playlist.UpdatedAt) < time.Hour {
 		return 0, ErrSyncTooSoon
 	}
-	added, err := l.importPlaylistItems(ctx, playlist, items)
+	added, err := l.importPlaylistItems(ctx, playlist, existing)
 	if err != nil {
 		return added, fmt.Errorf("playlist synchronization was incomplete: %w", err)
 	}
 	return added, nil
 }
 
-func (l *Library) importPlaylistItems(ctx context.Context, playlist *models.Playlist, existing []*models.PlaylistItem) (int, error) {
+func (l *Library) importPlaylistItems(ctx context.Context, playlist *models.Playlist, existing []string) (int, error) {
 	if l.YouTube == nil {
 		return 0, errors.New("youtube client is unavailable")
 	}
@@ -320,8 +238,8 @@ func (l *Library) importPlaylistItems(ctx context.Context, playlist *models.Play
 		return 0, fmt.Errorf("fetch YouTube playlist videos: %w", err)
 	}
 	seen := make(map[string]bool, len(existing)+len(ids))
-	for _, item := range existing {
-		seen[item.VideoID] = true
+	for _, id := range existing {
+		seen[id] = true
 	}
 	// Each worker owns its remote index. Never hold the playlist lock during a fetch.
 	cached := make([]string, len(ids))
@@ -342,6 +260,10 @@ func (l *Library) importPlaylistItems(ctx context.Context, playlist *models.Play
 	}
 	cacheErr := group.Wait()
 	cached = slices.DeleteFunc(cached, func(id string) bool { return id == "" })
-	added, err := l.DB.AppendImportedPlaylistItems(ctx, playlist.ID, cached, cacheErr == nil)
+	added, err := l.DB.AppendImportedPlaylistItems(ctx, playlist, cached, cacheErr == nil)
+	// Only the destination write can establish that the local playlist disappeared.
+	if database.IsErrNotFound(err) {
+		return 0, fmt.Errorf("%w: %w", ErrPlaylistDestinationMissing, err)
+	}
 	return added, errors.Join(cacheErr, err)
 }

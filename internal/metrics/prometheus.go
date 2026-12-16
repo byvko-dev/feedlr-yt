@@ -43,167 +43,73 @@ func New() *Recorder {
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 		collectors.NewGoCollector(),
 	)
+
+	const namespace = "feedlr"
 	factory := promauto.With(r.registry)
-	r.httpRequestsTotal = factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "feedlr",
-			Subsystem: "http",
-			Name:      "requests_total",
-			Help:      "Total number of HTTP requests served by route.",
-		},
-		[]string{"method", "route", "status_class"},
-	)
+	counterVec := func(subsystem, name, help string, labels ...string) *prometheus.CounterVec {
+		return factory.NewCounterVec(prometheus.CounterOpts{
+			Namespace: namespace,
+			Subsystem: subsystem,
+			Name:      name,
+			Help:      help,
+		}, labels)
+	}
 
-	r.usersTotal = factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "feedlr",
-			Subsystem: "users",
-			Name:      "events_total",
-			Help:      "Total number of user lifecycle/auth events.",
-		},
-		[]string{"event", "outcome"},
-	)
+	r.httpRequestsTotal = counterVec("http", "requests_total",
+		"Total number of HTTP requests served by route.", "method", "route", "status_class")
+	r.usersTotal = counterVec("users", "events_total",
+		"Total number of user lifecycle/auth events.", "event", "outcome")
+	r.userActionsTotal = counterVec("user_actions", "total",
+		"Total number of user-triggered actions.", "action", "outcome")
 
-	r.userActionsTotal = factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "feedlr",
-			Subsystem: "user_actions",
-			Name:      "total",
-			Help:      "Total number of user-triggered actions.",
-		},
-		[]string{"action", "outcome"},
-	)
+	r.youtubeAPICallsTotal = counterVec("youtube_api", "calls_total",
+		"Total number of YouTube API calls.", "client", "operation", "outcome")
+	r.youtubeOAuthCallsTotal = counterVec("youtube_oauth", "calls_total",
+		"Total number of YouTube OAuth client calls.", "operation", "outcome")
+	r.youtubeTVCallsTotal = counterVec("youtube_tv", "calls_total",
+		"Total number of YouTube TV lounge client calls.", "operation", "outcome")
+	r.podcastAPICallsTotal = counterVec("podcast_api", "calls_total",
+		"Total number of podcast API calls.", "client", "operation", "outcome")
 
-	r.youtubeAPICallsTotal = factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "feedlr",
-			Subsystem: "youtube_api",
-			Name:      "calls_total",
-			Help:      "Total number of YouTube API calls.",
-		},
-		[]string{"client", "operation", "outcome"},
-	)
+	r.videoRefreshTotal = counterVec("video_refresh", "operations_total",
+		"Total number of video refresh/cache operations.", "operation", "outcome")
+	r.videoRefreshItemsTotal = counterVec("video_refresh", "items_total",
+		"Total number of videos processed by refresh/cache operations.", "operation")
+	r.backgroundTasksTotal = counterVec("background_tasks", "total",
+		"Total number of background task executions.", "task", "outcome")
+	r.tvSyncEventsTotal = counterVec("youtube_tv_sync", "events_total",
+		"Total number of YouTube TV sync events.", "event", "outcome")
 
-	r.youtubeOAuthCallsTotal = factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "feedlr",
-			Subsystem: "youtube_oauth",
-			Name:      "calls_total",
-			Help:      "Total number of YouTube OAuth client calls.",
-		},
-		[]string{"operation", "outcome"},
-	)
+	r.proxyEventsTotal = counterVec("proxy", "events_total",
+		"Total number of proxy configuration and routing events.", "scope", "event", "outcome")
+	r.proxyErrorsTotal = counterVec("proxy", "errors_total",
+		"Total number of proxy-related request errors.", "scope", "stage", "kind")
 
-	r.youtubeTVCallsTotal = factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "feedlr",
-			Subsystem: "youtube_tv",
-			Name:      "calls_total",
-			Help:      "Total number of YouTube TV lounge client calls.",
-		},
-		[]string{"operation", "outcome"},
-	)
-
-	r.podcastAPICallsTotal = factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "feedlr",
-			Subsystem: "podcast_api",
-			Name:      "calls_total",
-			Help:      "Total number of podcast API calls.",
-		},
-		[]string{"client", "operation", "outcome"},
-	)
-	r.videoRefreshTotal = factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "feedlr",
-			Subsystem: "video_refresh",
-			Name:      "operations_total",
-			Help:      "Total number of video refresh/cache operations.",
-		},
-		[]string{"operation", "outcome"},
-	)
-
-	r.videoRefreshItemsTotal = factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "feedlr",
-			Subsystem: "video_refresh",
-			Name:      "items_total",
-			Help:      "Total number of videos processed by refresh/cache operations.",
-		},
-		[]string{"operation"},
-	)
-
-	r.backgroundTasksTotal = factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "feedlr",
-			Subsystem: "background_tasks",
-			Name:      "total",
-			Help:      "Total number of background task executions.",
-		},
-		[]string{"task", "outcome"},
-	)
-
-	r.tvSyncEventsTotal = factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "feedlr",
-			Subsystem: "youtube_tv_sync",
-			Name:      "events_total",
-			Help:      "Total number of YouTube TV sync events.",
-		},
-		[]string{"event", "outcome"},
-	)
-
-	r.proxyEventsTotal = factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "feedlr",
-			Subsystem: "proxy",
-			Name:      "events_total",
-			Help:      "Total number of proxy configuration and routing events.",
-		},
-		[]string{"scope", "event", "outcome"},
-	)
-
-	r.proxyErrorsTotal = factory.NewCounterVec(
-		prometheus.CounterOpts{
-			Namespace: "feedlr",
-			Subsystem: "proxy",
-			Name:      "errors_total",
-			Help:      "Total number of proxy-related request errors.",
-		},
-		[]string{"scope", "stage", "kind"},
-	)
-	r.podcastSegmentAnalysesTotal = factory.NewCounterVec(prometheus.CounterOpts{
-		Namespace: "feedlr", Subsystem: "podcast_segment_analysis", Name: "total",
-		Help: "Total transcript segment analyses.",
-	}, []string{"outcome"})
+	r.podcastSegmentAnalysesTotal = counterVec("podcast_segment_analysis", "total",
+		"Total transcript segment analyses.", "outcome")
 	r.podcastSegmentAnalysisDuration = factory.NewHistogram(prometheus.HistogramOpts{
-		Namespace: "feedlr", Subsystem: "podcast_segment_analysis", Name: "duration_seconds",
+		Namespace: namespace, Subsystem: "podcast_segment_analysis", Name: "duration_seconds",
 		Help: "Transcript segment analysis duration.",
 	})
-	r.podcastSegmentSegmentsTotal = factory.NewCounterVec(prometheus.CounterOpts{
-		Namespace: "feedlr", Subsystem: "podcast_segment_analysis", Name: "segments_total",
-		Help: "Persisted transcript segments.",
-	}, []string{"category"})
+	r.podcastSegmentSegmentsTotal = counterVec("podcast_segment_analysis", "segments_total",
+		"Persisted transcript segments.", "category")
 
-	r.playbackEvents = factory.NewCounterVec(prometheus.CounterOpts{
-		Namespace: "feedlr", Subsystem: "playback", Name: "events_total",
-		Help: "Playback resolution, health, media and browser outcomes by reason.",
-	}, []string{"event", "reason"})
+	r.playbackEvents = counterVec("playback", "events_total",
+		"Playback resolution, health, media and browser outcomes by reason.", "event", "reason")
 	r.playbackStartup = factory.NewHistogram(prometheus.HistogramOpts{
-		Namespace: "feedlr", Subsystem: "playback", Name: "startup_seconds",
+		Namespace: namespace, Subsystem: "playback", Name: "startup_seconds",
 		Help:    "Browser native playback time to first frame.",
 		Buckets: []float64{0.5, 1, 2, 4, 8, 10, 15, 30},
 	})
 
 	r.podcastProcessingStageDuration = factory.NewHistogramVec(prometheus.HistogramOpts{
-		Namespace: "feedlr", Subsystem: "podcast_processing", Name: "stage_duration_seconds",
+		Namespace: namespace, Subsystem: "podcast_processing", Name: "stage_duration_seconds",
 		Help:    "Podcast preparation and scanning stage duration.",
 		Buckets: []float64{1, 5, 10, 20, 30, 60, 120, 300, 600, 1800},
 	}, []string{"stage", "outcome"})
-	r.podcastProviderCost = factory.NewCounterVec(prometheus.CounterOpts{
-		Namespace: "feedlr", Subsystem: "podcast_processing", Name: "provider_cost_usd_total",
-		Help: "Provider reported cost of successful podcast requests in USD; reconcile retries with provider billing.",
-	}, []string{"operation"})
+	r.podcastProviderCost = counterVec("podcast_processing", "provider_cost_usd_total",
+		"Provider reported cost of successful podcast requests in USD; reconcile retries with provider billing.",
+		"operation")
 	return r
 }
 

@@ -7,18 +7,20 @@ import (
 
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/types"
+	"go.laravel.com"
 )
 
 func (l *Library) GetUserSubscribedChannels(ctx context.Context, userID string) ([]types.ChannelProps, error) {
-	subscriptions, err := l.DB.UserSubscriptions(ctx, userID,
-		database.Subscription{}.WithChannel(), database.Subscription{}.WithChannelPodcastShow())
+	subscriptions, err := l.DB.UserSubscriptions(ctx, userID, "channel.podcast_show")
 	if err != nil {
 		return nil, fmt.Errorf("get subscriptions: %w", err)
 	}
 	var channels []types.ChannelProps
 	for _, sub := range subscriptions {
-		if sub.R != nil && sub.R.Channel != nil {
-			channels = append(channels, types.SubscriptionChannelModelToProps(sub))
+		if sub.Channel != nil {
+			channel := types.ChannelModelToProps(sub.Channel)
+			channel.VideoFilter = types.VideoFilter(sub.VideoFilter)
+			channels = append(channels, channel)
 		}
 	}
 	return channels, nil
@@ -35,37 +37,21 @@ func (l *Library) SubscriptionExists(ctx context.Context, userID, channelID stri
 	return true, nil
 }
 
-func (l *Library) NewSubscription(ctx context.Context, userID, channelID string) (*types.ChannelProps, error) {
+func (l *Library) NewSubscription(ctx context.Context, userID, channelID string) error {
 	channel, _, err := l.getChannel(ctx, channelID)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if _, err := l.DB.NewSubscription(ctx, userID, channel.ID); err != nil {
-		return nil, fmt.Errorf("create subscription: %w", err)
+		return fmt.Errorf("create subscription: %w", err)
 	}
-	props := types.ChannelModelToProps(channel)
-	if !props.IsPodcast && time.Since(channel.FeedUpdatedAt) >= time.Hour {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	if channel.PodcastShow == nil && time.Since(channel.FeedUpdatedAt) >= time.Hour {
+		laravel.Background(ctx, func(ctx context.Context) error {
+			ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			defer cancel()
-			_, _ = l.CacheChannelVideos(ctx, 3, channelID)
-		}()
-	}
-	return &props, nil
-}
-
-func (l *Library) DeleteSubscription(ctx context.Context, userID, channelID string) error {
-	return l.DB.DeleteSubscription(ctx, userID, channelID)
-}
-
-func (l *Library) UpdateSubscriptionFilter(ctx context.Context, userID, channelID string, filter types.VideoFilter) error {
-	sub, err := l.DB.FindSubscription(ctx, userID, channelID)
-	if err != nil {
-		return fmt.Errorf("find subscription: %w", err)
-	}
-	sub.VideoFilter = string(filter)
-	if err := l.DB.UpdateSubscription(ctx, sub); err != nil {
-		return fmt.Errorf("update subscription: %w", err)
+			_, err := l.CacheChannelVideos(ctx, 3, channelID)
+			return err
+		})
 	}
 	return nil
 }

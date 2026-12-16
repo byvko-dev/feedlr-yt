@@ -64,7 +64,7 @@ func TestPodcastInterruptedRefreshRetriesBeforePublishingValidators(t *testing.T
 	}
 
 	l.DB = interruptedPodcastRefresh{db}
-	if _, err := l.NewPodcastSubscription(ctx, "listener", feed.URL); !errors.Is(err, context.Canceled) {
+	if err := l.NewPodcastSubscription(ctx, "listener", feed.URL); !errors.Is(err, context.Canceled) {
 		t.Fatalf("interrupt initial import: %v", err)
 	}
 	if !checkpoint().IsZero() {
@@ -77,7 +77,7 @@ func TestPodcastInterruptedRefreshRetriesBeforePublishingValidators(t *testing.T
 		t.Errorf("incomplete subscription was published: %v", err)
 	}
 	l.DB = db
-	if _, err := l.NewPodcastSubscription(ctx, "listener", feed.URL); err != nil {
+	if err := l.NewPodcastSubscription(ctx, "listener", feed.URL); err != nil {
 		t.Fatal(err)
 	}
 	previous := checkpoint()
@@ -118,7 +118,7 @@ func TestCacheChannelVideosInterruptedRefreshRetriesFirstImport(t *testing.T) {
 	l := podcastLogicFixture(t)
 	db, ctx := l.DB, t.Context()
 	is.NoErr(db.UpsertChannel(ctx, &models.Channel{ID: cacheTestChannelID}))
-	_, err := db.CreateConfiguration(ctx, "youtube-oauth-store", []byte(`{"token":{"Refresh":"refresh"}}`))
+	err := db.UpsertConfiguration(ctx, models.AppConfiguration{ID: "youtube-oauth-store", Version: 1, Data: []byte(`{"token":{"Refresh":"refresh"}}`)})
 	is.NoErr(err)
 	httpClient := &http.Client{Transport: podcastChunkCacheTransport(func(r *http.Request) (*http.Response, error) {
 		var body string

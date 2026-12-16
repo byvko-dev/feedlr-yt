@@ -2,7 +2,6 @@ package database
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"time"
@@ -57,19 +56,18 @@ func (c *postgresClient) GetPodcastTranscriptContent(ctx context.Context, videoI
 		First[PodcastTranscriptContent](c.context(ctx))
 }
 
+func podcastJSON(data []byte) []byte {
+	if len(data) == 0 {
+		return []byte("{}")
+	}
+	return data
+}
+
 func (c *postgresClient) SavePodcastTranscriptContent(ctx context.Context, v PodcastTranscriptContent) error {
-	usage := v.UsageJSON
-	if len(usage) == 0 {
-		usage = []byte("{}")
-	}
-	inputs := v.InputJSON
-	if len(inputs) == 0 {
-		inputs = []byte("{}")
-	}
 	_, err := db.Table("podcast_transcript_contents").Upsert(c.context(ctx), []db.Values{{
 		"video_id": v.VideoID, "source_key": v.SourceKey, "source": v.Source, "source_url": v.SourceURL,
 		"content_hash": v.ContentHash, "model": v.Model, "duration_ms": v.DurationMS, "cues_json": v.CuesJSON,
-		"usage_json": usage, "input_json": inputs, "updated_at_ms": time.Now().UnixMilli(),
+		"usage_json": podcastJSON(v.UsageJSON), "input_json": podcastJSON(v.InputJSON), "updated_at_ms": time.Now().UnixMilli(),
 	}}, []string{"video_id", "source_key"}, nil)
 	return err
 }
@@ -80,26 +78,23 @@ func (c *postgresClient) GetPodcastSourceValidation(ctx context.Context, videoID
 }
 
 func (c *postgresClient) SavePodcastSourceValidation(ctx context.Context, v PodcastSourceValidation) error {
-	inputs := v.InputJSON
-	if len(inputs) == 0 {
-		inputs = []byte("{}")
-	}
-	_, err := c.db.ExecContext(ctx, `INSERT INTO podcast_source_validations(video_id, metadata_key, fingerprint, input_json, validated_at)
-		VALUES ($1, $2, $3, $4, $5)
+	_, err := db.Exec(c.context(ctx), `INSERT INTO podcast_source_validations(video_id, metadata_key, fingerprint, input_json, validated_at)
+		VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(video_id, metadata_key) DO UPDATE SET
 		 fingerprint = excluded.fingerprint, input_json = excluded.input_json, validated_at = excluded.validated_at
 		WHERE excluded.validated_at >= podcast_source_validations.validated_at`,
-		v.VideoID, v.MetadataKey, v.Fingerprint, inputs, v.ValidatedAt.UTC())
+		v.VideoID, v.MetadataKey, v.Fingerprint, podcastJSON(v.InputJSON), v.ValidatedAt.UTC())
 	return err
 }
 
+func setPodcastSegmentAnalysisInputs(ctx context.Context, id string, inputs []byte) (int64, error) {
+	return db.Table("podcast_segment_analyses").WhereEq("id", id).Update(ctx, db.Values{"input_json": podcastJSON(inputs)})
+}
+
 func (c *postgresClient) SetPodcastSegmentAnalysisInputs(ctx context.Context, id string, inputs []byte) error {
-	if len(inputs) == 0 {
-		inputs = []byte("{}")
-	}
-	changed, err := db.Table("podcast_segment_analyses").WhereEq("id", id).Update(c.context(ctx), db.Values{"input_json": inputs})
+	changed, err := setPodcastSegmentAnalysisInputs(c.context(ctx), id, inputs)
 	if err == nil && changed == 0 {
-		return sql.ErrNoRows
+		return &db.NotFoundError{Table: "podcast_segment_analyses"}
 	}
 	return err
 }
@@ -108,56 +103,32 @@ func (c *postgresClient) SetPodcastSegmentAnalysisInputs(ctx context.Context, id
 // caller still owns the live job linked to that analysis. Immutable per-core
 // caches use SetPodcastSegmentAnalysisInputs instead.
 func (c *postgresClient) SetPodcastProcessingAnalysisInputs(ctx context.Context, jobID, token, analysisID string, inputs []byte) (bool, error) {
-	if len(inputs) == 0 {
-		inputs = []byte("{}")
-	}
-	tx, err := c.db.BeginTx(ctx, nil)
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback()
-	if owned, err := fencePodcastProcessingAnalysis(ctx, tx, jobID, token, analysisID); err != nil || !owned {
-		return false, err
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE podcast_segment_analyses SET input_json = $1 WHERE id = $2`, inputs, analysisID); err != nil {
-		return false, err
-	}
-	if owned, err := fencePodcastProcessingAnalysis(ctx, tx, jobID, token, analysisID); err != nil || !owned {
-		return false, err
-	}
-	err = tx.Commit()
-	return err == nil, err
+	return c.withPodcastProcessingAnalysis(ctx, jobID, token, analysisID, func(ctx context.Context) error {
+		_, err := setPodcastSegmentAnalysisInputs(ctx, analysisID, inputs)
+		return err
+	})
 }
 
 func (c *postgresClient) GetPodcastSegmentAnalysisInputs(ctx context.Context, id string) ([]byte, error) {
 	return db.Table("podcast_segment_analyses").WhereEq("id", id).Value[[]byte](c.context(ctx), "input_json")
 }
 
-const podcastProcessingJobColumns = `id, video_id, source_key, model, prompt_version, status, phase, error, transcript_hash, analysis_id, duration_ms, token`
-
-func scanPodcastProcessingJob(row *sql.Row) (PodcastProcessingJob, error) {
-	var v PodcastProcessingJob
-	err := row.Scan(&v.ID, &v.VideoID, &v.SourceKey, &v.Model, &v.PromptVersion, &v.Status, &v.Phase,
-		&v.Error, &v.TranscriptHash, &v.AnalysisID, &v.DurationMS, &v.Token)
-	return v, err
-}
-
 func (c *postgresClient) EnqueuePodcastProcessingJob(ctx context.Context, videoID, sourceKey, model, prompt string) (PodcastProcessingJob, error) {
 	now := time.Now().UnixMilli()
 	// Only this explicit enqueue operation retries terminal failures. Concurrent
 	// callers retain the same job, including an active worker's token and lease.
-	return scanPodcastProcessingJob(c.db.QueryRowContext(ctx, `INSERT INTO podcast_processing_jobs
+	return db.SelectOne[PodcastProcessingJob](c.context(ctx), `INSERT INTO podcast_processing_jobs AS job
 		(id, video_id, source_key, model, prompt_version, status, phase, error, transcript_hash, analysis_id, duration_ms, token, lease_until_ms, created_at_ms, updated_at_ms)
-		VALUES ($1, $2, $3, $4, $5, 'pending', 'queued', '', '', '', 0, '', 0, $6, $7)
+		VALUES (?, ?, ?, ?, ?, 'pending', 'queued', '', '', '', 0, '', 0, ?, ?)
 		ON CONFLICT(video_id, source_key, model, prompt_version) DO UPDATE SET
-		 status = CASE WHEN podcast_processing_jobs.status IN ('failed', 'unavailable') THEN 'pending' ELSE podcast_processing_jobs.status END,
-		 phase = CASE WHEN podcast_processing_jobs.status IN ('failed', 'unavailable') THEN 'queued' ELSE podcast_processing_jobs.phase END,
-		 error = CASE WHEN podcast_processing_jobs.status IN ('failed', 'unavailable') THEN '' ELSE podcast_processing_jobs.error END,
-		 analysis_id = CASE WHEN podcast_processing_jobs.status IN ('failed', 'unavailable') THEN '' ELSE podcast_processing_jobs.analysis_id END,
-		 token = CASE WHEN podcast_processing_jobs.status IN ('failed', 'unavailable') THEN '' ELSE podcast_processing_jobs.token END,
-		 lease_until_ms = CASE WHEN podcast_processing_jobs.status IN ('failed', 'unavailable') THEN 0 ELSE podcast_processing_jobs.lease_until_ms END,
-		 updated_at_ms = CASE WHEN podcast_processing_jobs.status IN ('failed', 'unavailable') THEN excluded.updated_at_ms ELSE podcast_processing_jobs.updated_at_ms END
-		RETURNING `+podcastProcessingJobColumns, ensureID(""), videoID, sourceKey, model, prompt, now, now))
+		 status = CASE WHEN job.status IN ('failed', 'unavailable') THEN excluded.status ELSE job.status END,
+		 phase = CASE WHEN job.status IN ('failed', 'unavailable') THEN excluded.phase ELSE job.phase END,
+		 error = CASE WHEN job.status IN ('failed', 'unavailable') THEN excluded.error ELSE job.error END,
+		 analysis_id = CASE WHEN job.status IN ('failed', 'unavailable') THEN excluded.analysis_id ELSE job.analysis_id END,
+		 token = CASE WHEN job.status IN ('failed', 'unavailable') THEN excluded.token ELSE job.token END,
+		 lease_until_ms = CASE WHEN job.status IN ('failed', 'unavailable') THEN excluded.lease_until_ms ELSE job.lease_until_ms END,
+		 updated_at_ms = CASE WHEN job.status IN ('failed', 'unavailable') THEN excluded.updated_at_ms ELSE job.updated_at_ms END
+		RETURNING *`, ensureID(""), videoID, sourceKey, model, prompt, now, now)
 }
 
 func (c *postgresClient) GetPodcastProcessingJob(ctx context.Context, videoID, sourceKey, model, prompt string) (PodcastProcessingJob, error) {
@@ -181,32 +152,23 @@ func (c *postgresClient) ClaimPodcastProcessingJob(ctx context.Context, token st
 	// Claims serialize on an advisory lock, so replicas cannot exceed the two-job
 	// limit. The candidate conditions are repeated on the locked row, because a
 	// concurrent renewal may have extended its lease after the subquery ran.
-	tx, err := c.db.BeginTx(ctx, nil)
-	if err != nil {
-		return PodcastProcessingJob{}, false, err
-	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('podcast_processing_jobs', 0))`); err != nil {
-		return PodcastProcessingJob{}, false, err
-	}
-	v, err := scanPodcastProcessingJob(tx.QueryRowContext(ctx, `UPDATE podcast_processing_jobs
-		SET status = 'running', token = $1, lease_until_ms = $2, updated_at_ms = $3
-		WHERE id = (SELECT id FROM podcast_processing_jobs
-		 WHERE status = 'pending' OR (status = 'running' AND lease_until_ms <= $4)
-		 ORDER BY created_at_ms, id LIMIT 1 FOR UPDATE SKIP LOCKED)
-		AND (status = 'pending' OR (status = 'running' AND lease_until_ms <= $4))
-		AND (SELECT COUNT(*) FROM podcast_processing_jobs WHERE status = 'running' AND lease_until_ms > $5) < 2
-		RETURNING `+podcastProcessingJobColumns, token, until, now, now, now))
-	if errors.Is(err, sql.ErrNoRows) {
+	job, err := db.TransactionValue(c.context(ctx), func(ctx context.Context) (PodcastProcessingJob, error) {
+		if _, err := db.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('podcast_processing_jobs', 0))`); err != nil {
+			return PodcastProcessingJob{}, err
+		}
+		return db.SelectOne[PodcastProcessingJob](ctx, `UPDATE podcast_processing_jobs
+			SET status = 'running', token = ?, lease_until_ms = ?, updated_at_ms = ?
+			WHERE id = (SELECT id FROM podcast_processing_jobs
+			 WHERE status = 'pending' OR (status = 'running' AND lease_until_ms <= ?)
+			 ORDER BY created_at_ms, id LIMIT 1 FOR UPDATE SKIP LOCKED)
+			AND (status = 'pending' OR (status = 'running' AND lease_until_ms <= ?))
+			AND (SELECT COUNT(*) FROM podcast_processing_jobs WHERE status = 'running' AND lease_until_ms > ?) < 2
+			RETURNING *`, token, until, now, now, now, now)
+	})
+	if db.IsNotFound(err) {
 		return PodcastProcessingJob{}, false, nil
 	}
-	if err != nil {
-		return PodcastProcessingJob{}, false, err
-	}
-	if err := tx.Commit(); err != nil {
-		return PodcastProcessingJob{}, false, err
-	}
-	return v, true, nil
+	return job, err == nil, err
 }
 
 func (c *postgresClient) updateOwnedPodcastJob(ctx context.Context, id, token string, now int64, values db.Values) (bool, error) {
@@ -245,48 +207,47 @@ func (c *postgresClient) CompletePodcastProcessingAnalysis(ctx context.Context, 
 }
 
 func (c *postgresClient) writePodcastProcessingAnalysis(ctx context.Context, jobID, token, analysisID string, segments []PodcastSegment, status string) (bool, error) {
-	tx, err := c.db.BeginTx(ctx, nil)
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback()
-	// The first operation locks the job row before reading any state, which
-	// fences out claims of an expiring lease until commit. Database time is
-	// evaluated after acquiring that lock, and again before commit, so neither
-	// lock contention nor a lengthy replacement bypasses expiry.
-	if owned, err := fencePodcastProcessingAnalysis(ctx, tx, jobID, token, analysisID); err != nil || !owned {
-		return false, err
-	}
-	var videoID string
-	if err := tx.QueryRowContext(ctx, `SELECT video_id FROM podcast_segment_analyses WHERE id = $1`, analysisID).Scan(&videoID); err != nil {
-		return false, err
-	}
-	now := time.Now()
-	var completedAt any
-	if status == PodcastSegmentReady {
-		completedAt = now
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE podcast_segment_analyses
-		SET status = $1, error = NULL, completed_at = $2, updated_at = $3 WHERE id = $4`, status, completedAt, now, analysisID); err != nil {
-		return false, err
-	}
-	if err := replacePodcastSegments(ctx, tx, analysisID, videoID, segments); err != nil {
-		return false, err
-	}
-	if owned, err := fencePodcastProcessingAnalysis(ctx, tx, jobID, token, analysisID); err != nil || !owned {
-		return false, err
-	}
-	err = tx.Commit()
-	return err == nil, err
+	return c.withPodcastProcessingAnalysis(ctx, jobID, token, analysisID, func(ctx context.Context) error {
+		now := time.Now()
+		var completedAt any
+		if status == PodcastSegmentReady {
+			completedAt = now
+		}
+		return replacePodcastSegments(ctx, analysisID, db.Values{
+			"status": status, "error": nil, "completed_at": completedAt, "updated_at": now,
+		}, segments)
+	})
 }
 
-func fencePodcastProcessingAnalysis(ctx context.Context, tx *sql.Tx, jobID, token, analysisID string) (bool, error) {
-	const nowSQL = `(extract(epoch from clock_timestamp()) * 1000)::bigint`
-	return podcastProcessingChanged(tx.ExecContext(ctx, `UPDATE podcast_processing_jobs
-		SET updated_at_ms = `+nowSQL+`
-		WHERE id = $1 AND status = 'running' AND token = $2 AND analysis_id = $3 AND lease_until_ms > `+nowSQL+`
-		AND EXISTS (SELECT 1 FROM podcast_segment_analyses
-		 WHERE id = $4 AND video_id = podcast_processing_jobs.video_id)`, jobID, token, analysisID, analysisID))
+// Lock the linked job before writing and recheck database time before commit.
+// Either failed fence must roll back the entire write, not just report false.
+func (c *postgresClient) withPodcastProcessingAnalysis(ctx context.Context, jobID, token, analysisID string, write func(context.Context) error) (bool, error) {
+	lost := errors.New("podcast analysis ownership lost")
+	fence := func(ctx context.Context) error {
+		now := db.Raw(`(extract(epoch from clock_timestamp()) * 1000)::bigint`)
+		analysis := db.Table("podcast_segment_analyses").WhereEq("id", analysisID).
+			WhereColumn("video_id", "=", "podcast_processing_jobs.video_id")
+		changed, err := db.Table("podcast_processing_jobs").WhereEq("id", jobID).WhereEq("status", PodcastSegmentRunning).
+			WhereEq("token", token).WhereEq("analysis_id", analysisID).WhereGt("lease_until_ms", now).
+			WhereExists(analysis).Update(ctx, db.Values{"updated_at_ms": now})
+		if err == nil && changed == 0 {
+			return lost
+		}
+		return err
+	}
+	err := db.Transaction(c.context(ctx), func(ctx context.Context) error {
+		if err := fence(ctx); err != nil {
+			return err
+		}
+		if err := write(ctx); err != nil {
+			return err
+		}
+		return fence(ctx)
+	})
+	if err == lost {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func (c *postgresClient) FinishPodcastProcessingJob(ctx context.Context, id, token, status, failure string) (bool, error) {
@@ -298,14 +259,6 @@ func (c *postgresClient) FinishPodcastProcessingJob(ctx context.Context, id, tok
 	})
 }
 
-func podcastProcessingChanged(result sql.Result, err error) (bool, error) {
-	if err != nil {
-		return false, err
-	}
-	n, err := result.RowsAffected()
-	return n > 0, err
-}
-
 // AcquirePodcastTranscriptionSlot also renews a slot held by this token. Tokens
 // must be unique per request; callers can renew during a long transcription.
 func (c *postgresClient) AcquirePodcastTranscriptionSlot(ctx context.Context, token string, lease time.Duration) (bool, error) {
@@ -314,25 +267,26 @@ func (c *postgresClient) AcquirePodcastTranscriptionSlot(ctx context.Context, to
 		return false, err
 	}
 	// The four-slot limit holds across replicas because acquisitions serialize.
-	tx, err := c.db.BeginTx(ctx, nil)
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('podcast_transcription_slots', 0))`); err != nil {
-		return false, err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM podcast_transcription_slots WHERE lease_until_ms <= $1`, now); err != nil {
-		return false, err
-	}
-	acquired, err := podcastProcessingChanged(tx.ExecContext(ctx, `INSERT INTO podcast_transcription_slots(token, lease_until_ms)
-		SELECT $1::text, $2::bigint WHERE (SELECT COUNT(*) FROM podcast_transcription_slots WHERE lease_until_ms > $3) < 4
-		 OR EXISTS (SELECT 1 FROM podcast_transcription_slots WHERE token = $4 AND lease_until_ms > $5)
-		ON CONFLICT(token) DO UPDATE SET lease_until_ms = excluded.lease_until_ms`, token, until, now, token, now))
-	if err != nil {
-		return false, err
-	}
-	return acquired, tx.Commit()
+	var acquired bool
+	err = db.Transaction(c.context(ctx), func(ctx context.Context) error {
+		if _, err := db.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('podcast_transcription_slots', 0))`); err != nil {
+			return err
+		}
+		if _, err := db.Table("podcast_transcription_slots").Where("lease_until_ms", "<=", now).Delete(ctx); err != nil {
+			return err
+		}
+		result, err := db.Exec(ctx, `INSERT INTO podcast_transcription_slots(token, lease_until_ms)
+			SELECT ?::text, ?::bigint WHERE (SELECT COUNT(*) FROM podcast_transcription_slots WHERE lease_until_ms > ?) < 4
+			 OR EXISTS (SELECT 1 FROM podcast_transcription_slots WHERE token = ? AND lease_until_ms > ?)
+			ON CONFLICT(token) DO UPDATE SET lease_until_ms = excluded.lease_until_ms`, token, until, now, token, now)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		acquired = n > 0
+		return err
+	})
+	return acquired, err
 }
 
 func (c *postgresClient) ReleasePodcastTranscriptionSlot(ctx context.Context, token string) error {

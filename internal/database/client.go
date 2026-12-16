@@ -2,7 +2,6 @@ package database
 
 import (
 	"context"
-	"database/sql"
 
 	"github.com/lucsky/cuid"
 	"go.laravel.com/db"
@@ -10,6 +9,7 @@ import (
 )
 
 type Client interface {
+	AuthenticationClient
 	FrontendStateClient
 	SessionsClient
 
@@ -50,12 +50,11 @@ func NewPostgresClient(url string) (Client, error) {
 }
 
 func New(conn *db.DB) Client {
-	return &postgresClient{conn: conn, db: conn.Pool()}
+	return &postgresClient{conn: conn}
 }
 
 type postgresClient struct {
 	conn *db.DB
-	db   *sql.DB
 }
 
 func (c *postgresClient) context(ctx context.Context) context.Context {
@@ -64,6 +63,17 @@ func (c *postgresClient) context(ctx context.Context) context.Context {
 
 func (c *postgresClient) Close() error {
 	return c.conn.Close()
+}
+
+func pointers[T any](rows []T, err error) ([]*T, error) {
+	if err != nil || len(rows) == 0 {
+		return nil, err
+	}
+	result := make([]*T, len(rows))
+	for i := range rows {
+		result[i] = &rows[i]
+	}
+	return result, nil
 }
 
 func ensureID(value string) string {

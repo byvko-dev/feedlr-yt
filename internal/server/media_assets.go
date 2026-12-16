@@ -57,7 +57,7 @@ func videoThumbnailFile(variant string) (string, bool) {
 
 func (m *Media) videoThumbnail(r *web.Request) *web.Response {
 	id := strings.TrimSpace(r.PathValue("id"))
-	video, err := m.db.GetVideoByID(r.Context(), id, database.Video.WithChannel())
+	video, err := m.db.GetVideoByID(r.Context(), id, "channel")
 	if err != nil {
 		if database.IsErrNotFound(err) {
 			return mediaStatus(http.StatusNotFound)
@@ -65,10 +65,10 @@ func (m *Media) videoThumbnail(r *web.Request) *web.Response {
 		return mediaStatus(http.StatusInternalServerError)
 	}
 	if youtube.VideoType(video.Type) == youtube.VideoTypePodcastEpisode {
-		if video.R == nil || video.R.Channel == nil || video.R.Channel.Thumbnail == "" {
+		if video.Channel == nil || video.Channel.Thumbnail == "" {
 			return mediaStatus(http.StatusNotFound)
 		}
-		return m.image(r, video.R.Channel.Thumbnail)
+		return m.image(r, video.Channel.Thumbnail)
 	}
 	file, ok := videoThumbnailFile(r.PathValue("variant"))
 	if !ok {

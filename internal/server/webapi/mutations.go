@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"github.com/cufee/feedlr-yt/internal/database"
+	"github.com/cufee/feedlr-yt/internal/database/models"
 	"github.com/cufee/feedlr-yt/internal/logic"
-	"github.com/cufee/feedlr-yt/internal/types"
 	"go.laravel.com/validation"
 	"go.laravel.com/validation/rule"
 	"go.laravel.com/web"
@@ -152,7 +152,7 @@ func (a *API) subscribe(r *web.Request) (*web.Response, error) {
 	}
 	userID := viewer(r)
 	if req.FeedURL != "" {
-		if _, err := a.library.NewPodcastSubscription(r, userID, strings.TrimSpace(req.FeedURL)); err != nil {
+		if err := a.library.NewPodcastSubscription(r, userID, strings.TrimSpace(req.FeedURL)); err != nil {
 			if errors.Is(err, logic.ErrInvalidFeedURL) {
 				return nil, invalid("feedUrl", "Enter an HTTP or HTTPS podcast RSS feed URL")
 			}
@@ -172,7 +172,7 @@ func (a *API) subscribe(r *web.Request) (*web.Response, error) {
 			return nil, fail(503, "youtube_unavailable", "YouTube is unavailable")
 		}
 	}
-	if _, err = a.library.NewSubscription(r, userID, req.ChannelID); err != nil {
+	if err = a.library.NewSubscription(r, userID, req.ChannelID); err != nil {
 		if present, e := a.library.SubscriptionExists(r, userID, req.ChannelID); e != nil || !present {
 			return nil, fail(502, "subscribe_failed", "The subscription could not be added")
 		}
@@ -188,15 +188,13 @@ func (a *API) openPodcast(r *web.Request) (*web.Response, error) {
 		return nil, err
 	}
 	req.FeedURL = strings.TrimSpace(req.FeedURL)
-	if aliases, ok := a.db.(database.PodcastFeedAliasesClient); ok {
-		if id, err := aliases.GetPodcastFeedAlias(r, req.FeedURL); err == nil {
-			return web.JSON(map[string]string{"channelId": id}), nil
-		} else if !database.IsErrNotFound(err) {
-			return nil, err
-		}
+	if id, err := a.db.GetPodcastFeedAlias(r, req.FeedURL); err == nil {
+		return web.JSON(map[string]string{"channelId": id}), nil
+	} else if !database.IsErrNotFound(err) {
+		return nil, err
 	}
 	if show, err := a.db.GetPodcastShowByFeedURL(r, req.FeedURL); err == nil {
-		return web.JSON(map[string]string{"channelId": show.ChannelID}), nil
+		return web.JSON(map[string]string{"channelId": show.ID}), nil
 	} else if !database.IsErrNotFound(err) {
 		return nil, err
 	}
@@ -211,7 +209,7 @@ func (a *API) openPodcast(r *web.Request) (*web.Response, error) {
 }
 
 func (a *API) unsubscribe(r *web.Request) (*web.Response, error) {
-	if err := a.library.DeleteSubscription(r, viewer(r), r.PathValue("id")); err != nil {
+	if err := a.db.DeleteSubscription(r, viewer(r), r.PathValue("id")); err != nil {
 		return nil, err
 	}
 	return web.NoContent(), nil
@@ -225,7 +223,7 @@ func (a *API) subscriptionFilter(r *web.Request) (*web.Response, error) {
 	if err := validatedBody(r, &req, rule.Field(&req.Filter, rule.Required.Message(message), rule.In("all", "videos", "streams").Message(message))); err != nil {
 		return nil, err
 	}
-	if err := a.library.UpdateSubscriptionFilter(r, viewer(r), r.PathValue("id"), types.VideoFilter(req.Filter)); err != nil {
+	if err := a.db.UpdateSubscriptionFilter(r, viewer(r), r.PathValue("id"), req.Filter); err != nil {
 		return nil, err
 	}
 	return web.NoContent(), nil
@@ -252,8 +250,8 @@ func (a *API) refreshChannel(r *web.Request) (*web.Response, error) {
 	return web.NoContent(), nil
 }
 
-func (a *API) playlistResult(r *web.Request, id string, status int) (*web.Response, error) {
-	p, err := a.library.GetPlaylistPageProps(r, viewer(r), id)
+func (a *API) playlistResult(r *web.Request, playlist *models.Playlist, status int) (*web.Response, error) {
+	p, err := a.library.GetPlaylistPageProps(r, playlist)
 	if err != nil {
 		return nil, err
 	}
@@ -278,14 +276,10 @@ func (a *API) createPlaylist(r *web.Request) (*web.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	return a.playlistResult(r, p.ID, http.StatusCreated)
+	return a.playlistResult(r, p, http.StatusCreated)
 }
 
-func (a *API) updatePlaylist(r *web.Request) (*web.Response, error) {
-	p, err := a.ownedPlaylist(r, true)
-	if err != nil {
-		return nil, err
-	}
+func (a *API) updatePlaylist(r *web.Request, p *models.Playlist) (*web.Response, error) {
 	var req struct {
 		Name        *string `json:"name"`
 		Description *string `json:"description"`
@@ -300,26 +294,22 @@ func (a *API) updatePlaylist(r *web.Request) (*web.Response, error) {
 		if strings.TrimSpace(*req.Name) == "" || len(*req.Name) > 200 {
 			return nil, invalid("name", "Enter a playlist name up to 200 characters")
 		}
-		p.Name = *req.Name
+		p.Name = strings.TrimSpace(*req.Name)
 	}
 	if req.Description != nil {
 		if len(*req.Description) > 4000 {
 			return nil, invalid("description", "Use at most 4000 characters")
 		}
-		p.Description = *req.Description
+		p.Description = strings.TrimSpace(*req.Description)
 	}
-	if err = a.library.UpdateUserPlaylist(r, viewer(r), p.ID, p.Name, p.Description); err != nil {
+	if err := a.db.UpdatePlaylist(r, p); err != nil {
 		return nil, err
 	}
-	return a.playlistResult(r, p.ID, http.StatusOK)
+	return a.playlistResult(r, p, http.StatusOK)
 }
 
-func (a *API) deletePlaylist(r *web.Request) (*web.Response, error) {
-	p, err := a.ownedPlaylist(r, true)
-	if err != nil {
-		return nil, err
-	}
-	if err = a.library.DeleteUserPlaylist(r, viewer(r), p.ID); err != nil {
+func (a *API) deletePlaylist(r *web.Request, p *models.Playlist) (*web.Response, error) {
+	if err := a.db.DeletePlaylist(r, p.ID); err != nil {
 		return nil, err
 	}
 	return web.NoContent(), nil
@@ -342,21 +332,20 @@ func (a *API) importPlaylist(r *web.Request) (*web.Response, error) {
 	ctx, cancel := context.WithTimeout(r, 60*time.Second)
 	defer cancel()
 	created, err := a.library.ImportYouTubePlaylist(ctx, viewer(r), id)
+	if errors.Is(err, logic.ErrPlaylistDestinationMissing) {
+		return nil, err
+	}
 	if err != nil {
 		e := &apiError{status: 502, code: "import_failed", message: "The playlist could not be fully imported"}
-		if created != "" {
-			e.fields = map[string]string{"playlistId": created}
+		if created != nil {
+			e.fields = map[string]string{"playlistId": created.ID}
 		}
 		return nil, e
 	}
 	return a.playlistResult(r, created, http.StatusCreated)
 }
 
-func (a *API) syncPlaylist(r *web.Request) (*web.Response, error) {
-	p, err := a.ownedPlaylist(r, true)
-	if err != nil {
-		return nil, err
-	}
+func (a *API) syncPlaylist(r *web.Request, p *models.Playlist) (*web.Response, error) {
 	if !p.YoutubePlaylistID.Valid {
 		return nil, fail(409, "not_imported", "This playlist has no YouTube source")
 	}
@@ -365,7 +354,10 @@ func (a *API) syncPlaylist(r *web.Request) (*web.Response, error) {
 	}
 	ctx, cancel := context.WithTimeout(r, 60*time.Second)
 	defer cancel()
-	if _, err = a.library.SyncYouTubePlaylist(ctx, viewer(r), p.ID); err != nil {
+	if _, err := a.library.SyncYouTubePlaylist(ctx, p); err != nil {
+		if errors.Is(err, logic.ErrPlaylistDestinationMissing) {
+			return nil, err
+		}
 		if errors.Is(err, logic.ErrSyncTooSoon) {
 			return nil, fail(409, "sync_too_soon", "This playlist was synchronized recently")
 		}
@@ -391,10 +383,7 @@ func videoIDInput(input string) (string, bool) {
 	return id, ok && youtubeID.MatchString(id)
 }
 
-func (a *API) addPlaylistItem(r *web.Request) (*web.Response, error) {
-	if _, err := a.ownedPlaylist(r, true); err != nil {
-		return nil, err
-	}
+func (a *API) addPlaylistItem(r *web.Request, p *models.Playlist) (*web.Response, error) {
 	var req struct {
 		MediaID string `json:"mediaId"`
 		URL     string `json:"url"`
@@ -415,16 +404,13 @@ func (a *API) addPlaylistItem(r *web.Request) (*web.Response, error) {
 	if err := a.ensureMedia(r, req.MediaID); err != nil {
 		return nil, err
 	}
-	if _, err := a.db.SetPlaylistMembership(r, viewer(r), r.PathValue("id"), req.MediaID, true); err != nil {
+	if _, err := a.db.SetPlaylistMembership(r, p.UserID, p.ID, req.MediaID, true); err != nil {
 		return nil, err
 	}
 	return web.NoContent(), nil
 }
 
-func (a *API) setPlaylistItem(r *web.Request) (*web.Response, error) {
-	if _, err := a.ownedPlaylist(r, true); err != nil {
-		return nil, err
-	}
+func (a *API) setPlaylistItem(r *web.Request, p *models.Playlist) (*web.Response, error) {
 	var req struct {
 		Present *bool `json:"present"`
 	}
@@ -437,16 +423,13 @@ func (a *API) setPlaylistItem(r *web.Request) (*web.Response, error) {
 			return nil, err
 		}
 	}
-	if _, err := a.db.SetPlaylistMembership(r, viewer(r), r.PathValue("id"), mediaID, *req.Present); err != nil {
+	if _, err := a.db.SetPlaylistMembership(r, p.UserID, p.ID, mediaID, *req.Present); err != nil {
 		return nil, err
 	}
 	return web.NoContent(), nil
 }
 
-func (a *API) movePlaylistItem(r *web.Request) (*web.Response, error) {
-	if _, err := a.ownedPlaylist(r, true); err != nil {
-		return nil, err
-	}
+func (a *API) movePlaylistItem(r *web.Request, p *models.Playlist) (*web.Response, error) {
 	var req struct {
 		Direction string `json:"direction"`
 	}
@@ -454,7 +437,7 @@ func (a *API) movePlaylistItem(r *web.Request) (*web.Response, error) {
 	if err := validatedBody(r, &req, rule.Field(&req.Direction, rule.Required.Message(message), rule.In("up", "down").Message(message))); err != nil {
 		return nil, err
 	}
-	if err := a.library.MovePlaylistItem(r, viewer(r), r.PathValue("id"), r.PathValue("mediaId"), req.Direction); err != nil {
+	if err := a.db.SwapPlaylistItemPositions(r, p.ID, r.PathValue("mediaId"), req.Direction); err != nil {
 		return nil, err
 	}
 	return web.NoContent(), nil

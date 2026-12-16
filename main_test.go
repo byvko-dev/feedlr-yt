@@ -29,7 +29,7 @@ func productionApp(t *testing.T, host string) *laravel.App {
 	media := server.NewMedia(store, nil, nil)
 	t.Cleanup(media.Close)
 	opts := laravel.Options{Env: config.NewEnv(map[string]string{"APP_ENV": "production", "COOKIE_DOMAIN": host})}
-	if err := routes(&opts, library, nil, commands.Tasks{}, media); err != nil {
+	if err := routes(&opts, library, commands.Tasks{}, media); err != nil {
 		t.Fatal(err)
 	}
 	app, err := laravel.New(opts)

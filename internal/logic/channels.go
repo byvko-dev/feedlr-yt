@@ -18,30 +18,15 @@ var ErrRefreshTooSoon = errors.New("channel feed was refreshed recently")
 
 // Podcast shows are local channels maintained by the RSS poller, not YouTube.
 func (l *Library) getChannel(ctx context.Context, channelID string) (channel *models.Channel, cached bool, err error) {
-	show, err := l.DB.GetPodcastShow(ctx, channelID)
-	if err != nil && !database.IsErrNotFound(err) {
-		return nil, false, fmt.Errorf("check podcast show: %w", err)
+	channel, err = l.DB.GetChannel(ctx, channelID, "podcast_show")
+	if l.YouTube == nil || (err != nil && !database.IsErrNotFound(err)) || (channel != nil && channel.PodcastShow != nil) {
+		return channel, true, err
 	}
-	if show == nil {
-		return l.CacheChannel(ctx, channelID)
-	}
-	channel, err = l.DB.GetChannel(ctx, channelID)
-	if err != nil {
-		return nil, false, err
-	}
-	channel.R = &models.ChannelRelations{PodcastShow: show}
-	return channel, true, nil
+	return l.CacheChannel(ctx, channelID)
 }
 
 func (l *Library) GetChannelPageProps(ctx context.Context, userID, channelID string) (*types.ChannelPageProps, error) {
-	var channel *models.Channel
-	var err error
-	cached := true
-	if l.YouTube == nil {
-		channel, err = l.DB.GetChannel(ctx, channelID, database.Channel.WithPodcastShow())
-	} else {
-		channel, cached, err = l.getChannel(ctx, channelID)
-	}
+	channel, cached, err := l.getChannel(ctx, channelID)
 	if err != nil {
 		return nil, err
 	}
@@ -56,12 +41,8 @@ func (l *Library) GetChannelPageProps(ctx context.Context, userID, channelID str
 		}
 		channelProps.FeedUpdatedAt = updatedAt
 	}
-	props := &types.ChannelPageProps{
-		Authenticated: userID != "",
-		VideoFilter:   types.VideoFilterAll,
-		Channel:       types.ChannelWithVideosProps{ChannelProps: channelProps},
-	}
-	if props.Authenticated {
+	props := &types.ChannelPageProps{Channel: channelProps, VideoFilter: types.VideoFilterAll}
+	if userID != "" {
 		sub, err := l.DB.FindSubscription(ctx, userID, channelID)
 		if err == nil {
 			props.Subscribed = true
@@ -73,7 +54,7 @@ func (l *Library) GetChannelPageProps(ctx context.Context, userID, channelID str
 		}
 	}
 
-	videos, err := l.GetChannelVideosFiltered(ctx, 24, props.VideoFilter, channelID)
+	videos, err := l.channelVideos(ctx, 24, props.VideoFilter, channelID)
 	if err != nil && !database.IsErrNotFound(err) && !errors.Is(err, youtube.ErrLoginRequired) {
 		return nil, err
 	}
@@ -91,7 +72,7 @@ func (l *Library) GetChannelPageProps(ctx context.Context, userID, channelID str
 	}
 	if len(videos) == 0 && channelProps.IsPodcast {
 		if err := l.CachePodcastEpisodes(ctx, 24, channelID); err == nil {
-			videos, err = l.GetChannelVideosFiltered(ctx, 24, types.VideoFilterAll, channelID)
+			videos, err = l.channelVideos(ctx, 24, types.VideoFilterAll, channelID)
 			if err != nil && !database.IsErrNotFound(err) {
 				return nil, err
 			}
@@ -102,12 +83,12 @@ func (l *Library) GetChannelPageProps(ctx context.Context, userID, channelID str
 	if len(videos) > 3 {
 		videos = videos[:min(12, len(videos)/3*3)]
 	}
-	if props.Authenticated {
+	if userID != "" {
 		if err := l.applyUserViews(ctx, userID, videos); err != nil {
 			return nil, err
 		}
 	}
-	props.Channel.Videos = videos
+	props.Videos = videos
 	return props, nil
 }
 
@@ -120,7 +101,7 @@ func (l *Library) RefreshChannelFeed(ctx context.Context, channelID string) (tim
 		return channel.FeedUpdatedAt, ErrRefreshTooSoon
 	}
 
-	if channel.R.GetPodcastShow() != nil {
+	if channel.PodcastShow != nil {
 		err = l.CachePodcastEpisodes(ctx, 25, channelID)
 	} else {
 		_, err = l.CacheChannelVideos(ctx, 12, channelID)

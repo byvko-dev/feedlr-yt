@@ -29,7 +29,7 @@ func newTVMetadataTestStore() *tvMetadataTestStore {
 	return &tvMetadataTestStore{mockTVSyncStore: &mockTVSyncStore{}, videos: make(map[string]*models.Video), channels: make(map[string]*models.Channel), views: make(map[string]*models.View)}
 }
 
-func (s *tvMetadataTestStore) GetVideoByID(_ context.Context, id string, _ ...database.VideoQuery) (*models.Video, error) {
+func (s *tvMetadataTestStore) GetVideoByID(_ context.Context, id string, _ ...string) (*models.Video, error) {
 	s.metadataMu.Lock()
 	defer s.metadataMu.Unlock()
 	if v := s.videos[id]; v != nil {
@@ -52,7 +52,7 @@ func (s *tvMetadataTestStore) UpsertVideos(_ context.Context, videos ...*models.
 	return nil
 }
 
-func (s *tvMetadataTestStore) GetChannel(_ context.Context, id string, _ ...database.ChannelQuery) (*models.Channel, error) {
+func (s *tvMetadataTestStore) GetChannel(_ context.Context, id string, _ ...string) (*models.Channel, error) {
 	s.metadataMu.Lock()
 	defer s.metadataMu.Unlock()
 	if c := s.channels[id]; c != nil {

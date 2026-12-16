@@ -137,7 +137,7 @@ func start(ctx context.Context, options laravel.Options) error {
 	options.Schedule = commands.Schedule
 	media := server.NewMedia(store, library.YouTube, recorder)
 	defer media.Close()
-	if err := routes(&options, library, index, tasks, media); err != nil {
+	if err := routes(&options, library, tasks, media); err != nil {
 		return err
 	}
 	app, err := laravel.New(options)
@@ -207,7 +207,7 @@ func start(ctx context.Context, options laravel.Options) error {
 	return workers.Wait()
 }
 
-func routes(options *laravel.Options, library *logic.Library, index *podcastindex.Client, tasks commands.Tasks, media *server.Media) error {
+func routes(options *laravel.Options, library *logic.Library, tasks commands.Tasks, media *server.Media) error {
 	sc, err := sessions.New(library.DB, library.Metrics)
 	if err != nil {
 		return err
@@ -246,7 +246,7 @@ func routes(options *laravel.Options, library *logic.Library, index *podcastinde
 	if development {
 		wa = nil
 	}
-	api := webapi.New(library, sc, wa, index, tasks.Sync, tasks.TV)
+	api := webapi.New(library, sc, wa, tasks.Sync, tasks.TV)
 	options.Routes = server.Routes(ui, api, media, identify(api))
 	options.Errors = web.Errors{Render: webapi.RenderError}
 	return nil

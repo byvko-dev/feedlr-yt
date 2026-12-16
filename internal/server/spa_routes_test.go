@@ -22,7 +22,7 @@ func TestSPADocumentNavigationAndJSONBoundary(t *testing.T) {
 	assets := frontendFixture()
 	assets["assets/favicon.png"] = &fstest.MapFile{Data: []byte("icon")}
 	frontend := testFrontend(t, assets, nil)
-	api := webapi.New(frontend.library, nil, nil, nil, nil, nil)
+	api := webapi.New(frontend.library, nil, nil, nil, nil)
 	app := laraveltest.New(t, laravel.Options{
 		Env:    config.NewEnv(map[string]string{"APP_ENV": "testing"}),
 		Errors: web.Errors{Render: webapi.RenderError},

@@ -1,5 +1,4 @@
-// Package models contains database rows. Laravel maps fields to snake_case
-// columns; R holds relations populated separately by the database client.
+// Package models defines Feedlr's rows and their Laravel relationships.
 package models
 
 import (
@@ -22,12 +21,6 @@ type User struct {
 	UpdatedAt   time.Time `json:"updated_at"`
 	Permissions string    `json:"permissions"`
 	Username    string    `json:"username"`
-
-	R *UserRelations `db:"-" json:"-"`
-}
-
-type UserRelations struct {
-	Subscriptions []*Subscription
 }
 
 type Setting struct {
@@ -69,35 +62,16 @@ type Channel struct {
 	FeedUpdatedAt     time.Time `json:"feed_updated_at"`
 	UploadsPlaylistID string    `json:"uploads_playlist_id"`
 
-	R *ChannelRelations `db:"-" json:"-"`
-}
-
-type ChannelRelations struct {
-	PodcastShow   *PodcastShow
-	Subscriptions []*Subscription
-	Videos        []*Video
-}
-
-func (r *ChannelRelations) GetPodcastShow() *PodcastShow {
-	if r == nil {
-		return nil
-	}
-	return r.PodcastShow
+	PodcastShow *PodcastShow `model:"has_one" json:"-"`
 }
 
 type PodcastShow struct {
-	ChannelID    string      `json:"channel_id"`
+	ID           string      `db:"channel_id" json:"channel_id"`
 	CreatedAt    time.Time   `json:"created_at"`
 	UpdatedAt    time.Time   `json:"updated_at"`
 	FeedURL      string      `json:"feed_url"`
 	Etag         null.String `json:"etag,omitempty"`
 	LastModified null.String `json:"last_modified,omitempty"`
-
-	R *PodcastShowRelations `db:"-" json:"-"`
-}
-
-type PodcastShowRelations struct {
-	Channel *Channel
 }
 
 type Subscription struct {
@@ -107,14 +81,9 @@ type Subscription struct {
 	Favorite    bool      `json:"favorite"`
 	ChannelID   string    `json:"channel_id"`
 	UserID      string    `json:"user_id"`
-	VideoFilter string    `json:"video_filter"`
+	VideoFilter string    `db:",default" json:"video_filter"`
 
-	R *SubscriptionRelations `db:"-" json:"-"`
-}
-
-type SubscriptionRelations struct {
-	Channel *Channel
-	User    *User
+	Channel *Channel `model:"belongs_to" json:"-"`
 }
 
 type Video struct {
@@ -130,11 +99,7 @@ type Video struct {
 	MediaURL    null.String `json:"media_url,omitempty"`
 	ChannelID   string      `json:"channel_id"`
 
-	R *VideoRelations `db:"-" json:"-"`
-}
-
-type VideoRelations struct {
-	Channel *Channel
+	Channel *Channel `model:"belongs_to" json:"-"`
 }
 
 type View struct {
@@ -145,6 +110,8 @@ type View struct {
 	VideoID   string    `json:"video_id"`
 	Progress  int64     `json:"progress"`
 	Hidden    null.Bool `json:"hidden,omitempty"`
+
+	Video *Video `model:"belongs_to" json:"-"`
 }
 
 type Playlist struct {
@@ -159,6 +126,20 @@ type Playlist struct {
 	MaxSize           null.Int64  `json:"max_size,omitempty"`
 	Description       string      `json:"description"`
 	YoutubePlaylistID null.String `json:"youtube_playlist_id,omitempty"`
+
+	Items []PlaylistItem `model:"has_many" json:"-"`
+}
+
+type PlaylistSummary struct {
+	ID                string
+	Name              string
+	Description       string
+	Slug              string
+	VideoCount        int
+	Progress          int
+	ThumbnailVideoID  string
+	YouTubePlaylistID string `db:"youtube_playlist_id"`
+	UpdatedAt         time.Time
 }
 
 type PlaylistItem struct {
@@ -169,15 +150,7 @@ type PlaylistItem struct {
 	VideoID    string    `json:"video_id"`
 	Position   int64     `json:"position"`
 
-	R *PlaylistItemRelations `db:"-" json:"-"`
-}
-
-type PlaylistItemRelations struct {
-	Video *Video
-}
-
-func (*PlaylistItemRelations) NewStruct() *PlaylistItemRelations {
-	return &PlaylistItemRelations{}
+	Video *Video `model:"belongs_to" json:"-"`
 }
 
 type YoutubeSyncAccount struct {

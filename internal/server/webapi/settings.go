@@ -223,13 +223,7 @@ func (a *API) enableTV(r *web.Request) (*web.Response, error) {
 }
 
 func (a *API) deletePasskey(r *web.Request) (*web.Response, error) {
-	writer, ok := a.db.(interface {
-		DeleteUserPasskeyKeepingOne(context.Context, string, string) error
-	})
-	if !ok {
-		return nil, fail(503, "passkeys_unavailable", "Passkey storage is unavailable")
-	}
-	if err := writer.DeleteUserPasskeyKeepingOne(r, viewer(r), r.PathValue("id")); err != nil {
+	if err := a.db.DeleteUserPasskeyKeepingOne(r, viewer(r), r.PathValue("id")); err != nil {
 		if errors.Is(err, database.ErrLastPasskey) {
 			return nil, fail(409, "last_passkey", "Keep at least one passkey so you can sign in again")
 		}

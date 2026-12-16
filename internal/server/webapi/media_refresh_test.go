@@ -22,7 +22,7 @@ import (
 func installMediaRefreshAPI(t *testing.T, f *fixture, fetch func(context.Context, string) (*youtube.VideoDetails, error)) *API {
 	t.Helper()
 	library := &logic.Library{DB: f.db, Podcasts: logic.NewPodcasts(nil, nil, nil)}
-	a := New(library, nil, nil, nil, nil, nil)
+	a := New(library, nil, nil, nil, nil)
 	a.fetchVideoMetadata = fetch
 	f.app = apiApp(t, a)
 	return a

@@ -9,14 +9,74 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aarondl/null/v9"
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/database/models"
 	"github.com/cufee/feedlr-yt/internal/metrics"
 	"github.com/segmentio/ksuid"
 )
 
-var ErrNotFound = errors.New("session not found")
+const sessionLifetime = 7 * 24 * time.Hour
+
+var (
+	ErrNotFound       = errors.New("session not found")
+	errInvalidSession = errors.New("session does not exist")
+)
+
+type SessionClient struct {
+	db       database.SessionsClient
+	recorder *metrics.Recorder
+}
+
+type Session struct {
+	client *SessionClient
+	data   *models.Session
+	Meta   map[string]string
+}
+
+func New(db database.SessionsClient, recorder *metrics.Recorder) (*SessionClient, error) {
+	return &SessionClient{db: db, recorder: recorder}, nil
+}
+
+func (c *SessionClient) recordEvent(event string, err error) {
+	outcome := "success"
+	if err != nil {
+		outcome = "error"
+	}
+	c.recorder.IncUserEvent(event, outcome)
+}
+
+func (c *SessionClient) New(ctx context.Context) (Session, error) {
+	id, err := ksuid.NewRandom()
+	if err != nil {
+		c.recordEvent("session_new", err)
+		return Session{}, err
+	}
+
+	record, err := c.db.CreateSession(ctx, &models.Session{
+		ID:        id.String(),
+		ExpiresAt: time.Now().Add(sessionLifetime),
+	})
+	c.recordEvent("session_new", err)
+	if err != nil {
+		return Session{}, err
+	}
+	return Session{client: c, data: record, Meta: make(map[string]string)}, nil
+}
+
+func (c *SessionClient) Get(ctx context.Context, id string) (Session, error) {
+	record, err := c.db.GetSession(ctx, id)
+	c.recordEvent("session_get", err)
+	if err != nil {
+		return Session{}, err
+	}
+
+	meta := make(map[string]string)
+	if len(record.Meta) > 0 && json.Unmarshal(record.Meta, &meta) != nil {
+		// Discard partially decoded metadata without invalidating the session.
+		meta = make(map[string]string)
+	}
+	return Session{client: c, data: record, Meta: meta}, nil
+}
 
 // GetReadOnly checks revocation and expiry without refreshing database state.
 func (c *SessionClient) GetReadOnly(ctx context.Context, id string) (Session, error) {
@@ -27,174 +87,72 @@ func (c *SessionClient) GetReadOnly(ctx context.Context, id string) (Session, er
 	if err != nil || record == nil || record.Deleted {
 		return Session{}, ErrNotFound
 	}
-	return Session{db: c.db, recorder: c.recorder, data: record, exists: true}, nil
-}
-
-type SessionClient struct {
-	db       database.SessionsClient
-	recorder *metrics.Recorder
-}
-
-type Session struct {
-	db       database.SessionsClient
-	recorder *metrics.Recorder
-
-	Meta   map[string]string
-	data   *models.Session
-	exists bool
-}
-
-func New(db database.SessionsClient, recorder *metrics.Recorder) (*SessionClient, error) {
-	return &SessionClient{db: db, recorder: recorder}, nil
-}
-
-func (c *SessionClient) New(ctx context.Context) (Session, error) {
-	id, err := ksuid.NewRandom()
-	if err != nil {
-		c.recorder.IncUserEvent("session_new", "error")
-		return Session{exists: false}, err
-	}
-
-	var record models.Session
-	record.Deleted = false
-	record.ID = id.String()
-	record.ExpiresAt = time.Now().Add(time.Hour * 24 * 7)
-
-	session, err := c.db.CreateSession(ctx, &record)
-	if err != nil {
-		c.recorder.IncUserEvent("session_new", "error")
-		return Session{exists: false}, err
-	}
-	c.recorder.IncUserEvent("session_new", "success")
-	return Session{db: c.db, recorder: c.recorder, data: session, exists: true, Meta: make(map[string]string)}, nil
-}
-
-func (c *SessionClient) Get(ctx context.Context, id string) (Session, error) {
-	session, err := c.db.GetSession(ctx, id)
-	if err != nil {
-		c.recorder.IncUserEvent("session_get", "error")
-		return Session{exists: false}, err
-	}
-
-	var meta map[string]string = make(map[string]string)
-	if session.Meta != nil && len(session.Meta) > 0 {
-		err := json.Unmarshal(session.Meta, &meta)
-		if err != nil {
-			// Invalid meta JSON, just use empty map instead of deleting session
-			meta = make(map[string]string)
-		}
-	}
-
-	c.recorder.IncUserEvent("session_get", "success")
-	return Session{Meta: meta, db: c.db, recorder: c.recorder, data: session, exists: true}, nil
+	return Session{client: c, data: record}, nil
 }
 
 func (c *SessionClient) Delete(ctx context.Context, id string) error {
 	err := c.db.DeleteSession(ctx, id)
+	c.recordEvent("session_delete", err)
+	return err
+}
+
+func (s Session) ID() string {
+	return s.data.ID
+}
+
+func (s Session) Valid() bool {
+	return s.client != nil && s.client.db != nil && s.data != nil &&
+		s.data.ID != "" && !s.data.ExpiresAt.Before(time.Now())
+}
+
+func (s Session) UpdateMeta(ctx context.Context, meta map[string]string) (Session, error) {
+	if !s.Valid() {
+		return Session{}, errInvalidSession
+	}
+
+	err := s.client.db.UpdateSessionMeta(ctx, s.data.ID, meta)
+	s.client.recordEvent("session_update_meta", err)
 	if err != nil {
-		c.recorder.IncUserEvent("session_delete", "error")
-		return err
+		return Session{}, err
 	}
-	c.recorder.IncUserEvent("session_delete", "success")
-	return nil
-}
-
-func (c Session) ID() string {
-	return c.data.ID
-}
-
-func (c Session) Valid() bool {
-	if !c.exists || c.data.ID == "" || c.db == nil {
-		return false
-	}
-	// Check if session is expired
-	if c.data.ExpiresAt.Before(time.Now()) {
-		return false
-	}
-	return true
-}
-
-func (c Session) UpdateUser(ctx context.Context, userID null.String, connectionID null.String) (Session, error) {
-	if !c.Valid() {
-		return Session{exists: false}, errors.New("session does not exist")
-	}
-
-	err := c.db.UpdateSessionUser(ctx, c.data.ID, userID, connectionID)
-	if err != nil {
-		c.recorder.IncUserEvent("session_update_user", "error")
-		return Session{exists: false}, err
-	}
-
-	c.data.UserID = userID
-	c.data.ConnectionID = connectionID
-
-	c.recorder.IncUserEvent("session_update_user", "success")
-	return c, nil
-}
-
-func (c Session) UpdateMeta(ctx context.Context, meta map[string]string) (Session, error) {
-	if !c.Valid() {
-		return Session{exists: false}, errors.New("session does not exist")
-	}
-
-	err := c.db.UpdateSessionMeta(ctx, c.data.ID, meta)
-	if err != nil {
-		c.recorder.IncUserEvent("session_update_meta", "error")
-		return Session{exists: false}, err
-	}
-	c.recorder.IncUserEvent("session_update_meta", "success")
-	return c, nil
+	return s, nil
 }
 
 func (s Session) Refresh(ctx context.Context) (*http.Cookie, error) {
 	if !s.Valid() {
-		return nil, errors.New("session does not exist")
+		return nil, errInvalidSession
 	}
 
-	updated, err := s.db.SetSessionExpiration(ctx, s.data.ID, time.Now().Add(time.Hour*24*7))
+	updated, err := s.client.db.SetSessionExpiration(ctx, s.data.ID, time.Now().Add(sessionLifetime))
 	if err != nil {
-		s.recorder.IncUserEvent("session_refresh", "error")
+		s.client.recordEvent("session_refresh", err)
 		return nil, err
 	}
 	s.data = updated
-
 	cookie, err := s.Cookie()
-	if err != nil {
-		s.recorder.IncUserEvent("session_refresh", "error")
-		return nil, err
-	}
-
-	s.recorder.IncUserEvent("session_refresh", "success")
-	return cookie, nil
+	s.client.recordEvent("session_refresh", err)
+	return cookie, err
 }
 
-/* Returns a session user ID and a bool indicating if a session is authenticated */
 func (s Session) UserID() (string, bool) {
-	if !s.Valid() {
+	if !s.Valid() || !s.data.UserID.Valid {
 		return "", false
 	}
-
-	if s.data.UserID.Valid {
-		return s.data.UserID.String, true
-	}
-	return "", false
+	return s.data.UserID.String, true
 }
 
 func (s Session) Cookie() (*http.Cookie, error) {
 	if !s.Valid() {
-		return nil, errors.New("session does not exist")
+		return nil, errInvalidSession
 	}
 	host := os.Getenv("COOKIE_DOMAIN")
-	// Strip port from domain - cookies don't use ports
-	domain := strings.Split(host, ":")[0]
-	secure := !strings.Contains(host, "localhost")
+	domain, _, _ := strings.Cut(host, ":")
 
 	return &http.Cookie{
-		Name:    "session_id",
-		Value:   s.data.ID,
-		Expires: s.data.ExpiresAt,
-
-		Secure:   secure,
+		Name:     "session_id",
+		Value:    s.data.ID,
+		Expires:  s.data.ExpiresAt,
+		Secure:   !strings.Contains(host, "localhost"),
 		HttpOnly: true,
 		Path:     "/",
 		Domain:   domain,

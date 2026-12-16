@@ -25,7 +25,7 @@ type playlistSyncDB struct {
 	database.Client
 	playlists  []*models.Playlist
 	watchLater *models.Playlist
-	items      map[string][]*models.PlaylistItem
+	videoIDs   map[string][]string
 	states     map[string]*models.YoutubeSyncTarget
 	feedID     string
 }
@@ -41,8 +41,12 @@ func (db *playlistSyncDB) GetPlaylistBySlug(context.Context, string, string) (*m
 	return db.watchLater, nil
 }
 
-func (db *playlistSyncDB) GetPlaylistItems(_ context.Context, id string, _ ...database.PlaylistItemQuery) ([]*models.PlaylistItem, error) {
-	return db.items[id], nil
+func (db *playlistSyncDB) GetPlaylistExportVideoIDs(_ context.Context, playlist *models.Playlist) ([]string, error) {
+	ids, exists := db.videoIDs[playlist.ID]
+	if !exists {
+		return nil, sql.ErrNoRows
+	}
+	return ids, nil
 }
 
 func (db *playlistSyncDB) ListYouTubeSyncTargets(context.Context, string) ([]*models.YoutubeSyncTarget, error) {
@@ -63,13 +67,6 @@ func (db *playlistSyncDB) UpsertYouTubeSyncTarget(_ context.Context, state *mode
 func (db *playlistSyncDB) UpdateYouTubeSyncPlaylistID(_ context.Context, _, id string) error {
 	db.feedID = id
 	return nil
-}
-
-func syncTestItem(id, kind string) *models.PlaylistItem {
-	item := &models.PlaylistItem{VideoID: id}
-	item.R = item.R.NewStruct()
-	item.R.Video = &models.Video{ID: id, Type: kind}
-	return item
 }
 
 type playlistSyncAPI struct {
@@ -200,19 +197,23 @@ func newPlaylistSyncAPI(t *testing.T) (*playlistSyncAPI, *ytv3.Service) {
 func TestSyncAllPlaylistsConvergesWithinSharedBudget(t *testing.T) {
 	api, service := newPlaylistSyncAPI(t)
 	api.playlists["existing-feed"] = nil
-	db := &playlistSyncDB{
-		playlists:  []*models.Playlist{{ID: "local", Name: "Learning"}, {ID: "import", Name: "Imported", YoutubePlaylistID: null.StringFrom("original")}},
-		watchLater: &models.Playlist{ID: "later", Name: "Watch Later", Slug: WatchLaterSlug, System: true},
-		items:      map[string][]*models.PlaylistItem{"later": {syncTestItem("later-video", "video")}, "import": {syncTestItem("import-video", "video")}},
-		states:     make(map[string]*models.YoutubeSyncTarget),
-	}
+	local := &models.Playlist{ID: "local", Name: "Learning"}
 	var desired []string
 	for i := range 65 {
-		id := fmt.Sprintf("video-%02d", i)
-		desired = append(desired, id)
-		db.items["local"] = append(db.items["local"], syncTestItem(id, "video"))
+		desired = append(desired, fmt.Sprintf("video-%02d", i))
 	}
-	db.items["local"] = append(db.items["local"], syncTestItem("podcast", "podcast_episode"))
+	db := &playlistSyncDB{
+		playlists: []*models.Playlist{local, {
+			ID: "import", Name: "Imported", YoutubePlaylistID: null.StringFrom("original"),
+		}},
+		watchLater: &models.Playlist{ID: "later", Name: "Watch Later", Slug: WatchLaterSlug, System: true},
+		videoIDs: map[string][]string{
+			"local":  slices.Clone(desired),
+			"import": {"import-video"},
+			"later":  {"later-video"},
+		},
+		states: make(map[string]*models.YoutubeSyncTarget),
+	}
 	s := &YouTubeSyncService{db: db, maxExpensiveCallsPerSync: 4}
 	account := &models.YoutubeSyncAccount{ID: "account", UserID: "user", PlaylistID: null.StringFrom("existing-feed")}
 	for range 30 {
@@ -260,9 +261,9 @@ func TestSyncAllPlaylistsConvergesWithinSharedBudget(t *testing.T) {
 	}
 
 	// Reordering an existing list and renaming it must converge without duplicates.
-	slices.Reverse(db.items["local"])
+	slices.Reverse(db.videoIDs[local.ID])
 	slices.Reverse(desired)
-	db.playlists[0].Name = "Renamed"
+	local.Name = "Renamed"
 	for range 20 {
 		if err := s.syncPlaylists(context.Background(), service, account, []string{"feed-video"}); err != nil {
 			t.Fatal(err)
@@ -273,7 +274,7 @@ func TestSyncAllPlaylistsConvergesWithinSharedBudget(t *testing.T) {
 		t.Fatal("rename was not synced")
 	}
 	// Emptying a playlist removes all pages of remote items over multiple runs.
-	db.items["local"] = nil
+	db.videoIDs[local.ID] = nil
 	for range 20 {
 		if err := s.syncPlaylists(context.Background(), service, account, nil); err != nil {
 			t.Fatal(err)
@@ -281,6 +282,41 @@ func TestSyncAllPlaylistsConvergesWithinSharedBudget(t *testing.T) {
 	}
 	assertVideos("playlist:local", nil)
 	assertVideos("feed", nil)
+}
+
+func TestSyncSkipsPlaylistsDeletedAfterEnumeration(t *testing.T) {
+	api, service := newPlaylistSyncAPI(t)
+	api.playlists["remote"] = nil
+	db := &playlistSyncDB{
+		playlists: []*models.Playlist{{ID: "new"}, {ID: "existing"}},
+		videoIDs:  map[string][]string{"new": {"a"}, "existing": {"b"}},
+		states: map[string]*models.YoutubeSyncTarget{
+			"playlist:existing": {SourceID: "playlist:existing", PlaylistID: "remote"},
+		},
+	}
+	s := &YouTubeSyncService{db: db}
+	account := &models.YoutubeSyncAccount{ID: "account", UserID: "user"}
+	sources, err := s.playlistSources(t.Context(), account, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sources) != 3 {
+		t.Fatalf("expected feed and two playlists, got %d sources", len(sources))
+	}
+	db.playlists = nil
+	clear(db.videoIDs)
+	budget := 4
+	for _, source := range sources {
+		if source.playlist == nil {
+			continue
+		}
+		if err := s.syncPlaylistSource(t.Context(), service, account, source, &budget); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if api.pages != 0 || api.writes != 0 || budget != 4 {
+		t.Fatalf("deleted playlists caused remote work: pages=%d writes=%d budget=%d", api.pages, api.writes, budget)
+	}
 }
 
 func TestSyncPlaylistFailuresAndRecovery(t *testing.T) {

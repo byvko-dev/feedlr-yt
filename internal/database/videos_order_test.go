@@ -1,7 +1,6 @@
 package database
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -10,11 +9,11 @@ import (
 	"github.com/matryer/is"
 )
 
-func TestFindVideosOrdersByPublishedAtFirst(t *testing.T) {
+func TestGetChannelVideosOrdersByPublishedAtFirst(t *testing.T) {
 	is := is.New(t)
 	client := setupVideoOrderFixture(t)
 
-	videos, err := client.FindVideos(context.Background(), Video.Channel("channel-1"), Video.Limit(4))
+	videos, err := client.GetChannelVideos(t.Context(), []string{"channel-1"}, "all", 4)
 	is.NoErr(err)
 	is.Equal(len(videos), 4)
 
@@ -25,19 +24,45 @@ func TestFindVideosOrdersByPublishedAtFirst(t *testing.T) {
 	is.Equal(videos[3].ID, "video-z-old-backfill")
 }
 
-func TestGetChannelWithVideosOrdersByPublishedAtFirst(t *testing.T) {
+func TestGetChannelVideosFiltersBeforeGlobalLimit(t *testing.T) {
 	is := is.New(t)
 	client := setupVideoOrderFixture(t)
+	ctx := t.Context()
+	is.NoErr(client.UpsertChannel(ctx, &models.Channel{ID: "channel-2", Title: "Channel 2"}))
+	stamp := time.Date(2026, 1, 16, 0, 0, 0, 0, time.UTC)
+	is.NoErr(client.UpsertVideos(ctx,
+		&models.Video{ID: "stream", Type: "live_stream", ChannelID: "channel-2", PublishedAt: stamp},
+		&models.Video{ID: "private", Type: "private", ChannelID: "channel-1", PublishedAt: stamp.Add(time.Hour)},
+		&models.Video{ID: "short", Type: "short", ChannelID: "channel-2", PublishedAt: stamp.Add(time.Hour)},
+	))
 
-	channel, err := client.GetChannel(context.Background(), "channel-1", Channel.WithVideos(4))
+	ids := []string{"channel-1", "channel-2"}
+	videos, err := client.GetChannelVideos(ctx, ids, "all", 2)
 	is.NoErr(err)
-	is.Equal(len(channel.R.Videos), 4)
+	is.Equal(len(videos), 2)
+	is.Equal(videos[0].ID, "stream")
+	is.Equal(videos[0].Channel.Title, "Channel 2")
+	is.Equal(videos[1].ID, "video-c")
+	is.Equal(videos[1].Channel.Title, "Channel 1")
 
-	// Expected: published_at DESC, created_at DESC, id DESC.
-	is.Equal(channel.R.Videos[0].ID, "video-c")
-	is.Equal(channel.R.Videos[1].ID, "video-b")
-	is.Equal(channel.R.Videos[2].ID, "video-a")
-	is.Equal(channel.R.Videos[3].ID, "video-z-old-backfill")
+	videos, err = client.GetChannelVideos(ctx, ids, "videos", 1)
+	is.NoErr(err)
+	is.Equal(len(videos), 1)
+	is.Equal(videos[0].ID, "video-c")
+	videos, err = client.GetChannelVideos(ctx, ids, "streams", 2)
+	is.NoErr(err)
+	is.Equal(len(videos), 1)
+	is.Equal(videos[0].ID, "stream")
+}
+
+func TestGetCachedVideoIDsLeavesFailedVideosForRetry(t *testing.T) {
+	is := is.New(t)
+	client := setupVideoOrderFixture(t)
+	ctx := t.Context()
+	is.NoErr(client.UpsertVideos(ctx, &models.Video{ID: "failure", ChannelID: "channel-1", Type: "failed", PublishedAt: time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)}))
+	ids, err := client.GetCachedVideoIDs(ctx, "channel-1", 2)
+	is.NoErr(err)
+	is.Equal(ids, []string{"video-c", "video-b"})
 }
 
 func TestVideoAndViewUpsertsKeepOriginalIdentityAndCreationTime(t *testing.T) {
@@ -49,12 +74,11 @@ func TestVideoAndViewUpsertsKeepOriginalIdentityAndCreationTime(t *testing.T) {
 	refresh := &models.Video{ID: original.ID, ChannelID: original.ChannelID, Type: "video", Title: "refreshed", PublishedAt: original.PublishedAt}
 	is.NoErr(c.UpsertVideos(ctx, refresh))
 	is.True(refresh.CreatedAt.Equal(original.CreatedAt))
-	videos, err := c.FindVideos(ctx, Video.ID("video-a", "video-b"), Video.WithChannel())
+	video, err := c.GetVideoByID(ctx, original.ID, "channel")
 	is.NoErr(err)
-	is.Equal(len(videos), 2)
-	is.Equal(videos[1].Title, "refreshed")
-	is.True(videos[0].R.Channel == videos[1].R.Channel)
-	is.Equal(len(videos[0].R.Channel.R.Videos), 2)
+	is.Equal(video.Title, "refreshed")
+	is.Equal(video.Channel.ID, original.ChannelID)
+	is.True(video.CreatedAt.Equal(original.CreatedAt))
 
 	_, err = c.CreateUser(ctx, "viewer", "viewer")
 	is.NoErr(err)
@@ -76,11 +100,11 @@ func setupVideoOrderFixture(t *testing.T) *postgresClient {
 	is := is.New(t)
 
 	client := newTestClient(t)
-	db := client.db
+	ctx := t.Context()
 
 	now := time.Date(2026, 2, 8, 12, 0, 0, 0, time.UTC)
-	_, err := db.Exec(
-		`INSERT INTO channels (id, created_at, updated_at, title, description, thumbnail, feed_updated_at, uploads_playlist_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+	_, err := client.conn.Exec(ctx,
+		`INSERT INTO channels (id, created_at, updated_at, title, description, thumbnail, feed_updated_at, uploads_playlist_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		"channel-1",
 		now,
 		now,
@@ -121,8 +145,8 @@ func setupVideoOrderFixture(t *testing.T) *postgresClient {
 	}
 
 	for _, v := range rows {
-		_, err = db.Exec(
-			`INSERT INTO videos (id, created_at, updated_at, title, description, duration, published_at, private, type, channel_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+		_, err = client.conn.Exec(ctx,
+			`INSERT INTO videos (id, created_at, updated_at, title, description, duration, published_at, private, type, channel_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			v.id,
 			v.createdAt,
 			now,

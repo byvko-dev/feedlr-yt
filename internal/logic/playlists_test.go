@@ -8,13 +8,84 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aarondl/null/v9"
 	"github.com/cufee/feedlr-yt/internal/api/youtube"
 	"github.com/cufee/feedlr-yt/internal/api/youtube/auth"
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/database/dbtest"
 	"github.com/cufee/feedlr-yt/internal/database/models"
 	"github.com/matryer/is"
+	"go.laravel.com/db"
+	"go.laravel.com/db/postgres"
+	"go.laravel.com/model"
 )
+
+func TestPlaylistSummariesAndMembershipBatchOwnedPlaylists(t *testing.T) {
+	is := is.New(t)
+	ctx := t.Context()
+	queries := 0
+	conn, err := db.Open(db.Config{
+		URL:      dbtest.URL(t),
+		Listener: func(context.Context, db.ExecutedQuery) { queries++ },
+	}, postgres.Driver)
+	is.NoErr(err)
+	t.Cleanup(func() { conn.Close() })
+	c := database.New(conn)
+	library := &Library{DB: c}
+	for _, id := range []string{"viewer", "other"} {
+		_, err := c.CreateUser(ctx, id, id)
+		is.NoErr(err)
+	}
+	is.NoErr(c.UpsertChannel(ctx, &models.Channel{ID: "channel"}))
+	for _, id := range []string{"shared", "visible"} {
+		is.NoErr(c.UpsertVideos(ctx, &models.Video{ID: id, ChannelID: "channel", Type: "video", Duration: 100}))
+	}
+	is.NoErr(c.UpsertView(ctx, &models.View{UserID: "viewer", VideoID: "shared", Progress: 50, Hidden: null.BoolFrom(true)}))
+	is.NoErr(c.UpsertView(ctx, &models.View{UserID: "other", VideoID: "shared", Progress: 90}))
+	two := &models.Playlist{ID: "two", UserID: "viewer", Slug: "two", UpdatedAt: time.Unix(200, 0)}
+	for _, playlist := range []*models.Playlist{
+		two,
+		{ID: "one", UserID: "viewer", Slug: "one", UpdatedAt: time.Unix(100, 0)},
+		{ID: "other", UserID: "other", Slug: "one"},
+		database.NewWatchLaterPlaylist("viewer"),
+	} {
+		is.NoErr(c.CreatePlaylist(ctx, playlist))
+		// Seed positions without changing the playlists' updated_at ordering.
+		is.NoErr(model.Create(conn.Context(ctx), &models.PlaylistItem{
+			ID: playlist.ID + "-shared", PlaylistID: playlist.ID, VideoID: "shared", Position: 1,
+		}))
+	}
+	is.NoErr(model.Create(conn.Context(ctx), &models.PlaylistItem{
+		ID: "two-visible", PlaylistID: two.ID, VideoID: "visible", Position: 0,
+	}))
+
+	queries = 0
+	playlists, err := c.GetPlaylistSummaries(ctx, "viewer")
+	is.NoErr(err)
+	is.Equal(queries, 1)
+	is.Equal(len(playlists), 2)
+	is.Equal(playlists[0].ID, "two")
+	is.Equal(playlists[0].ThumbnailVideoID, "visible")
+	is.Equal(playlists[0].VideoCount, 2)
+	is.Equal(playlists[0].Progress, 25)
+	is.Equal(playlists[1].ID, "one")
+	is.Equal(playlists[1].Progress, 50)
+
+	queries = 0
+	membership, err := c.GetVideoPlaylistIDs(ctx, "viewer", "shared")
+	is.NoErr(err)
+	is.Equal(queries, 1)
+	is.Equal(membership, []string{"one", "two"})
+
+	queries = 0
+	page, err := library.GetPlaylistPageProps(ctx, two)
+	is.NoErr(err)
+	is.Equal(queries, 4) // items, videos, channels, views; no second playlist lookup
+	is.Equal(page.Playlist, playlists[0])
+	is.Equal(len(page.Videos), 1)
+	is.Equal(page.Videos[0].ID, "visible")
+	is.Equal(page.Videos[0].Channel.ID, "channel")
+}
 
 type playlistTransport func(*http.Request) (*http.Response, error)
 
@@ -43,7 +114,9 @@ func TestSyncYouTubePlaylistPreservesEditsDuringFetch(t *testing.T) {
 				return nil, err
 			}
 		}
-		if err := library.UpdateUserPlaylist(ctx, user.ID, playlist.ID, "Edited", "New description"); err != nil {
+		edited := *playlist
+		edited.Name, edited.Description = "Edited", "New description"
+		if err := db.UpdatePlaylist(ctx, &edited); err != nil {
 			return nil, err
 		}
 		body := `{"items":[
@@ -57,10 +130,10 @@ func TestSyncYouTubePlaylistPreservesEditsDuringFetch(t *testing.T) {
 	library.YouTube, err = youtube.NewClientWithHTTPClient("test", &auth.Client{}, httpClient, nil)
 	is.NoErr(err)
 
-	added, err := library.SyncYouTubePlaylist(ctx, user.ID, playlist.ID)
+	added, err := library.SyncYouTubePlaylist(ctx, playlist)
 	is.NoErr(err)
 	is.Equal(added, 2)
-	items, err := db.GetPlaylistItems(ctx, playlist.ID, database.PlaylistItem.OrderByPosition())
+	items, err := db.GetPlaylistItems(ctx, playlist.ID)
 	is.NoErr(err)
 	want := []string{"manual", "shared", "first", "second"}
 	is.Equal(len(items), len(want))
@@ -68,8 +141,11 @@ func TestSyncYouTubePlaylistPreservesEditsDuringFetch(t *testing.T) {
 		is.Equal(items[i].VideoID, id)
 		is.Equal(items[i].Position, int64(i))
 	}
-	updated, err := db.GetPlaylistByID(ctx, playlist.ID)
+	updated, err := db.GetPlaylistBySlug(ctx, user.ID, playlist.Slug)
 	is.NoErr(err)
+	is.True(playlist.UpdatedAt.Equal(updated.UpdatedAt))
+	is.Equal(playlist.Name, updated.Name)
+	is.Equal(playlist.Description, updated.Description)
 	is.Equal(updated.Name, "Edited")
 	is.Equal(updated.Description, "New description")
 }

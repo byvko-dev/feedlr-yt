@@ -23,7 +23,7 @@ func TestDesiredMembershipIsAtomicAcrossConnectionsAndDoesNotEvictOnRepeat(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = clients[0].db.ExecContext(ctx, "UPDATE playlists SET max_size=2 WHERE id=$1", p.ID); err != nil {
+	if _, err = clients[0].conn.Exec(ctx, "UPDATE playlists SET max_size=2 WHERE id=?", p.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = clients[0].SetWatchLaterMembership(ctx, "viewer", "episode-1", true); err != nil {
@@ -46,7 +46,8 @@ func TestDesiredMembershipIsAtomicAcrossConnectionsAndDoesNotEvictOnRepeat(t *te
 			t.Fatal(err)
 		}
 	}
-	if count, err := clients[0].GetPlaylistItemCount(ctx, p.ID); err != nil || count != 2 {
+	items := playlistItems(p.ID).On(clients[0].conn)
+	if count, err := items.Count(ctx); err != nil || count != 2 {
 		t.Fatalf("repeated desired state evicted another item: count=%d err=%v", count, err)
 	}
 	affected, err := clients[0].SetWatchLaterMembership(ctx, "viewer", "episode-2", true)
@@ -56,7 +57,7 @@ func TestDesiredMembershipIsAtomicAcrossConnectionsAndDoesNotEvictOnRepeat(t *te
 	if len(affected) != 2 || affected[0] != "episode-2" {
 		t.Fatalf("capacity eviction missing from response: %v", affected)
 	}
-	if count, err := clients[0].GetPlaylistItemCount(ctx, p.ID); err != nil || count != 2 {
+	if count, err := items.Count(ctx); err != nil || count != 2 {
 		t.Fatalf("capacity exceeded: %d %v", count, err)
 	}
 	if _, err := clients[0].SetPlaylistMembership(ctx, "other", p.ID, "episode-2", false); !errors.Is(err, sql.ErrNoRows) {
@@ -73,7 +74,7 @@ func TestPatchViewPreservesConcurrentVisibilityAndRemovesCompletedWatchLater(t *
 	if _, err := clients[0].CreateUser(ctx, "viewer", "viewer"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := clients[0].db.ExecContext(ctx, "UPDATE videos SET duration=3600 WHERE id='episode-0'"); err != nil {
+	if _, err := clients[0].conn.Exec(ctx, "UPDATE videos SET duration=3600 WHERE id='episode-0'"); err != nil {
 		t.Fatal(err)
 	}
 	hidden := true
@@ -116,32 +117,42 @@ func TestPatchViewPreservesConcurrentVisibilityAndRemovesCompletedWatchLater(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	if present, err := clients[0].IsVideoInPlaylist(ctx, p.ID, "episode-0"); err != nil || present {
+	if present, err := playlistItems(p.ID).On(clients[0].conn).WhereEq("video_id", "episode-0").Exists(ctx); err != nil || present {
 		t.Fatalf("completed item still pinned: %v %v", present, err)
 	}
 }
 
 func TestSettingsPatchPreservesUnrelatedAndConcurrentFields(t *testing.T) {
-	clients := podcastProcessingFixture(t, 0)
-	ctx := context.Background()
+	clients := newTestClients(t, 2)
+	ctx := t.Context()
 	if _, err := clients[0].CreateUser(ctx, "viewer", "viewer"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := clients[0].db.ExecContext(ctx, `INSERT INTO settings(id,user_id,data,created_at,updated_at) VALUES ('preferences','viewer',$1,now(),now())`, []byte(`{"PlayerVolume":100,"SponsorBlock":{"SponsorBlockEnabled":true,"SelectedSponsorBlockCategories":["sponsor"]},"PodcastSegments":{"Enabled":true,"SelectedCategories":["intro"]},"FuturePreference":"preserved"}`)); err != nil {
+	initial, err := clients[0].GetOrCreateUserSettings(ctx, "viewer", []byte(`{
+		"PlayerVolume":100, "FuturePreference":"preserved",
+		"SponsorBlock":{"SponsorBlockEnabled":true,"SelectedSponsorBlockCategories":["sponsor"],"FutureID":9007199254740993},
+		"PodcastSegments":{"Enabled":null,"SelectedCategories":["intro"],"FutureField":null}
+	}`))
+	if err != nil {
 		t.Fatal(err)
 	}
-	volume := 0
-	categories := []string{"selfpromo"}
+	if initial.CreatedAt.IsZero() || !initial.CreatedAt.Equal(initial.UpdatedAt) {
+		t.Fatalf("unexpected initial timestamps: %v %v", initial.CreatedAt, initial.UpdatedAt)
+	}
 	var wg sync.WaitGroup
 	errs := make(chan error, 2)
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		errs <- clients[0].PatchUserSettings(ctx, "viewer", SettingsPatch{Volume: &volume})
+		errs <- clients[0].PatchUserSettings(ctx, "viewer", SettingsPatch{
+			Volume: new(0), SponsorEnabled: new(false), TogglePodcastEnabled: true,
+		})
 	}()
 	go func() {
 		defer wg.Done()
-		errs <- clients[1].PatchUserSettings(ctx, "viewer", SettingsPatch{SponsorCategories: &categories})
+		errs <- clients[1].PatchUserSettings(ctx, "viewer", SettingsPatch{
+			SponsorCategories: &[]string{"selfpromo"}, PodcastCategories: &[]string{},
+		})
 	}()
 	wg.Wait()
 	close(errs)
@@ -150,13 +161,24 @@ func TestSettingsPatchPreservesUnrelatedAndConcurrentFields(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	var gotVolume int
-	var category, future string
-	if err := clients[0].db.QueryRowContext(ctx, `SELECT (j->>'PlayerVolume')::int, j#>>'{SponsorBlock,SelectedSponsorBlockCategories,0}', j->>'FuturePreference' FROM (SELECT convert_from(data, 'UTF8')::jsonb AS j FROM settings WHERE user_id='viewer') s`).Scan(&gotVolume, &category, &future); err != nil {
+	got, err := clients[0].GetUserSettings(ctx, "viewer")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if gotVolume != 0 || category != "selfpromo" || future != "preserved" {
-		t.Fatalf("lost partial update: %d %s %s", gotVolume, category, future)
+	if !got.CreatedAt.Equal(initial.CreatedAt) || !got.UpdatedAt.Equal(initial.UpdatedAt) {
+		t.Fatalf("patch changed timestamps: %v %v", got.CreatedAt, got.UpdatedAt)
+	}
+	const want = `{
+		"PlayerVolume":0, "FuturePreference":"preserved",
+		"SponsorBlock":{"SponsorBlockEnabled":false,"SelectedSponsorBlockCategories":["selfpromo"],"FutureID":9007199254740993},
+		"PodcastSegments":{"Enabled":false,"SelectedCategories":[],"FutureField":null}
+	}`
+	var matches bool
+	if err := clients[0].conn.SelectOneInto(ctx, &matches, `SELECT ?::jsonb = ?::jsonb`, string(got.Data), want); err != nil {
+		t.Fatal(err)
+	}
+	if !matches {
+		t.Fatalf("got settings %s, want %s", got.Data, want)
 	}
 }
 
@@ -246,7 +268,7 @@ func TestConcurrentPlaylistMovesKeepEveryPositionUnique(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	items, err := clients[0].GetPlaylistItems(ctx, pl.ID, PlaylistItem.OrderByPosition())
+	items, err := clients[0].GetPlaylistItems(ctx, pl.ID)
 	if err != nil {
 		t.Fatal(err)
 	}

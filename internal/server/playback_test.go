@@ -64,7 +64,7 @@ type fakePlaybackDB struct {
 func (d *fakePlaybackDB) GetUserViews(context.Context, string, ...string) ([]*models.View, error) {
 	return []*models.View{{VideoID: "abcdefghijk", Progress: d.progress}}, nil
 }
-func (d *fakePlaybackDB) GetVideoByID(context.Context, string, ...database.VideoQuery) (*models.Video, error) {
+func (d *fakePlaybackDB) GetVideoByID(context.Context, string, ...string) (*models.Video, error) {
 	return &models.Video{Duration: d.duration, Type: d.kind}, nil
 }
 

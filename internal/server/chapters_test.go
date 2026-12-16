@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/cufee/feedlr-yt/internal/api/youtube"
-	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/database/models"
 )
 
@@ -117,7 +116,7 @@ type chapterTestDB struct {
 	err   error
 }
 
-func (d chapterTestDB) GetVideoByID(context.Context, string, ...database.VideoQuery) (*models.Video, error) {
+func (d chapterTestDB) GetVideoByID(context.Context, string, ...string) (*models.Video, error) {
 	return d.video, d.err
 }
 

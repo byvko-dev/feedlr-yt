@@ -29,7 +29,7 @@ func TestSessionRefreshCannotRestoreConsumedChallengeOrRevokedSession(t *testing
 		}
 		// Commit the security change while another connection tries to refresh.
 		// The open transaction models the consume/logout transaction boundary.
-		conn, err := clients[0].db.Conn(ctx)
+		conn, err := clients[0].conn.Pool().Conn(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -52,10 +52,11 @@ func TestSessionRefreshCannotRestoreConsumedChallengeOrRevokedSession(t *testing
 		}()
 		// Wait for refresh to acquire its connection before releasing the row lock.
 		deadline := time.Now().Add(time.Second)
-		for clients[1].db.Stats().InUse == 0 && time.Now().Before(deadline) {
+		pool := clients[1].conn.Pool()
+		for pool.Stats().InUse == 0 && time.Now().Before(deadline) {
 			time.Sleep(time.Millisecond)
 		}
-		if clients[1].db.Stats().InUse == 0 {
+		if pool.Stats().InUse == 0 {
 			t.Fatal("refresh never acquired an independent database connection")
 		}
 		if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
@@ -77,13 +78,12 @@ func TestSessionRefreshCannotRestoreConsumedChallengeOrRevokedSession(t *testing
 		} else if refreshed.err != nil || string(refreshed.s.Meta) != string(consumed) || refreshed.s.UserID.String != "viewer" {
 			t.Fatalf("refresh returned stale security fields: %+v %v", refreshed.s, refreshed.err)
 		}
-		var gotDeleted bool
-		var gotMeta []byte
-		if err := clients[0].db.QueryRowContext(ctx, "SELECT deleted,meta FROM sessions WHERE id=$1", id).Scan(&gotDeleted, &gotMeta); err != nil {
+		var got models.Session
+		if err := clients[0].conn.SelectOneInto(ctx, &got, "SELECT deleted,meta FROM sessions WHERE id=?", id); err != nil {
 			t.Fatal(err)
 		}
-		if gotDeleted != deleted || string(gotMeta) != string(consumed) {
-			t.Fatalf("refresh restored security state: deleted=%v meta=%s", gotDeleted, gotMeta)
+		if got.Deleted != deleted || string(got.Meta) != string(consumed) {
+			t.Fatalf("refresh restored security state: deleted=%v meta=%s", got.Deleted, got.Meta)
 		}
 	}
 }

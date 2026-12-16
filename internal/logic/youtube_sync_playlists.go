@@ -6,7 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cufee/feedlr-yt/internal/api/youtube"
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/database/models"
 	"github.com/pkg/errors"
@@ -55,7 +54,7 @@ func (s *YouTubeSyncService) playlistSources(ctx context.Context, account *model
 	if err != nil && !database.IsErrNotFound(err) {
 		return nil, err
 	}
-	if err == nil {
+	if err == nil && watchLater.System {
 		playlists = append(playlists, watchLater)
 	}
 	for _, playlist := range playlists {
@@ -115,38 +114,17 @@ func (s *YouTubeSyncService) syncPlaylists(ctx context.Context, service *ytv3.Se
 	return nil
 }
 
-func (s *YouTubeSyncService) playlistSourceVideos(ctx context.Context, source youtubePlaylistSource) ([]string, error) {
-	if source.playlist == nil {
-		return source.feed, nil
-	}
-	opts := []database.PlaylistItemQuery{database.PlaylistItem.WithVideo()}
-	if source.playlist.Slug != WatchLaterSlug || !source.playlist.System {
-		opts = append(opts, database.PlaylistItem.OrderByPosition())
-	}
-	items, err := s.db.GetPlaylistItems(ctx, source.playlist.ID, opts...)
-	if err != nil {
-		return nil, err
-	}
-	var desired []string
-	seen := make(map[string]bool, len(items))
-	for _, item := range items {
-		if item.VideoID == "" || seen[item.VideoID] || item.R == nil || item.R.Video == nil {
-			continue
-		}
-		video := item.R.Video
-		if video.Type == string(youtube.VideoTypePodcastEpisode) || video.Private {
-			continue
-		}
-		seen[item.VideoID] = true
-		desired = append(desired, item.VideoID)
-	}
-	return desired, nil
-}
-
 func (s *YouTubeSyncService) syncPlaylistSource(ctx context.Context, service *ytv3.Service, account *models.YoutubeSyncAccount, source youtubePlaylistSource, callsLeft *int) error {
-	desired, err := s.playlistSourceVideos(ctx, source)
-	if err != nil {
-		return err
+	desired := source.feed
+	var err error
+	if source.playlist != nil {
+		desired, err = s.db.GetPlaylistExportVideoIDs(ctx, source.playlist)
+		if database.IsErrNotFound(err) {
+			return nil // Deleted since enumeration, not an empty playlist to mirror.
+		}
+		if err != nil {
+			return err
+		}
 	}
 	state := source.state
 	create := func() error {

@@ -135,11 +135,18 @@ func (m *mockTVSyncStore) PatchViewState(_ context.Context, _, _ string, patch d
 	return database.ViewState{Progress: *patch.Progress}, nil
 }
 
-func (m *mockTVSyncStore) GetUserSettings(_ context.Context, _ string) (*models.Setting, error) {
+func (m *mockTVSyncStore) GetUserSettings(ctx context.Context, userID string) (*models.Setting, error) {
+	return m.GetOrCreateUserSettings(ctx, userID, nil)
+}
+
+func (m *mockTVSyncStore) GetOrCreateUserSettings(_ context.Context, userID string, defaults []byte) (*models.Setting, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.settings == nil {
-		return nil, sql.ErrNoRows
+		if defaults == nil {
+			return nil, sql.ErrNoRows
+		}
+		m.settings = &models.Setting{UserID: userID, Data: append([]byte(nil), defaults...)}
 	}
 	cp := *m.settings
 	cp.Data = append([]byte(nil), m.settings.Data...)

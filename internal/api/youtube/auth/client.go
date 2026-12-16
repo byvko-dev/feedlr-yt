@@ -17,7 +17,7 @@ import (
 // ConfigurationStore persists only the device login, not user OAuth credentials.
 type ConfigurationStore interface {
 	GetConfiguration(context.Context, string) (*models.AppConfiguration, error)
-	UpsertConfiguration(context.Context, *models.AppConfiguration) (*models.AppConfiguration, error)
+	UpsertConfiguration(context.Context, models.AppConfiguration) error
 }
 
 type Client struct {

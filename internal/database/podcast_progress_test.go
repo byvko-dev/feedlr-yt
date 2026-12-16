@@ -75,7 +75,7 @@ func TestPodcastProgressPublicationFencesOwnershipAndPreservesRetrySegments(t *t
 	if ok, err := clients[0].UpdatePodcastProcessingJob(ctx, job.ID, job.Token, "scanning", job.TranscriptHash, aggregate.ID, 1200000); !ok || err != nil {
 		t.Fatalf("restore aggregate link: %v, %v", ok, err)
 	}
-	if _, err := clients[0].db.ExecContext(ctx, `UPDATE podcast_processing_jobs SET lease_until_ms = 0 WHERE id = $1`, job.ID); err != nil {
+	if _, err := clients[0].conn.Exec(ctx, `UPDATE podcast_processing_jobs SET lease_until_ms = 0 WHERE id = ?`, job.ID); err != nil {
 		t.Fatal(err)
 	}
 	if ok, err := clients[1].PublishPodcastSegmentAnalysis(ctx, job.ID, job.Token, aggregate.ID, canonical); ok || err != nil {
@@ -134,7 +134,7 @@ func TestPodcastProgressPublicationRollsBackErrorsAndExpiryDuringReplacement(t *
 	if ok, err := clients[0].PublishPodcastSegmentAnalysis(ctx, job.ID, job.Token, aggregate.ID, first); !ok || err != nil {
 		t.Fatalf("initial publication: %v, %v", ok, err)
 	}
-	_, err := clients[0].db.ExecContext(ctx, `CREATE FUNCTION reject_podcast_segment() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'test insertion failure'; END$$;
+	_, err := clients[0].conn.Unprepared(ctx, `CREATE FUNCTION reject_podcast_segment() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'test insertion failure'; END$$;
 		CREATE TRIGGER reject_podcast_segment BEFORE INSERT ON podcast_episode_segments
 		FOR EACH ROW WHEN (NEW.reason = 'reject') EXECUTE FUNCTION reject_podcast_segment()`)
 	if err != nil {
@@ -145,7 +145,7 @@ func TestPodcastProgressPublicationRollsBackErrorsAndExpiryDuringReplacement(t *
 		t.Fatalf("insertion failure was not rolled back: %v, %v", ok, err)
 	}
 	assertPodcastAggregateSegments(t, clients[0], aggregate, first)
-	_, err = clients[0].db.ExecContext(ctx, `CREATE FUNCTION expire_podcast_owner() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN UPDATE podcast_processing_jobs SET lease_until_ms = 0 WHERE analysis_id = NEW.analysis_id; RETURN NULL; END$$;
+	_, err = clients[0].conn.Unprepared(ctx, `CREATE FUNCTION expire_podcast_owner() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN UPDATE podcast_processing_jobs SET lease_until_ms = 0 WHERE analysis_id = NEW.analysis_id; RETURN NULL; END$$;
 		CREATE TRIGGER expire_podcast_owner AFTER INSERT ON podcast_episode_segments
 		FOR EACH ROW WHEN (NEW.reason = 'expire') EXECUTE FUNCTION expire_podcast_owner()`)
 	if err != nil {
@@ -206,7 +206,7 @@ func TestPodcastProgressAggregateInputsFenceExpiredAndReplacedOwners(t *testing.
 	if ok, err := clients[0].UpdatePodcastProcessingJob(ctx, job.ID, job.Token, "scanning", job.TranscriptHash, aggregate.ID, 1200000); !ok || err != nil {
 		t.Fatalf("restore aggregate link: %v, %v", ok, err)
 	}
-	if _, err := clients[0].db.ExecContext(ctx, `UPDATE podcast_processing_jobs SET lease_until_ms = 0 WHERE id = $1`, job.ID); err != nil {
+	if _, err := clients[0].conn.Exec(ctx, `UPDATE podcast_processing_jobs SET lease_until_ms = 0 WHERE id = ?`, job.ID); err != nil {
 		t.Fatal(err)
 	}
 	if ok, err := clients[1].SetPodcastProcessingAnalysisInputs(ctx, job.ID, job.Token, aggregate.ID, nil); ok || err != nil {
@@ -241,7 +241,7 @@ func TestPodcastProgressAggregateInputsRollBackExpiryDuringWrite(t *testing.T) {
 	if ok, err := clients[0].SetPodcastProcessingAnalysisInputs(ctx, job.ID, job.Token, aggregate.ID, nil); !ok || err != nil {
 		t.Fatalf("default input JSON was not accepted: %v, %v", ok, err)
 	}
-	_, err := clients[0].db.ExecContext(ctx, `CREATE FUNCTION expire_podcast_input_owner() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN UPDATE podcast_processing_jobs SET lease_until_ms = 0 WHERE analysis_id = NEW.id; RETURN NULL; END$$;
+	_, err := clients[0].conn.Unprepared(ctx, `CREATE FUNCTION expire_podcast_input_owner() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN UPDATE podcast_processing_jobs SET lease_until_ms = 0 WHERE analysis_id = NEW.id; RETURN NULL; END$$;
 		CREATE TRIGGER expire_podcast_input_owner AFTER UPDATE OF input_json ON podcast_segment_analyses
 		FOR EACH ROW WHEN (convert_from(NEW.input_json, 'UTF8') LIKE '%expire%') EXECUTE FUNCTION expire_podcast_input_owner()`)
 	if err != nil {

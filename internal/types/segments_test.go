@@ -10,7 +10,7 @@ import (
 
 func TestPlayerSegmentsPreservePrecisionAndCategory(t *testing.T) {
 	var props VideoPlayerProps
-	err := props.AddSegments(
+	props.AddSegments(
 		sponsorblock.Segment{Segment: []float64{20.5, 40.25}, Category: "sponsor"},
 		sponsorblock.Segment{Segment: []float64{41.75, 50.1}, Category: "selfpromo"},
 		sponsorblock.Segment{Segment: []float64{math.NaN(), 20}},
@@ -20,11 +20,12 @@ func TestPlayerSegmentsPreservePrecisionAndCategory(t *testing.T) {
 		sponsorblock.Segment{Segment: []float64{20, 20}},
 		sponsorblock.Segment{Segment: []float64{20}},
 	)
+	data, err := json.Marshal(props.SkipSegments)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var segments []SegmentProps
-	if err := json.Unmarshal([]byte(props.SkipSegmentsJSON), &segments); err != nil {
+	if err := json.Unmarshal(data, &segments); err != nil {
 		t.Fatal(err)
 	}
 	if len(segments) != 2 || segments[0].Start != 20.5 || segments[0].End != 40.25 || segments[0].Category != "sponsor" || segments[1].Category != "selfpromo" {

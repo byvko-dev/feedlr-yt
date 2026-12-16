@@ -57,7 +57,7 @@ func TestFrontendLoginRedirectUsesReadOnlySession(t *testing.T) {
 		t.Fatal(err)
 	}
 	u := testFrontend(t, frontendFixture(), nil)
-	api := webapi.New(u.library, sc, nil, nil, nil, nil)
+	api := webapi.New(u.library, sc, nil, nil, nil)
 	app := frontendClient(t, u, auth.Via(api.Identify).Optional())
 	for _, path := range []string{"/", "/login"} {
 		app.WithCookie("session_id", "active").Get(path).AssertFound().AssertRedirect("/app").
@@ -68,10 +68,10 @@ func TestFrontendLoginRedirectUsesReadOnlySession(t *testing.T) {
 
 type metadataFixtureDB struct{ database.Client }
 
-func (metadataFixtureDB) GetVideoByID(context.Context, string, ...database.VideoQuery) (*models.Video, error) {
+func (metadataFixtureDB) GetVideoByID(context.Context, string, ...string) (*models.Video, error) {
 	return &models.Video{ID: "abcdefghijk", ChannelID: "creator", Title: "A title &amp; a story", Description: "<p>A clear &amp; useful description</p><script>alert(1)</script>", Duration: 125}, nil
 }
-func (metadataFixtureDB) GetChannel(context.Context, string, ...database.ChannelQuery) (*models.Channel, error) {
+func (metadataFixtureDB) GetChannel(context.Context, string, ...string) (*models.Channel, error) {
 	return &models.Channel{ID: "creator", Title: "A creator", Description: "A channel description"}, nil
 }
 
@@ -103,11 +103,11 @@ func TestFrontendMetadataLookupIsBounded(t *testing.T) {
 
 type metadataOutageDB struct{ metadataFixtureDB }
 
-func (db metadataOutageDB) GetVideoByID(ctx context.Context, id string, queries ...database.VideoQuery) (*models.Video, error) {
+func (db metadataOutageDB) GetVideoByID(ctx context.Context, id string, relations ...string) (*models.Video, error) {
 	if id != "abcdefghijk" {
 		return nil, sql.ErrNoRows
 	}
-	return db.metadataFixtureDB.GetVideoByID(ctx, id, queries...)
+	return db.metadataFixtureDB.GetVideoByID(ctx, id, relations...)
 }
 
 func occupyMetadataWorkers(t *testing.T, u *Frontend) {

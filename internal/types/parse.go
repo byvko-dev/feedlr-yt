@@ -7,14 +7,6 @@ import (
 	"github.com/cufee/feedlr-yt/internal/database/models"
 )
 
-func VideoToProps(video youtube.Video, channel ChannelProps) VideoProps {
-	video.Title = NormalizeVideoTitle(video.Title, video.Type, video.ID)
-	return VideoProps{
-		Video:   video,
-		Channel: channel,
-	}
-}
-
 func VideoModelToProps(video *models.Video, channel ChannelProps) VideoProps {
 	videoType := youtube.VideoType(video.Type)
 	props := VideoProps{
@@ -42,44 +34,18 @@ func VideoModelToProps(video *models.Video, channel ChannelProps) VideoProps {
 }
 
 func ChannelModelToProps(channel *models.Channel) ChannelProps {
-	return ChannelProps{
+	props := ChannelProps{
 		Channel: youtube.Channel{
 			ID:          channel.ID,
 			Title:       channel.Title,
 			Thumbnail:   channel.Thumbnail,
 			Description: channel.Description,
 		},
-		Favorite:      false, // This requires an additional query to subscriptions
 		FeedUpdatedAt: channel.FeedUpdatedAt,
-		IsPodcast:     channel.R.GetPodcastShow() != nil,
+		IsPodcast:     channel.PodcastShow != nil,
 	}
-}
-
-func SubscriptionChannelModelToProps(sub *models.Subscription) ChannelProps {
-	c := ChannelModelToProps(sub.R.Channel)
-	c.Favorite = sub.Favorite
-	c.VideoFilter = VideoFilter(sub.VideoFilter)
-	return c
-}
-
-func PlaylistModelToProps(p *models.Playlist, count int, progress int, thumbnailVideoID string) PlaylistProps {
-	return PlaylistProps{
-		ID:                p.ID,
-		Name:              p.Name,
-		Description:       p.Description,
-		Slug:              p.Slug,
-		VideoCount:        count,
-		Progress:          progress,
-		ThumbnailVideoID:  thumbnailVideoID,
-		YouTubePlaylistID: p.YoutubePlaylistID.String,
-		UpdatedAt:         p.UpdatedAt,
+	if channel.PodcastShow != nil {
+		props.FeedURL = channel.PodcastShow.FeedURL
 	}
-}
-
-func PasskeyToProps(record *models.Passkey) PasskeyProps {
-	return PasskeyProps{
-		ID:        record.ID,
-		Label:     record.Label,
-		CreatedAt: record.CreatedAt,
-	}
+	return props
 }

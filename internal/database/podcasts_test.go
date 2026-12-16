@@ -17,7 +17,7 @@ func TestPodcastFeedRefreshKeepsShowIdentityAndSubscriptions(t *testing.T) {
 	for _, id := range []string{"subscribed", "other"} {
 		is.NoErr(c.UpsertChannel(ctx, &models.Channel{ID: id}))
 		is.NoErr(c.UpsertPodcastShow(ctx, &models.PodcastShow{
-			ChannelID: id, CreatedAt: created, FeedURL: "https://example.test/" + id, Etag: null.StringFrom("old"),
+			ID: id, CreatedAt: created, FeedURL: "https://example.test/" + id, Etag: null.StringFrom("old"),
 		}))
 	}
 	for _, id := range []string{"first", "second"} {
@@ -29,8 +29,8 @@ func TestPodcastFeedRefreshKeepsShowIdentityAndSubscriptions(t *testing.T) {
 	show, err := c.GetPodcastShow(ctx, "subscribed")
 	is.NoErr(err)
 	is.Equal(show.Etag, null.StringFrom("old"))
-	is.NoErr(c.SavePodcastFeedAlias(ctx, show.FeedURL, show.ChannelID))
-	updated := &models.PodcastShow{ChannelID: show.ChannelID, FeedURL: "https://example.test/new", LastModified: null.StringFrom("today")}
+	is.NoErr(c.SavePodcastFeedAlias(ctx, show.FeedURL, show.ID))
+	updated := &models.PodcastShow{ID: show.ID, FeedURL: "https://example.test/new", LastModified: null.StringFrom("today")}
 	is.NoErr(c.UpsertPodcastShow(ctx, updated))
 	stored, err := c.GetPodcastShowByFeedURL(ctx, updated.FeedURL)
 	is.NoErr(err)
@@ -39,8 +39,8 @@ func TestPodcastFeedRefreshKeepsShowIdentityAndSubscriptions(t *testing.T) {
 	is.Equal(stored.LastModified, updated.LastModified)
 	alias, err := c.GetPodcastFeedAlias(ctx, "HTTPS://EXAMPLE.TEST/subscribed#section")
 	is.NoErr(err)
-	is.Equal(alias, stored.ChannelID)
+	is.Equal(alias, stored.ID)
 	ids, err := c.SubscribedPodcastShowChannelIDs(ctx)
 	is.NoErr(err)
-	is.Equal(ids, []string{show.ChannelID})
+	is.Equal(ids, []string{show.ID})
 }

@@ -2,145 +2,52 @@ package database
 
 import (
 	"context"
-	"database/sql"
+	"errors"
 	"time"
 
 	"github.com/aarondl/null/v9"
 	"github.com/cufee/feedlr-yt/internal/database/models"
-	"github.com/pkg/errors"
 	"go.laravel.com/db"
+	"go.laravel.com/model"
 )
 
 type VideosClient interface {
-	GetVideoByID(ctx context.Context, id string, o ...VideoQuery) (*models.Video, error)
-	FindVideos(ctx context.Context, o ...VideoQuery) ([]*models.Video, error)
+	GetVideoByID(ctx context.Context, id string, relations ...string) (*models.Video, error)
+	GetChannelVideos(ctx context.Context, channelIDs []string, filter string, limit int) ([]*models.Video, error)
+	GetCachedVideoIDs(ctx context.Context, channelID string, limit int) ([]string, error)
 	UpsertVideos(ctx context.Context, videos ...*models.Video) error
-	TouchVideoUpdatedAt(ctx context.Context, id string) error
 }
 
-type VideoQuery func(o *videoQuery)
-
-type videoQuery struct {
-	withChannel bool
-	limit       int
-	id          []string
-	channels    []string
-	typesIn     []string
-	typesNotIn  []string
-	columns     []string
+func (c *postgresClient) GetVideoByID(ctx context.Context, id string, relations ...string) (*models.Video, error) {
+	return oneRecord(model.Query[models.Video]().With(relations...).Find(c.context(ctx), id))
 }
 
-type videoQuerySlice []VideoQuery
-
-func (s videoQuerySlice) opts() videoQuery {
-	var q videoQuery
-	for _, apply := range s {
-		apply(&q)
-	}
-	return q
+func newestVideos() *model.Builder[models.Video] {
+	return model.Query[models.Video]().OrderByDesc("published_at").OrderByDesc("created_at").OrderByDesc("id")
 }
 
-var Video video
-
-type video struct{}
-
-func (video) WithChannel() VideoQuery {
-	return func(o *videoQuery) {
-		o.withChannel = true
+func (c *postgresClient) GetChannelVideos(ctx context.Context, channelIDs []string, filter string, limit int) ([]*models.Video, error) {
+	if len(channelIDs) == 0 {
+		return nil, nil
 	}
-}
-func (video) Channel(id ...string) VideoQuery {
-	return func(o *videoQuery) {
-		o.channels = append(o.channels, id...)
+	query := newestVideos().WhereIn("channel_id", channelIDs).With("channel")
+	switch filter {
+	case "videos":
+		query = query.WhereEq("type", "video")
+	case "streams":
+		query = query.WhereIn("type", []string{"live_stream", "upcoming_stream", "stream_recording"})
+	default:
+		query = query.WhereNotIn("type", []string{"private", "short"})
 	}
-}
-func (video) TypeEq(types ...string) VideoQuery {
-	return func(o *videoQuery) {
-		o.typesIn = append(o.typesIn, types...)
+	if limit > 0 {
+		query = query.Limit(limit)
 	}
-}
-func (video) TypeNot(types ...string) VideoQuery {
-	return func(o *videoQuery) {
-		o.typesNotIn = append(o.typesNotIn, types...)
-	}
-}
-func (video) ID(id ...string) VideoQuery {
-	return func(o *videoQuery) {
-		o.id = append(o.id, id...)
-	}
-}
-func (video) Limit(limit int) VideoQuery {
-	return func(o *videoQuery) {
-		o.limit = limit
-	}
-}
-func (video) Select(columns ...string) VideoQuery {
-	return func(o *videoQuery) {
-		o.columns = append(o.columns, columns...)
-	}
+	return pointers(query.Get(c.context(ctx)))
 }
 
-func (c *postgresClient) GetVideoByID(ctx context.Context, id string, o ...VideoQuery) (*models.Video, error) {
-	opts := videoQuerySlice(o).opts()
-	v, err := oneRecord(db.Table("videos").Find[models.Video](c.context(ctx), id))
-	if err != nil {
-		return nil, err
-	}
-	if opts.withChannel {
-		if err := c.loadVideoChannels(ctx, []*models.Video{v}); err != nil {
-			return nil, err
-		}
-	}
-	return v, nil
-}
-
-func (c *postgresClient) FindVideos(ctx context.Context, o ...VideoQuery) ([]*models.Video, error) {
-	opts := videoQuerySlice(o).opts()
-	query := db.Table("videos").Select(opts.columns...).
-		OrderByDesc("published_at").OrderByDesc("created_at").OrderByDesc("id")
-	if opts.limit > 0 {
-		query = query.Limit(opts.limit)
-	}
-	if opts.channels != nil {
-		query = query.WhereIn("channel_id", opts.channels)
-	}
-	if opts.typesIn != nil {
-		query = query.WhereIn("type", opts.typesIn)
-	}
-	if opts.typesNotIn != nil {
-		query = query.WhereNotIn("type", opts.typesNotIn)
-	}
-	if opts.id != nil {
-		query = query.WhereIn("id", opts.id)
-	}
-	videos, err := getPointers[models.Video](c.context(ctx), query)
-	if err != nil {
-		return nil, err
-	}
-	if opts.withChannel {
-		if err := c.loadVideoChannels(ctx, videos); err != nil {
-			return nil, err
-		}
-	}
-	return videos, nil
-}
-
-func (c *postgresClient) loadVideoChannels(ctx context.Context, videos []*models.Video) error {
-	channels := make(map[string]*models.Channel)
-	for _, v := range videos {
-		channels[v.ChannelID] = nil
-	}
-	if err := c.loadRelatedChannels(ctx, channels, false); err != nil {
-		return errors.Wrap(err, "failed to load video channel")
-	}
-	for _, v := range videos {
-		ch := channels[v.ChannelID]
-		v.R = &models.VideoRelations{Channel: ch}
-		if ch != nil {
-			ch.R.Videos = append(ch.R.Videos, v)
-		}
-	}
-	return nil
+func (c *postgresClient) GetCachedVideoIDs(ctx context.Context, channelID string, limit int) ([]string, error) {
+	return newestVideos().WhereEq("channel_id", channelID).WhereNe("type", "failed").
+		Limit(limit).Pluck[string](c.context(ctx), "id")
 }
 
 func (c *postgresClient) UpsertVideos(ctx context.Context, videos ...*models.Video) error {
@@ -171,52 +78,33 @@ func (c *postgresClient) UpsertVideos(ctx context.Context, videos ...*models.Vid
 	return nil
 }
 
-func (c *postgresClient) TouchVideoUpdatedAt(ctx context.Context, id string) error {
-	updated, err := db.Table("videos").WhereEq("id", id).Update(c.context(ctx), db.Values{"updated_at": time.Now().UTC()})
-	if err == nil && updated == 0 {
-		return sql.ErrNoRows
-	}
-	return err
-}
-
 type ViewsClient interface {
 	GetUserViews(ctx context.Context, userID string, videoID ...string) ([]*models.View, error)
-	GetRecentUserViews(ctx context.Context, userID string, limit int) ([]*models.View, error)
-	GetRecentUserViewsForVideoType(ctx context.Context, userID, videoType string, exclude bool, limit int) ([]*models.View, error)
+	GetRecentUserViews(ctx context.Context, userID, source string, limit, offset int) ([]*models.View, error)
 	UpsertView(ctx context.Context, view *models.View) error
 }
 
-func userViewsQuery(userID string, limit int) *db.Query {
-	query := db.Table("views").Select("views.*").WhereEq("views.user_id", userID).
-		OrderByDesc("views.updated_at").OrderByDesc("views.id")
-	if limit > 0 {
-		query = query.Limit(limit)
-	}
-	return query
+func userViewsQuery(userID string) *model.Builder[models.View] {
+	return model.Query[models.View]().WhereEq("user_id", userID).OrderByDesc("updated_at").OrderByDesc("id")
 }
 
 func (c *postgresClient) GetUserViews(ctx context.Context, userID string, videoID ...string) ([]*models.View, error) {
-	query := userViewsQuery(userID, 0)
+	query := userViewsQuery(userID)
 	if videoID != nil {
 		query = query.WhereIn("video_id", videoID)
 	}
-	return getPointers[models.View](c.context(ctx), query)
+	return pointers(query.Get(c.context(ctx)))
 }
 
-func (c *postgresClient) GetRecentUserViews(ctx context.Context, userID string, limit int) ([]*models.View, error) {
-	return getPointers[models.View](c.context(ctx), userViewsQuery(userID, limit))
-}
-
-// GetRecentUserViewsForVideoType filters views through their videos before
-// applying the limit, so each source-specific recent feed is complete.
-func (c *postgresClient) GetRecentUserViewsForVideoType(ctx context.Context, userID, videoType string, exclude bool, limit int) ([]*models.View, error) {
-	query := userViewsQuery(userID, limit).Join("videos", "views.video_id", "=", "videos.id")
-	if exclude {
-		query = query.WhereNe("videos.type", videoType)
-	} else {
-		query = query.WhereEq("videos.type", videoType)
+func (c *postgresClient) GetRecentUserViews(ctx context.Context, userID, source string, limit, offset int) ([]*models.View, error) {
+	query := userViewsQuery(userID).With("video.channel")
+	switch source {
+	case "podcasts":
+		query = query.WhereRelationEq("video", "type", "podcast_episode")
+	case "youtube":
+		query = query.WhereRelation("video", "type", "!=", "podcast_episode")
 	}
-	return getPointers[models.View](c.context(ctx), query)
+	return pointers(query.Offset(offset).Limit(limit).Get(c.context(ctx)))
 }
 
 // UpsertView is one statement, so concurrent first views of a video from

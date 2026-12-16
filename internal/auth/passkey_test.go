@@ -1,9 +1,9 @@
 package auth
 
 import (
-	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/database/dbtest"
@@ -16,7 +16,7 @@ func TestLegacyPasskeyLoginUpdatesPersist(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	ctx := context.Background()
+	ctx := t.Context()
 	if _, err := db.CreateUser(ctx, "test-user", "test-user"); err != nil {
 		t.Fatal(err)
 	}
@@ -26,8 +26,7 @@ func TestLegacyPasskeyLoginUpdatesPersist(t *testing.T) {
 	if err := db.SaveUserPasskey(ctx, key); err != nil {
 		t.Fatal(err)
 	}
-	store := NewStore(db, nil)
-	user, err := store.GetUser(ctx, "test-user")
+	user, err := GetUser(ctx, db, "test-user")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,15 +34,37 @@ func TestLegacyPasskeyLoginUpdatesPersist(t *testing.T) {
 	if credential.AttestationFormat != "packed" || credential.AttestationType != "" {
 		t.Fatalf("legacy attestation was not migrated: %+v", credential)
 	}
+	record, ok := user.PasskeyRecord(credential.ID)
+	if !ok {
+		t.Fatal("missing legacy credential snapshot")
+	}
 	credential.Authenticator.SignCount = 2
 	credential.Flags.BackupState = true
-	if err := user.UpdateCredential(credential); err != nil {
+	updated, err := json.Marshal(credential)
+	if err != nil {
 		t.Fatal(err)
 	}
-	for range 2 {
-		if err := store.SaveUser(ctx, &user); err != nil {
-			t.Fatal(err)
-		}
+	challenge := map[string]string{"type": "webauthn-login", "data": "legacy"}
+	meta, err := json.Marshal(challenge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := db.CreateSession(ctx, &models.Session{Meta: meta, ExpiresAt: time.Now().Add(time.Minute)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := db.ConsumeSessionChallenge(ctx, s.ID, challenge); err != nil || !ok {
+		t.Fatalf("claim: %v %v", ok, err)
+	}
+	proof := database.AuthenticationProof{
+		SourceID: s.ID, UserID: user.ID, Claim: database.SessionChallengeClaim(challenge),
+		PasskeyID: record.ID, ExpectedCredential: record.Data, UpdatedCredential: updated,
+	}
+	if _, err := db.AuthenticateSession(ctx, proof); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.AuthenticateSession(ctx, proof); !database.IsErrNotFound(err) {
+		t.Fatalf("replayed session claim: %v", err)
 	}
 	keys, err := db.GetUserPasskeys(ctx, user.ID)
 	if err != nil {

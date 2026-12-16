@@ -29,10 +29,10 @@ func TestInsertAndGetChannels(t *testing.T) {
 	is.True(rc1.Title == c1.Title)
 	is.True(rc1.Description == c1.Description)
 
-	rc2, err := c.GetChannels(context.Background())
+	rc2, err := c.GetChannel(t.Context(), c1.ID, "podcast_show")
 	is.NoErr(err)
-	is.True(len(rc2) == 1)
-	is.True(rc2[0].ID == c1.ID)
+	is.Equal(rc2.ID, c1.ID)
+	is.True(rc2.PodcastShow == nil)
 }
 
 func TestSubscribedChannelsLoadRelationsAndRefreshBySource(t *testing.T) {
@@ -47,18 +47,19 @@ func TestSubscribedChannelsLoadRelationsAndRefreshBySource(t *testing.T) {
 		is.NoErr(err)
 		is.Equal(sub.VideoFilter, "all")
 	}
-	is.NoErr(c.UpsertPodcastShow(ctx, &models.PodcastShow{ChannelID: "podcast", FeedURL: "https://example.test/feed"}))
+	is.NoErr(c.UpsertPodcastShow(ctx, &models.PodcastShow{ID: "podcast", FeedURL: "https://example.test/feed"}))
 
-	subs, err := c.UserSubscriptions(ctx, "viewer", Subscription{}.WithChannel(), Subscription{}.WithChannelPodcastShow(), Subscription{}.WithUser())
+	subs, err := c.UserSubscriptions(ctx, "viewer", "channel.podcast_show")
 	is.NoErr(err)
 	is.Equal(len(subs), 3)
 	for _, sub := range subs {
-		ch := sub.R.Channel
+		ch := sub.Channel
 		is.Equal(ch.ID, sub.ChannelID)
-		is.True(ch.R.Subscriptions[0] == sub)
-		is.Equal(ch.R.PodcastShow != nil, ch.ID == "podcast")
-		is.True(sub.R.User == subs[0].R.User)
-		is.Equal(len(sub.R.User.R.Subscriptions), 3)
+		is.Equal(ch.PodcastShow != nil, ch.ID == "podcast")
+		if ch.PodcastShow != nil {
+			is.Equal(ch.PodcastShow.ID, ch.ID)
+			is.Equal(ch.PodcastShow.FeedURL, "https://example.test/feed")
+		}
 	}
 
 	// Only the five newest uploads count. Including the older backfill would

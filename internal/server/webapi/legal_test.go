@@ -16,7 +16,7 @@ func (f testTransport) RoundTrip(r *http.Request) (*http.Response, error) { retu
 
 func TestLegalDocumentUsesAllowlistBoundsAndSanitizedContent(t *testing.T) {
 	f := newFixture(t)
-	api := New(&logic.Library{DB: f.db}, nil, nil, nil, nil, nil)
+	api := New(&logic.Library{DB: f.db}, nil, nil, nil, nil)
 	f.app = apiApp(t, api)
 	var requested string
 	response := `<h1>Privacy</h1><p>Actual legal text</p><script>alert(1)</script><a href="javascript:alert(1)">bad</a>`

@@ -7,7 +7,6 @@ import (
 
 	"github.com/cufee/feedlr-yt/internal/api/sponsorblock"
 	"github.com/cufee/feedlr-yt/internal/database"
-	"github.com/cufee/feedlr-yt/internal/database/models"
 	"github.com/cufee/feedlr-yt/internal/types"
 )
 
@@ -51,14 +50,7 @@ func GetUserSettings(ctx context.Context, db database.SettingsClient, id string)
 		if err != nil {
 			return types.SettingsPageProps{}, err
 		}
-		if atomic, ok := db.(interface {
-			GetOrCreateUserSettings(context.Context, string, []byte) (*models.Setting, error)
-		}); ok {
-			settings, err = atomic.GetOrCreateUserSettings(ctx, id, data)
-		} else {
-			settings = &models.Setting{UserID: id, Data: data}
-			err = db.UpsertSettings(ctx, settings)
-		}
+		settings, err = db.GetOrCreateUserSettings(ctx, id, data)
 		if err != nil {
 			return types.SettingsPageProps{}, err
 		}

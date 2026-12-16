@@ -27,37 +27,38 @@ const (
 // GetUserVideosProps builds the shared home and YouTube sync feed from local data.
 func GetUserVideosProps(ctx context.Context, db database.Client, userID string) (*types.UserVideoFeedProps, error) {
 	l := Library{DB: db}
-	channels, err := l.GetUserSubscribedChannels(ctx, userID)
+	subs, err := db.UserSubscriptions(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
-	byID := make(map[string]types.ChannelProps, len(channels))
-	ids := make([]string, len(channels))
-	for i, channel := range channels {
-		byID[channel.ID] = channel
-		ids[i] = channel.ID
+	filters := make(map[string]types.VideoFilter, len(subs))
+	ids := make([]string, len(subs))
+	for i, sub := range subs {
+		filters[sub.ChannelID] = types.VideoFilter(sub.VideoFilter)
+		ids[i] = sub.ChannelID
 	}
-	videos, err := l.GetChannelVideos(ctx, homeFeedFetchWindow, ids...)
+	videos, err := l.channelVideos(ctx, homeFeedFetchWindow, types.VideoFilterAll, ids...)
 	if err != nil {
 		return nil, err
 	}
+	// Keep the feed's bytewise ID tie-breaker even on locale-aware databases.
+	slices.SortFunc(videos, func(a, b types.VideoProps) int {
+		return cmp.Or(b.PublishedAt.Compare(a.PublishedAt), b.CreatedAt.Compare(a.CreatedAt), cmp.Compare(b.ID, a.ID))
+	})
 	filtered := videos[:0]
 	for _, video := range videos {
-		video.Channel = byID[video.Channel.ID]
-		if matchesFilter(video.Type, video.Channel.VideoFilter) {
+		if matchesFilter(video.Type, filters[video.Channel.ID]) {
 			filtered = append(filtered, video)
 		}
 	}
 	if err := l.applyUserViews(ctx, userID, filtered); err != nil {
 		return nil, err
 	}
-	watchLater, _ := l.GetWatchLaterVideoIDs(ctx, userID)
 	feed := &types.UserVideoFeedProps{}
 	for _, video := range filtered {
 		if video.Hidden {
 			continue
 		}
-		video.InWatchLater = watchLater[video.ID]
 		// Any playback belongs after untouched items, even with unknown duration.
 		if video.Progress > 0 {
 			feed.Watched = append(feed.Watched, video)
@@ -70,59 +71,20 @@ func GetUserVideosProps(ctx context.Context, db database.Client, userID string) 
 	return feed, nil
 }
 
-func (l *Library) GetChannelVideos(ctx context.Context, limit int, channelIDs ...string) ([]types.VideoProps, error) {
-	if len(channelIDs) == 0 {
-		return nil, nil
-	}
-	channels, err := l.DB.GetChannels(ctx, database.Channel.ID(channelIDs...), database.Channel.WithVideos(limit))
-	if err != nil && !database.IsErrNotFound(err) {
-		return nil, fmt.Errorf("get channel videos: %w", err)
-	}
-	var videos []types.VideoProps
-	for _, channel := range channels {
-		if channel.R == nil {
-			continue
-		}
-		props := types.ChannelModelToProps(channel)
-		for _, video := range channel.R.Videos {
-			videos = append(videos, types.VideoModelToProps(video, props))
-		}
-	}
-	slices.SortFunc(videos, func(a, b types.VideoProps) int {
-		return cmp.Or(b.PublishedAt.Compare(a.PublishedAt), b.CreatedAt.Compare(a.CreatedAt), cmp.Compare(b.ID, a.ID))
-	})
-	if limit > 0 && len(videos) > limit {
-		videos = videos[:limit]
-	}
-	return videos, nil
-}
-
-func (l *Library) GetChannelVideosFiltered(ctx context.Context, limit int, filter types.VideoFilter, channelID string) ([]types.VideoProps, error) {
-	opts := []database.VideoQuery{database.Video.Channel(channelID), database.Video.Limit(limit), database.Video.WithChannel()}
-	switch filter {
-	case types.VideoFilterVideos:
-		opts = append(opts, database.Video.TypeEq("video"))
-	case types.VideoFilterStreams:
-		opts = append(opts, database.Video.TypeEq("live_stream", "upcoming_stream", "stream_recording"))
-	default:
-		opts = append(opts, database.Video.TypeNot("private", "short"))
-	}
-	videos, err := l.DB.FindVideos(ctx, opts...)
-	if err != nil && !database.IsErrNotFound(err) {
+func (l *Library) channelVideos(ctx context.Context, limit int, filter types.VideoFilter, channelIDs ...string) ([]types.VideoProps, error) {
+	videos, err := l.DB.GetChannelVideos(ctx, channelIDs, string(filter), limit)
+	if err != nil {
 		return nil, fmt.Errorf("find channel videos: %w", err)
 	}
-	var props []types.VideoProps
-	for _, video := range videos {
-		props = append(props, videoProps(video))
+	props := make([]types.VideoProps, len(videos))
+	for i, video := range videos {
+		props[i] = videoProps(video)
 	}
-	slices.SortFunc(props, func(a, b types.VideoProps) int { return b.PublishedAt.Compare(a.PublishedAt) })
 	return props, nil
 }
 
 func matchesFilter(kind youtube.VideoType, filter types.VideoFilter) bool {
 	switch filter {
-	case "", types.VideoFilterAll:
-		return true
 	case types.VideoFilterVideos:
 		return kind == youtube.VideoTypeVideo
 	case types.VideoFilterStreams:
@@ -134,50 +96,31 @@ func matchesFilter(kind youtube.VideoType, filter types.VideoFilter) bool {
 
 func videoProps(video *models.Video) types.VideoProps {
 	var channel types.ChannelProps
-	if video.R != nil && video.R.Channel != nil {
-		channel = types.ChannelModelToProps(video.R.Channel)
+	if video.Channel != nil {
+		channel = types.ChannelModelToProps(video.Channel)
 	}
 	return types.VideoModelToProps(video, channel)
 }
 
-func (l *Library) GetRecentVideosProps(ctx context.Context, userID string, source types.MediaSource) ([]types.VideoProps, error) {
-	var views []*models.View
-	var err error
-	switch source {
-	case types.MediaSourcePodcasts, types.MediaSourceYouTube:
-		exclude := source == types.MediaSourceYouTube
-		views, err = l.DB.GetRecentUserViewsForVideoType(ctx, userID, string(youtube.VideoTypePodcastEpisode), exclude, 24)
-	default:
-		views, err = l.DB.GetRecentUserViews(ctx, userID, 24)
-	}
-	if err != nil && !database.IsErrNotFound(err) {
-		return nil, fmt.Errorf("get recent views: %w", err)
-	}
-	if len(views) == 0 {
-		return nil, nil
-	}
-	ids := make([]string, len(views))
-	for i, view := range views {
-		ids[i] = view.VideoID
-	}
-	videos, err := l.DB.FindVideos(ctx, database.Video.ID(ids...), database.Video.WithChannel())
+func (l *Library) GetRecentVideosProps(ctx context.Context, userID string, source types.MediaSource, limit, offset int) ([]types.VideoProps, bool, error) {
+	views, err := l.DB.GetRecentUserViews(ctx, userID, string(source), limit+1, offset)
 	if err != nil {
-		return nil, fmt.Errorf("find recent videos: %w", err)
+		return nil, false, fmt.Errorf("get recent views: %w", err)
 	}
-	byID := make(map[string]*models.Video, len(videos))
-	for _, video := range videos {
-		byID[video.ID] = video
+	hasMore := len(views) > limit
+	if hasMore {
+		views = views[:limit]
 	}
-	// Keep the database's view order, including the tie-breaker on equal timestamps.
-	var feed []types.VideoProps
-	for _, view := range views {
-		if video := byID[view.VideoID]; video != nil {
-			props := videoProps(video)
-			props.Progress = int(view.Progress)
-			feed = append(feed, props)
+	feed := make([]types.VideoProps, len(views))
+	for i, view := range views {
+		if view.Video == nil {
+			return nil, false, fmt.Errorf("missing video for view %s", view.ID)
 		}
+		feed[i] = videoProps(view.Video)
+		feed[i].Progress = int(view.Progress)
+		feed[i].Hidden = view.Hidden.Bool
 	}
-	return feed, nil
+	return feed, hasMore, nil
 }
 
 func (l *Library) GetUserViews(ctx context.Context, userID string, videos ...string) (map[string]*models.View, error) {
@@ -219,11 +162,11 @@ func (l *Library) UpdateViewProgress(ctx context.Context, userID, videoID string
 }
 
 func (l *Library) GetVideoByID(ctx context.Context, id string) (types.VideoProps, error) {
-	video, err := l.DB.GetVideoByID(ctx, id, database.Video.WithChannel())
+	video, err := l.DB.GetVideoByID(ctx, id, "channel")
 	if err != nil && !database.IsErrNotFound(err) {
 		return types.VideoProps{}, fmt.Errorf("get video: %w", err)
 	}
-	if video != nil && video.R != nil && video.R.Channel != nil {
+	if video != nil && video.Channel != nil {
 		return videoProps(video), nil
 	}
 	details, channel, err := l.fetchVideo(ctx, id)
@@ -302,32 +245,18 @@ func UpdateVideoCache(ctx context.Context, db database.VideosClient, video *yout
 	})
 }
 
-type GetPlayerOptions struct {
-	WithProgress bool
-	WithSegments bool
-}
-
-func (l *Library) GetPlayerPropsWithOpts(ctx context.Context, userID, videoID string, opts ...GetPlayerOptions) (types.VideoPlayerProps, error) {
-	var options GetPlayerOptions
-	if len(opts) > 0 {
-		options = opts[0]
-	}
+func (l *Library) Player(ctx context.Context, userID, videoID string) (types.VideoPlayerProps, error) {
 	video, err := l.GetVideoByID(ctx, videoID)
 	if err != nil {
 		return types.VideoPlayerProps{}, err
 	}
-	player := types.VideoPlayerProps{Authenticated: userID != "", Video: video, PlayerVolumeLevel: 100}
-	var settings types.SettingsPageProps
-	if player.Authenticated {
+	player := types.VideoPlayerProps{Video: video, SkipSegments: []types.SegmentProps{}}
+	settings := defaultSettings()
+	if userID != "" {
 		settings, err = GetUserSettings(ctx, l.DB, userID)
 		if err != nil {
 			return player, err
 		}
-		player.PlayerVolumeLevel = settings.PlayerVolume
-	} else {
-		settings = defaultSettings()
-	}
-	if options.WithProgress {
 		views, err := l.GetUserViews(ctx, userID, videoID)
 		if err != nil && !database.IsErrNotFound(err) {
 			return types.VideoPlayerProps{}, err
@@ -337,15 +266,14 @@ func (l *Library) GetPlayerPropsWithOpts(ctx context.Context, userID, videoID st
 			player.Video.Progress = int(view.Progress)
 		}
 	}
-
+	player.Volume = settings.PlayerVolume
 	if video.IsPodcast() {
-		player.PodcastSegments.Status = "idle"
-		if player.Authenticated && settings.PodcastSegments.Enabled {
+		if userID != "" && settings.PodcastSegments.Enabled {
 			player.PodcastSegments = l.podcastPlayerSegments(ctx, videoID, settings.PodcastSegments.SelectedCategories)
 		}
 		return player, nil
 	}
-	if !options.WithSegments || !settings.SponsorBlock.SponsorBlockEnabled || l.Sponsor == nil {
+	if !settings.SponsorBlock.SponsorBlockEnabled || l.Sponsor == nil {
 		return player, nil
 	}
 	var categories []sponsorblock.Category
@@ -362,9 +290,7 @@ func (l *Library) GetPlayerPropsWithOpts(ctx context.Context, userID, videoID st
 		log.Warn().Err(err).Str("videoID", videoID).Msg("failed to get sponsorblock segments")
 		return player, nil
 	}
-	if err := player.AddSegments(segments...); err != nil {
-		return player, fmt.Errorf("add sponsorblock segments: %w", err)
-	}
+	player.AddSegments(segments...)
 	return player, nil
 }
 

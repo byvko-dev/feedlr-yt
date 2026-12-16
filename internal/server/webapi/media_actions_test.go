@@ -163,7 +163,7 @@ func TestTVJSONRoutesAuthenticateValidateAndReportOffline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.app = apiApp(t, New(&logic.Library{DB: f.db}, sc, nil, nil, nil, &logic.YouTubeTVSyncService{}))
+	f.app = apiApp(t, New(&logic.Library{DB: f.db}, sc, nil, nil, &logic.YouTubeTVSyncService{}))
 	for _, tc := range []struct{ id, body string }{{"invalid", `{"position":0}`}, {"abcdefghijk", `{"position":2147483648}`}} {
 		res, value := f.request(t, "POST", "/media/"+tc.id+"/tv", tc.body, f.session, "")
 		if res.StatusCode != 422 {

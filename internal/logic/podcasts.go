@@ -82,64 +82,39 @@ var (
 	ErrInvalidFeedURL = errors.New("invalid feed url")
 )
 
-// SearchPodcasts searches the PodcastIndex catalog.
-func (l *Library) SearchPodcasts(
-	ctx context.Context,
-	query string,
-	limit int,
-) ([]types.PodcastSearchResultProps, error) {
-	if l.Podcasts.index == nil {
+func (p *Podcasts) SearchAvailable() bool {
+	return p != nil && p.index != nil
+}
+
+func (l *Library) SearchPodcasts(ctx context.Context, query string, limit int) ([]podcastindex.Podcast, error) {
+	if !l.Podcasts.SearchAvailable() {
 		return nil, ErrPodcastSearchUnavailable
 	}
-
-	podcasts, err := l.Podcasts.index.SearchPodcasts(ctx, query, limit)
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to search podcasts")
-	}
-
-	props := make([]types.PodcastSearchResultProps, 0, len(podcasts))
-	for _, podcast := range podcasts {
-		props = append(props, types.PodcastSearchResultProps{
-			FeedURL:      podcast.FeedURL,
-			Title:        podcast.Title,
-			Description:  podcast.Description,
-			ArtworkURL:   podcast.ArtworkURL,
-			Author:       podcast.Author,
-			EpisodeCount: podcast.EpisodeCount,
-		})
-	}
-	return props, nil
+	return l.Podcasts.index.SearchPodcasts(ctx, query, limit)
 }
 
 // NewPodcastSubscription subscribes a user to a podcast feed. The feed is
 // fetched immediately so the show and its recent episodes are cached before
 // the subscription is created.
-func (l *Library) NewPodcastSubscription(ctx context.Context, userID, feedURL string) (*types.ChannelProps, error) {
+func (l *Library) NewPodcastSubscription(ctx context.Context, userID, feedURL string) error {
 	channelID, result, err := l.Podcasts.fetchPodcastShow(ctx, feedURL)
 	if err != nil {
-		return nil, err
+		return err
 	}
-
-	if sub, err := l.DB.FindSubscription(ctx, userID, channelID); err == nil && sub != nil {
-		if err := l.rememberPodcastFeeds(ctx, channelID, feedURL, result.CanonicalURL); err != nil {
-			return nil, err
+	subscribed, err := l.SubscriptionExists(ctx, userID, channelID)
+	if err != nil {
+		return err
+	}
+	if !subscribed {
+		if err := l.persistPodcastShow(ctx, channelID, result.CanonicalURL, result, 50); err != nil {
+			return err
 		}
-		return podcastChannelProps(channelID, result, true), nil
-	} else if err != nil && !database.IsErrNotFound(err) {
-		return nil, errors.Wrap(err, "failed to check subscription")
 	}
-
-	if err := l.persistPodcastShow(ctx, channelID, result.CanonicalURL, result, 50); err != nil {
-		return nil, err
+	if err := l.rememberPodcastFeeds(ctx, channelID, feedURL, result.CanonicalURL); err != nil || subscribed {
+		return err
 	}
-	if err := l.rememberPodcastFeeds(ctx, channelID, feedURL, result.CanonicalURL); err != nil {
-		return nil, err
-	}
-	if _, err := l.DB.NewSubscription(ctx, userID, channelID); err != nil {
-		return nil, errors.Wrap(err, "failed to create subscription")
-	}
-
-	return podcastChannelProps(channelID, result, false), nil
+	_, err = l.DB.NewSubscription(ctx, userID, channelID)
+	return err
 }
 
 // OpenPodcast caches a catalog result and returns its channel ID without
@@ -159,11 +134,9 @@ func (l *Library) OpenPodcast(ctx context.Context, feedURL string) (string, erro
 }
 
 func (l *Library) rememberPodcastFeeds(ctx context.Context, id string, urls ...string) error {
-	if aliases, ok := l.DB.(database.PodcastFeedAliasesClient); ok {
-		for _, feedURL := range urls {
-			if err := aliases.SavePodcastFeedAlias(ctx, feedURL, id); err != nil {
-				return err
-			}
+	for _, feedURL := range urls {
+		if err := l.DB.SavePodcastFeedAlias(ctx, feedURL, id); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -199,20 +172,6 @@ func parseFeedURL(feedURL string) (*url.URL, error) {
 	return parsed, nil
 }
 
-func podcastChannelProps(channelID string, result *rss.FetchResult, subscribed bool) *types.ChannelProps {
-	return &types.ChannelProps{
-		Channel: youtube.Channel{
-			ID:          channelID,
-			Title:       result.Show.Title,
-			Thumbnail:   result.Show.ImageURL,
-			Description: result.Show.Description,
-		},
-		FeedUpdatedAt: time.Now(),
-		IsPodcast:     true,
-		VideoFilter:   types.VideoFilterAll,
-	}
-}
-
 func (l *Library) upsertPodcastShow(ctx context.Context, channelID, feedURL string, result *rss.FetchResult, limit int) error {
 	cctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
@@ -239,7 +198,7 @@ func (l *Library) upsertPodcastShow(ctx context.Context, channelID, feedURL stri
 	defer cancel()
 
 	show := &models.PodcastShow{
-		ChannelID:    channelID,
+		ID:           channelID,
 		FeedURL:      feedURL,
 		Etag:         null.StringFrom(result.ETag),
 		LastModified: null.StringFrom(result.LastModified),

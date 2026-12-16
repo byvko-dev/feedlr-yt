@@ -1,14 +1,16 @@
 package database
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
-	"time"
+	"fmt"
 
 	"github.com/cufee/feedlr-yt/internal/database/models"
 	"github.com/cufee/feedlr-yt/internal/watchstate"
 	"go.laravel.com/db"
+	"go.laravel.com/model"
 )
 
 type stateConn = db.DB
@@ -31,163 +33,98 @@ type ViewState struct {
 }
 
 type SettingsPatch struct {
-	SponsorEnabled          *bool
-	SponsorCategories       *[]string
-	PodcastEnabled          *bool
-	PodcastCategories       *[]string
-	Volume                  *int
-	FeedMode                *string
-	ToggleSponsorEnabled    bool
-	TogglePodcastEnabled    bool
-	ToggleSponsorCategory   string
-	TogglePodcastCategory   string
-	SponsorCategoryDefaults []string
-	PodcastCategoryDefaults []string
+	SponsorEnabled       *bool
+	SponsorCategories    *[]string
+	PodcastEnabled       *bool
+	PodcastCategories    *[]string
+	Volume               *int
+	TogglePodcastEnabled bool
 }
 
 // GetOrCreateUserSettings resolves simultaneous first visits without replacing
 // a record another request has already initialized or edited.
-func (c *postgresClient) GetOrCreateUserSettings(ctx context.Context, userID string, defaults []byte) (record *models.Setting, err error) {
-	err = c.immediate(ctx, "user:"+userID, func(conn *stateConn) error {
-		settings := db.Table("settings").On(conn)
-		record, err = oneRecord(settings.WhereEq("user_id", userID).First[models.Setting](ctx))
-		if !IsErrNotFound(err) {
-			return err
-		}
-		now := time.Now().UTC()
-		record, err = oneRecord(settings.InsertReturning[models.Setting](ctx, db.Values{
-			"id": ensureID(""), "user_id": userID, "data": defaults, "created_at": now, "updated_at": now,
-		}))
+func (c *postgresClient) GetOrCreateUserSettings(ctx context.Context, userID string, defaults []byte) (*models.Setting, error) {
+	var record models.Setting
+	err := c.immediate(ctx, "user:"+userID, func(conn *stateConn) error {
+		var err error
+		record, _, err = model.FirstOrCreate[models.Setting](conn.Context(ctx),
+			db.Values{"user_id": userID}, db.Values{"id": ensureID(""), "data": defaults})
 		return err
 	})
-	return
+	return oneRecord(record, err)
 }
 
 // PatchUserSettings updates only submitted preferences under the database lock.
 // In particular, a concurrent volume save cannot replace a category edit.
 func (c *postgresClient) PatchUserSettings(ctx context.Context, userID string, patch SettingsPatch) error {
 	return c.immediate(ctx, "user:"+userID, func(conn *stateConn) error {
-		record, err := oneRecord(db.Table("settings").On(conn).WhereEq("user_id", userID).First[models.Setting](ctx))
+		settings := model.Query[models.Setting]().On(conn)
+		record, err := oneRecord(settings.WhereEq("user_id", userID).First(ctx))
 		if err != nil {
 			return err
 		}
-		var settings map[string]json.RawMessage
-		if err = json.Unmarshal(record.Data, &settings); err != nil {
+		var prefs map[string]any
+		decoder := json.NewDecoder(bytes.NewReader(record.Data))
+		decoder.UseNumber() // Preserve numbers in unknown preferences without rounding through float64.
+		if err := decoder.Decode(&prefs); err != nil {
 			return err
 		}
-		if settings == nil {
-			settings = make(map[string]json.RawMessage)
+		if len(bytes.TrimSpace(record.Data[decoder.InputOffset():])) != 0 {
+			return fmt.Errorf("unexpected data after user settings")
 		}
-		set := func(group, field string, value any) error {
-			var fields map[string]json.RawMessage
-			if raw := settings[group]; len(raw) > 0 {
-				if err := json.Unmarshal(raw, &fields); err != nil {
-					return err
-				}
-			}
-			if fields == nil {
-				fields = make(map[string]json.RawMessage)
-			}
-			encoded, err := json.Marshal(value)
-			if err != nil {
-				return err
-			}
-			fields[field] = encoded
-			settings[group], err = json.Marshal(fields)
-			return err
+		if prefs == nil {
+			prefs = make(map[string]any)
 		}
-		read := func(group, field string, value any) (bool, error) {
-			var fields map[string]json.RawMessage
-			if raw := settings[group]; len(raw) > 0 {
-				if err := json.Unmarshal(raw, &fields); err != nil {
-					return false, err
-				}
+		group := func(name string) (map[string]any, error) {
+			if prefs[name] == nil {
+				prefs[name] = make(map[string]any)
 			}
-			raw := fields[field]
-			if len(raw) == 0 || string(raw) == "null" {
-				return false, nil
+			fields, ok := prefs[name].(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("expected %s settings to be an object", name)
 			}
-			return true, json.Unmarshal(raw, value)
-		}
-		for _, toggle := range []struct {
-			enabled      bool
-			group, field string
-		}{{patch.ToggleSponsorEnabled, "SponsorBlock", "SponsorBlockEnabled"}, {patch.TogglePodcastEnabled, "PodcastSegments", "Enabled"}} {
-			if !toggle.enabled {
-				continue
-			}
-			current := true
-			if _, err := read(toggle.group, toggle.field, &current); err != nil {
-				return err
-			}
-			if err := set(toggle.group, toggle.field, !current); err != nil {
-				return err
-			}
-		}
-		for _, toggle := range []struct {
-			category, group, field string
-			defaults               []string
-		}{{patch.ToggleSponsorCategory, "SponsorBlock", "SelectedSponsorBlockCategories", patch.SponsorCategoryDefaults}, {patch.TogglePodcastCategory, "PodcastSegments", "SelectedCategories", patch.PodcastCategoryDefaults}} {
-			if toggle.category == "" {
-				continue
-			}
-			current := append([]string{}, toggle.defaults...)
-			if _, err := read(toggle.group, toggle.field, &current); err != nil {
-				return err
-			}
-			changed := []string{}
-			found := false
-			for _, category := range current {
-				if category == toggle.category {
-					found = true
-				} else {
-					changed = append(changed, category)
-				}
-			}
-			if !found {
-				changed = append(changed, toggle.category)
-			}
-			if err := set(toggle.group, toggle.field, changed); err != nil {
-				return err
-			}
-		}
-		if patch.SponsorEnabled != nil {
-			if err = set("SponsorBlock", "SponsorBlockEnabled", *patch.SponsorEnabled); err != nil {
-				return err
-			}
-		}
-		if patch.SponsorCategories != nil {
-			if err = set("SponsorBlock", "SelectedSponsorBlockCategories", *patch.SponsorCategories); err != nil {
-				return err
-			}
-		}
-		if patch.PodcastEnabled != nil {
-			if err = set("PodcastSegments", "Enabled", *patch.PodcastEnabled); err != nil {
-				return err
-			}
-		}
-		if patch.PodcastCategories != nil {
-			if err = set("PodcastSegments", "SelectedCategories", *patch.PodcastCategories); err != nil {
-				return err
-			}
+			return fields, nil
 		}
 		if patch.Volume != nil {
-			settings["PlayerVolume"], err = json.Marshal(*patch.Volume)
+			prefs["PlayerVolume"] = *patch.Volume
+		}
+		if patch.SponsorEnabled != nil || patch.SponsorCategories != nil {
+			sponsor, err := group("SponsorBlock")
 			if err != nil {
 				return err
 			}
+			if patch.SponsorEnabled != nil {
+				sponsor["SponsorBlockEnabled"] = *patch.SponsorEnabled
+			}
+			if patch.SponsorCategories != nil {
+				sponsor["SelectedSponsorBlockCategories"] = *patch.SponsorCategories
+			}
 		}
-		if patch.FeedMode != nil {
-			settings["FeedMode"], err = json.Marshal(*patch.FeedMode)
+		if patch.PodcastEnabled != nil || patch.PodcastCategories != nil || patch.TogglePodcastEnabled {
+			podcast, err := group("PodcastSegments")
 			if err != nil {
 				return err
 			}
+			if patch.TogglePodcastEnabled {
+				current, ok := podcast["Enabled"].(bool)
+				if !ok && podcast["Enabled"] != nil {
+					return fmt.Errorf("expected PodcastSegments.Enabled to be a boolean")
+				}
+				// Missing and null legacy values default to enabled.
+				podcast["Enabled"] = ok && !current
+			}
+			if patch.PodcastEnabled != nil {
+				podcast["Enabled"] = *patch.PodcastEnabled
+			}
+			if patch.PodcastCategories != nil {
+				podcast["SelectedCategories"] = *patch.PodcastCategories
+			}
 		}
-		record.Data, err = json.Marshal(settings)
+		data, err := json.Marshal(prefs)
 		if err != nil {
 			return err
 		}
-		_, err = db.Table("settings").On(conn).WhereEq("id", record.ID).Update(ctx, db.Values{"data": record.Data})
+		_, err = settings.WhereEq("id", record.ID).Update(ctx, db.Values{"data": data, "updated_at": db.Raw("updated_at")})
 		return err
 	})
 }
@@ -207,8 +144,8 @@ func (c *postgresClient) immediate(ctx context.Context, lock string, change func
 
 func (c *postgresClient) SetWatchLaterMembership(ctx context.Context, userID, mediaID string, present bool) (affected []string, err error) {
 	err = c.immediate(ctx, "user:"+userID, func(conn *stateConn) error {
-		playlists := db.Table("playlists").On(conn)
-		p, findErr := oneRecord(playlists.WhereEq("user_id", userID).WhereEq("slug", "watch-later").First[models.Playlist](ctx))
+		playlists := model.Query[models.Playlist]().On(conn)
+		p, findErr := oneRecord(playlists.WhereEq("user_id", userID).WhereEq("slug", "watch-later").First(ctx))
 		if IsErrNotFound(findErr) {
 			if !present {
 				affected = []string{mediaID}
@@ -216,11 +153,7 @@ func (c *postgresClient) SetWatchLaterMembership(ctx context.Context, userID, me
 			}
 			p = NewWatchLaterPlaylist(userID)
 			p.ID = ensureID(p.ID)
-			now := time.Now().UTC()
-			if findErr = playlists.Insert(ctx, db.Values{
-				"id": p.ID, "user_id": p.UserID, "slug": p.Slug, "name": p.Name, "system": p.System,
-				"ttl_days": p.TTLDays, "max_size": p.MaxSize, "created_at": now, "updated_at": now,
-			}); findErr != nil {
+			if findErr = model.Create(conn.Context(ctx), p); findErr != nil {
 				return findErr
 			}
 		} else if findErr != nil {
@@ -234,7 +167,7 @@ func (c *postgresClient) SetWatchLaterMembership(ctx context.Context, userID, me
 
 func (c *postgresClient) SetPlaylistMembership(ctx context.Context, userID, playlistID, mediaID string, present bool) (affected []string, err error) {
 	err = c.immediate(ctx, "user:"+userID, func(conn *stateConn) error {
-		p, findErr := oneRecord(db.Table("playlists").On(conn).WhereEq("user_id", userID).WhereEq("system", false).Find[models.Playlist](ctx, playlistID))
+		p, findErr := oneRecord(userPlaylists(userID).On(conn).Find(ctx, playlistID))
 		if findErr != nil {
 			return findErr
 		}

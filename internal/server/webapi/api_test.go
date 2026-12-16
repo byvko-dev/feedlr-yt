@@ -20,6 +20,7 @@ import (
 	"github.com/cufee/feedlr-yt/internal/logic"
 	"github.com/cufee/feedlr-yt/internal/sessions"
 	"github.com/go-webauthn/webauthn/webauthn"
+	"github.com/segmentio/ksuid"
 	laravel "go.laravel.com"
 	"go.laravel.com/auth"
 	"go.laravel.com/config"
@@ -54,7 +55,7 @@ func apiApp(t *testing.T, api *API) http.Handler {
 
 func testApp(t *testing.T, db database.Client, sc *sessions.SessionClient, wa *webauthn.WebAuthn) http.Handler {
 	t.Helper()
-	return apiApp(t, New(&logic.Library{DB: db, Podcasts: logic.NewPodcasts(nil, nil, nil)}, sc, wa, nil, nil, nil))
+	return apiApp(t, New(&logic.Library{DB: db, Podcasts: logic.NewPodcasts(nil, nil, nil)}, sc, wa, nil, nil))
 }
 
 func serve(app http.Handler, req *http.Request) (*http.Response, error) {
@@ -81,7 +82,7 @@ func newFixture(t *testing.T) *fixture {
 	if err = db.UpsertChannel(ctx, channel); err != nil {
 		t.Fatal(err)
 	}
-	if err = db.UpsertPodcastShow(ctx, &models.PodcastShow{ChannelID: "show", FeedURL: "https://example.test/feed.xml"}); err != nil {
+	if err = db.UpsertPodcastShow(ctx, &models.PodcastShow{ID: "show", FeedURL: "https://example.test/feed.xml"}); err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range []string{"pe_first", "pe_second"} {
@@ -97,15 +98,15 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	makeSession := func(id string) string {
-		s, err := sc.New(ctx)
+		s, err := db.CreateSession(ctx, &models.Session{
+			ID:        ksuid.New().String(),
+			UserID:    null.StringFrom(id),
+			ExpiresAt: time.Now().Add(7 * 24 * time.Hour),
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		s, err = s.UpdateUser(ctx, null.StringFrom(id), null.String{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return s.ID()
+		return s.ID
 	}
 	f := &fixture{dbURL: dbURL, db: db, session: makeSession("viewer"), otherSession: makeSession("other")}
 	wa, err := webauthn.New(&webauthn.Config{RPDisplayName: "Feedlr", RPID: "example.com", RPOrigins: []string{"http://example.com"}})

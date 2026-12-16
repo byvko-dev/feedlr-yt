@@ -30,8 +30,7 @@ func (c *Client) saveAuthCache(ctx context.Context, data authData) error {
 	if err != nil {
 		return err
 	}
-	_, err = c.store.UpsertConfiguration(ctx, &models.AppConfiguration{ID: constStoreKey, Data: encoded, Version: 1})
-	return err
+	return c.store.UpsertConfiguration(ctx, models.AppConfiguration{ID: constStoreKey, Data: encoded, Version: 1})
 }
 
 func (c *Client) getClientID(ctx context.Context) (clientID, error) {

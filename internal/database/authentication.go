@@ -14,11 +14,20 @@ import (
 	"github.com/cufee/feedlr-yt/internal/database/models"
 	"github.com/segmentio/ksuid"
 	"go.laravel.com/db"
+	"go.laravel.com/model"
 )
 
 var ErrCredentialAlreadyRegistered = errors.New("credential already registered")
 var ErrLastPasskey = errors.New("at least one passkey must remain")
 var ErrCredentialChanged = errors.New("credential changed during verification")
+
+type AuthenticationClient interface {
+	ConsumeSessionChallenge(ctx context.Context, id string, expected map[string]string) (bool, error)
+	AuthenticateSession(ctx context.Context, proof AuthenticationProof) (*models.Session, error)
+	CreateUserWithPasskeySession(ctx context.Context, id, username string, data []byte, sourceID, claim string) (*models.Session, error)
+	AddUserPasskeyForClaim(ctx context.Context, userID string, data []byte, sourceID, claim string) error
+	DeleteUserPasskeyKeepingOne(ctx context.Context, userID, id string) error
+}
 
 // Credential and username uniqueness span every account, so account and
 // passkey changes serialize on one lock.
@@ -106,32 +115,7 @@ func (c *postgresClient) ConsumeSessionChallenge(ctx context.Context, id string,
 	return claimed, err
 }
 
-// Account and initial credential are one commit; a storage failure must not
-// reserve a username for an account that cannot authenticate.
-func (c *postgresClient) CreateUserWithPasskey(ctx context.Context, id, username string, credential []byte) error {
-	return c.immediate(ctx, authLock, func(conn *stateConn) error {
-		return createUserWithPasskey(conn.Context(ctx), id, username, credential)
-	})
-}
-
-func createUserWithPasskey(ctx context.Context, id, username string, credential []byte) error {
-	if err := ensureUniqueCredential(ctx, credential); err != nil {
-		return err
-	}
-	taken, err := db.Table("users").WhereRaw("lower(username) = lower(?)", username).Exists(ctx)
-	if err != nil {
-		return err
-	}
-	if taken {
-		return ErrUsernameNotAvailable
-	}
-	user, err := insertUser(ctx, id, username)
-	if err != nil {
-		return err
-	}
-	return insertPasskey(ctx, &models.Passkey{UserID: user.ID, Data: credential})
-}
-
+// Account, first credential and session rotation must commit together.
 func (c *postgresClient) CreateUserWithPasskeySession(ctx context.Context, id, username string, data []byte, sourceID, claim string) (*models.Session, error) {
 	var session *models.Session
 	err := c.immediate(ctx, authLock, func(conn *stateConn) error {
@@ -139,23 +123,27 @@ func (c *postgresClient) CreateUserWithPasskeySession(ctx context.Context, id, u
 		if err := requireSessionClaim(ctx, sourceID, claim, nil); err != nil {
 			return err
 		}
-		id := ensureID(id)
-		if err := createUserWithPasskey(ctx, id, username, data); err != nil {
+		if err := ensureUniqueCredential(ctx, data); err != nil {
 			return err
 		}
-		var err error
-		session, err = rotateConsumedSession(ctx, sourceID, id, claim)
+		taken, err := model.Query[models.User]().WhereRaw("lower(username) = lower(?)", username).Exists(ctx)
+		if err != nil {
+			return err
+		}
+		if taken {
+			return ErrUsernameNotAvailable
+		}
+		user, err := insertUser(ctx, id, username)
+		if err != nil {
+			return err
+		}
+		if err := insertPasskey(ctx, &models.Passkey{UserID: user.ID, Data: data}); err != nil {
+			return err
+		}
+		session, err = rotateConsumedSession(ctx, sourceID, user.ID, claim)
 		return err
 	})
 	return session, err
-}
-
-// AddUserPasskey enforces credential-ID uniqueness across every account in the
-// same transaction as insertion. No identifying attestation is required.
-func (c *postgresClient) AddUserPasskey(ctx context.Context, userID string, data []byte) error {
-	return c.immediate(ctx, authLock, func(conn *stateConn) error {
-		return addUserPasskey(conn.Context(ctx), userID, data)
-	})
 }
 
 func (c *postgresClient) AddUserPasskeyForClaim(ctx context.Context, userID string, data []byte, sourceID, claim string) error {
@@ -164,12 +152,18 @@ func (c *postgresClient) AddUserPasskeyForClaim(ctx context.Context, userID stri
 		if err := requireSessionClaim(ctx, sourceID, claim, &userID); err != nil {
 			return err
 		}
-		return addUserPasskey(ctx, userID, data)
+		if err := requireUser(ctx, userID); err != nil {
+			return err
+		}
+		if err := ensureUniqueCredential(ctx, data); err != nil {
+			return err
+		}
+		return insertPasskey(ctx, &models.Passkey{UserID: userID, Data: data})
 	})
 }
 
 func requireUser(ctx context.Context, userID string) error {
-	exists, err := db.Table("users").WhereEq("id", userID).Exists(ctx)
+	exists, err := model.Query[models.User]().WhereEq("id", userID).Exists(ctx)
 	if err != nil {
 		return err
 	}
@@ -179,19 +173,9 @@ func requireUser(ctx context.Context, userID string) error {
 	return nil
 }
 
-func addUserPasskey(ctx context.Context, userID string, data []byte) error {
-	if err := requireUser(ctx, userID); err != nil {
-		return err
-	}
-	if err := ensureUniqueCredential(ctx, data); err != nil {
-		return err
-	}
-	return insertPasskey(ctx, &models.Passkey{UserID: userID, Data: data})
-}
-
 func (c *postgresClient) DeleteUserPasskeyKeepingOne(ctx context.Context, userID, id string) error {
 	return c.immediate(ctx, authLock, func(conn *stateConn) error {
-		keys := db.Table("passkeys").On(conn).WhereEq("user_id", userID)
+		keys := model.Query[models.Passkey]().On(conn).WhereEq("user_id", userID)
 		key := keys.WhereEq("id", id)
 		owned, err := key.Exists(ctx)
 		if err != nil {
@@ -229,8 +213,8 @@ func (c *postgresClient) AuthenticateSession(ctx context.Context, proof Authenti
 		if err := requireUser(ctx, proof.UserID); err != nil {
 			return err
 		}
-		count, err := db.Table("passkeys").WhereEq("id", proof.PasskeyID).WhereEq("user_id", proof.UserID).
-			WhereEq("data", proof.ExpectedCredential).Update(ctx, db.Values{"data": proof.UpdatedCredential, "updated_at": time.Now()})
+		count, err := model.Query[models.Passkey]().WhereEq("id", proof.PasskeyID).WhereEq("user_id", proof.UserID).
+			WhereEq("data", proof.ExpectedCredential).Update(ctx, db.Values{"data": proof.UpdatedCredential})
 		if err != nil {
 			return err
 		}

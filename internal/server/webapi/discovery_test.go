@@ -24,7 +24,7 @@ func (f *fixture) installPodcastAPI(t *testing.T, index *podcastindex.Client, tr
 	podcasts := logic.NewPodcastsWithTransport(index, nil, nil, transport)
 	t.Cleanup(podcasts.Close)
 	library := &logic.Library{DB: f.db, Podcasts: podcasts}
-	f.app = apiApp(t, New(library, sc, nil, index, nil, nil))
+	f.app = apiApp(t, New(library, sc, nil, nil, nil))
 }
 
 func TestPodcastDiscoveryRemembersCanonicalLinksAndSubscriptionAcrossAPIInstances(t *testing.T) {
@@ -104,10 +104,7 @@ func TestPodcastDiscoveryRemembersCanonicalLinksAndSubscriptionAcrossAPIInstance
 	if res.StatusCode != 200 || value.(map[string]any)["channelId"] != canonicalID || feedRequests.Load() != before {
 		t.Fatalf("persisted catalog alias lost: %d %#v", res.StatusCode, value)
 	}
-	aliases := f.db.(interface {
-		GetPodcastFeedAlias(context.Context, string) (string, error)
-	})
-	if id, err := aliases.GetPodcastFeedAlias(context.Background(), "HTTPS://EXAMPLE.TEST/new.xml#ignored"); err != nil || id != canonicalID {
+	if id, err := f.db.GetPodcastFeedAlias(context.Background(), "HTTPS://EXAMPLE.TEST/new.xml#ignored"); err != nil || id != canonicalID {
 		t.Fatalf("normalized alias unavailable: %s %v", id, err)
 	}
 }

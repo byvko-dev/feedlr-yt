@@ -25,7 +25,7 @@ type YouTubeSyncClient interface {
 }
 
 func (c *postgresClient) ListYouTubeSyncTargets(ctx context.Context, accountID string) ([]*models.YoutubeSyncTarget, error) {
-	return getPointers[models.YoutubeSyncTarget](c.context(ctx), db.Table("youtube_sync_targets").WhereEq("account_id", accountID))
+	return pointers(db.Table("youtube_sync_targets").WhereEq("account_id", accountID).Get[models.YoutubeSyncTarget](c.context(ctx)))
 }
 
 func (c *postgresClient) UpsertYouTubeSyncTarget(ctx context.Context, target *models.YoutubeSyncTarget) error {
@@ -91,8 +91,8 @@ func (c *postgresClient) ListEnabledYouTubeSyncAccounts(ctx context.Context, lim
 		limit = 100
 	}
 
-	return getPointers[models.YoutubeSyncAccount](c.context(ctx), db.Table("youtube_sync_accounts").
-		WhereEq("sync_enabled", true).OrderBy("last_synced_at").OrderBy("updated_at").Limit(limit))
+	return pointers(db.Table("youtube_sync_accounts").WhereEq("sync_enabled", true).
+		OrderBy("last_synced_at").OrderBy("updated_at").Limit(limit).Get[models.YoutubeSyncAccount](c.context(ctx)))
 }
 
 func (c *postgresClient) UpdateYouTubeSyncPlaylistID(ctx context.Context, userID, playlistID string) error {

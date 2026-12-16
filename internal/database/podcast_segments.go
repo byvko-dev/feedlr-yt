@@ -2,7 +2,7 @@ package database
 
 import (
 	"context"
-	"database/sql"
+	"slices"
 	"time"
 
 	"github.com/aarondl/null/v9"
@@ -111,36 +111,35 @@ func (c *postgresClient) AcquirePodcastSegmentAnalysis(ctx context.Context, vide
 }
 
 func (c *postgresClient) CompletePodcastSegmentAnalysis(ctx context.Context, id, status, failure string, segments []PodcastSegment) error {
-	tx, err := c.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	var videoID string
-	err = tx.QueryRowContext(ctx, `UPDATE podcast_segment_analyses
-		SET status = $1, error = $2, completed_at = $3, updated_at = $3
-		WHERE id = $4 RETURNING video_id`, status, failure, time.Now(), id).Scan(&videoID)
-	if err != nil {
-		return err
-	}
-	if err := replacePodcastSegments(ctx, tx, id, videoID, segments); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return db.Transaction(c.context(ctx), func(ctx context.Context) error {
+		now := time.Now()
+		return replacePodcastSegments(ctx, id, db.Values{
+			"status": status, "error": failure, "completed_at": now, "updated_at": now,
+		}, segments)
+	})
 }
 
-func replacePodcastSegments(ctx context.Context, tx *sql.Tx, analysisID, videoID string, segments []PodcastSegment) error {
-	if _, err := tx.ExecContext(ctx, `DELETE FROM podcast_episode_segments WHERE analysis_id = $1`, analysisID); err != nil {
+func replacePodcastSegments(ctx context.Context, analysisID string, updates db.Values, segments []PodcastSegment) error {
+	videoID, err := db.Table("podcast_segment_analyses").WhereEq("id", analysisID).
+		Select("video_id").UpdateReturning[string](ctx, updates)
+	if err != nil {
 		return err
 	}
+	if _, err := db.Table("podcast_episode_segments").WhereEq("analysis_id", analysisID).Delete(ctx); err != nil {
+		return err
+	}
+	rows := make([]db.Values, len(segments))
 	for i, s := range segments {
-		_, err := tx.ExecContext(ctx, `INSERT INTO podcast_episode_segments
-			(id, video_id, analysis_id, source, position, category, start_ms, end_ms,
-			 start_cue, end_cue, start_text, end_text, reason, brand)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
-			ensureID(""), videoID, analysisID, PodcastSegmentSourceLLM, i, s.Category, s.StartMS, s.EndMS,
-			s.StartCue, s.EndCue, s.StartText, s.EndText, s.Reason, s.Brand)
-		if err != nil {
+		rows[i] = db.Values{
+			"id": ensureID(""), "video_id": videoID, "analysis_id": analysisID, "source": PodcastSegmentSourceLLM,
+			"position": i, "category": s.Category, "start_ms": s.StartMS, "end_ms": s.EndMS,
+			"start_cue": s.StartCue, "end_cue": s.EndCue, "start_text": s.StartText, "end_text": s.EndText,
+			"reason": s.Reason, "brand": s.Brand,
+		}
+	}
+	// Keep each insert below PostgreSQL's bind parameter limit.
+	for batch := range slices.Chunk(rows, 1000) {
+		if err := db.Table("podcast_episode_segments").Insert(ctx, batch...); err != nil {
 			return err
 		}
 	}

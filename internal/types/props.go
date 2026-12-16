@@ -15,9 +15,6 @@ type SettingsPageProps struct {
 	PlayerVolume    int
 	SponsorBlock    SponsorBlockSettingsProps
 	PodcastSegments PodcastSegmentSettingsProps
-	Passkeys        []PasskeyProps
-	YouTubeSync     YouTubeSyncStatusProps
-	YouTubeTVSync   YouTubeTVSyncStatusProps
 }
 
 type YouTubeSyncStatusProps struct {
@@ -52,12 +49,6 @@ func (s *SettingsPageProps) Encode() ([]byte, error) {
 	return json.Marshal(s)
 }
 
-type PasskeyProps struct {
-	ID        string
-	Label     string
-	CreatedAt time.Time
-}
-
 type SponsorBlockSettingsProps struct {
 	SponsorBlockEnabled             bool
 	SelectedSponsorBlockCategories  []string
@@ -70,12 +61,6 @@ type PodcastSegmentSettingsProps struct {
 	Enabled             bool
 	SelectedCategories  []string
 	AvailableCategories []sponsorblock.Category
-}
-
-type NavbarProps struct {
-	CurrentURL string
-	BackURL    string
-	Hide       bool
 }
 
 type VideoFilter string
@@ -107,7 +92,7 @@ func ParseMediaSource(value string) (MediaSource, bool) {
 
 type ChannelProps struct {
 	youtube.Channel
-	Favorite      bool
+	FeedURL       string
 	VideoFilter   VideoFilter
 	FeedUpdatedAt time.Time
 	IsPodcast     bool
@@ -125,38 +110,16 @@ type ChannelSearchResultProps struct {
 	Subscribed bool
 }
 
-type PodcastSearchResultProps struct {
-	FeedURL      string
-	Title        string
-	Description  string
-	ArtworkURL   string
-	Author       string
-	EpisodeCount int
-}
-
-func (c *ChannelProps) WithVideos(videos ...VideoProps) ChannelWithVideosProps {
-	return ChannelWithVideosProps{
-		ChannelProps: *c,
-		Videos:       videos,
-	}
-}
-
 type UserVideoFeedProps struct {
-	New        []VideoProps
-	Watched    []VideoProps
-	WatchLater []VideoProps
+	New     []VideoProps
+	Watched []VideoProps
 }
 
 type ChannelPageProps struct {
-	Authenticated bool
-	Subscribed    bool
-	VideoFilter   VideoFilter
-	Channel       ChannelWithVideosProps
-}
-
-type ChannelWithVideosProps struct {
-	ChannelProps
-	Videos []VideoProps
+	Subscribed  bool
+	VideoFilter VideoFilter
+	Channel     ChannelProps
+	Videos      []VideoProps
 }
 
 type VideoProps struct {
@@ -212,37 +175,14 @@ type PodcastSegmentAnalysisProps struct {
 	Segments        []PodcastSegmentProps `json:"segments"`
 }
 
-type PlaylistProps struct {
-	ID                string
-	Name              string
-	Description       string
-	Slug              string
-	VideoCount        int
-	Progress          int // 0-100 percentage of known playlist duration watched
-	ThumbnailVideoID  string
-	YouTubePlaylistID string
-	UpdatedAt         time.Time
-}
-
 type VideoPlayerProps struct {
-	Authenticated bool `json:"authenticated"`
-
-	Video          VideoProps `json:"video"`
-	ReportProgress bool       `json:"reportProgress"`
-
-	PlayerVolumeLevel int `json:"playerVolumeLevel"`
-
-	SkipSegments     []SegmentProps              `json:"skipSegments"`
-	SkipSegmentsJSON string                      `json:"skipSegmentsJSON"`
-	PodcastSegments  PodcastSegmentAnalysisProps `json:"podcastSegments"`
-
-	ReturnURL string `json:"returnURL"`
-
-	UserPlaylists      []PlaylistProps `json:"-"`
-	VideoInPlaylistIDs map[string]bool `json:"-"`
+	Video           VideoProps
+	Volume          int
+	SkipSegments    []SegmentProps
+	PodcastSegments PodcastSegmentAnalysisProps
 }
 
-func (v *VideoPlayerProps) AddSegments(segments ...sponsorblock.Segment) error {
+func (v *VideoPlayerProps) AddSegments(segments ...sponsorblock.Segment) {
 	for _, segment := range segments {
 		if len(segment.Segment) != 2 {
 			continue
@@ -257,11 +197,4 @@ func (v *VideoPlayerProps) AddSegments(segments ...sponsorblock.Segment) error {
 			Category: segment.Category,
 		})
 	}
-
-	encoded, err := json.Marshal(v.SkipSegments)
-	if err != nil {
-		return err
-	}
-	v.SkipSegmentsJSON = string(encoded)
-	return nil
 }

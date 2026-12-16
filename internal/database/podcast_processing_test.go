@@ -66,7 +66,7 @@ func TestPodcastTranscriptContentCacheSeparatesMetadataVersions(t *testing.T) {
 	if err != nil || stored.ContentHash != "content-v1" {
 		t.Fatalf("new source overwrote old cache entry: %+v, %v", stored, err)
 	}
-	if _, err := clients[0].db.ExecContext(ctx, "DELETE FROM videos WHERE id = $1", v.VideoID); err != nil {
+	if _, err := clients[0].conn.Exec(ctx, "DELETE FROM videos WHERE id = ?", v.VideoID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := clients[1].GetPodcastTranscriptContent(ctx, v.VideoID, v.SourceKey); !IsErrNotFound(err) {
@@ -115,7 +115,7 @@ func TestPodcastSourceValidationPersistsNewestInputsByMetadataVersion(t *testing
 	if err != nil || stored.Fingerprint != "other-audio" || !bytes.Equal(stored.InputJSON, []byte("{}")) {
 		t.Fatalf("new metadata version was not stored independently: %+v, %v", stored, err)
 	}
-	if _, err := clients[0].db.ExecContext(ctx, "DELETE FROM videos WHERE id = $1", initial.VideoID); err != nil {
+	if _, err := clients[0].conn.Exec(ctx, "DELETE FROM videos WHERE id = ?", initial.VideoID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := clients[1].GetPodcastSourceValidation(ctx, initial.VideoID, initial.MetadataKey); !IsErrNotFound(err) {
@@ -263,7 +263,7 @@ func TestPodcastProcessingExpiredLeaseRecoversAndFencesOldOwner(t *testing.T) {
 	if ok, err := clients[0].UpdatePodcastProcessingJob(ctx, job.ID, job.Token, "analyzing", "transcript", "analysis", 12345); !ok || err != nil {
 		t.Fatalf("set progress: %v, %v", ok, err)
 	}
-	if _, err := clients[1].db.ExecContext(ctx, "UPDATE podcast_processing_jobs SET lease_until_ms = 0 WHERE id = $1", job.ID); err != nil {
+	if _, err := clients[1].conn.Exec(ctx, "UPDATE podcast_processing_jobs SET lease_until_ms = 0 WHERE id = ?", job.ID); err != nil {
 		t.Fatal(err)
 	}
 	if ok, err := clients[0].RenewPodcastProcessingJob(ctx, job.ID, job.Token, time.Minute); ok || err != nil {
@@ -384,7 +384,7 @@ func TestPodcastTranscriptionSlotsEnforceGlobalLimitAndRecover(t *testing.T) {
 	if ok, err := clients[0].AcquirePodcastTranscriptionSlot(ctx, "replacement", time.Minute); !ok || err != nil {
 		t.Fatalf("released slot unavailable: %v, %v", ok, err)
 	}
-	if _, err := clients[0].db.ExecContext(ctx, "UPDATE podcast_transcription_slots SET lease_until_ms = 0 WHERE token = $1", active[1]); err != nil {
+	if _, err := clients[0].conn.Exec(ctx, "UPDATE podcast_transcription_slots SET lease_until_ms = 0 WHERE token = ?", active[1]); err != nil {
 		t.Fatal(err)
 	}
 	if ok, err := clients[1].AcquirePodcastTranscriptionSlot(ctx, "recovered", time.Minute); !ok || err != nil {

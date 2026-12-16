@@ -18,10 +18,10 @@ type mediaAssetDB struct {
 	enclosure, artwork string
 }
 
-func (db mediaAssetDB) GetVideoByID(context.Context, string, ...database.VideoQuery) (*models.Video, error) {
+func (db mediaAssetDB) GetVideoByID(context.Context, string, ...string) (*models.Video, error) {
 	return &models.Video{ID: "pe_episode", Type: "podcast_episode", MediaURL: null.StringFrom(db.enclosure)}, nil
 }
-func (db mediaAssetDB) GetChannel(context.Context, string, ...database.ChannelQuery) (*models.Channel, error) {
+func (db mediaAssetDB) GetChannel(context.Context, string, ...string) (*models.Channel, error) {
 	return &models.Channel{Thumbnail: db.artwork}, nil
 }
 

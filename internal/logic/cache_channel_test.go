@@ -22,7 +22,7 @@ type cacheChannelStore struct {
 	upserts   []*models.Channel
 }
 
-func (s *cacheChannelStore) GetChannel(context.Context, string, ...database.ChannelQuery) (*models.Channel, error) {
+func (s *cacheChannelStore) GetChannel(context.Context, string, ...string) (*models.Channel, error) {
 	if s.getErr != nil {
 		return nil, s.getErr
 	}

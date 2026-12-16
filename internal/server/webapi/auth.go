@@ -1,8 +1,6 @@
 package webapi
 
 import (
-	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -163,12 +161,12 @@ func (a *API) loginBegin(r *web.Request) (*web.Response, error) {
 		if err != nil {
 			return nil, fail(503, "passkeys_unavailable", "A passkey challenge could not be created")
 		}
-		return a.startChallenge(r, "webauthn-discoverable", auth.User{User: &models.User{}}, data, options, nil)
+		return a.startChallenge(r, "webauthn-discoverable", auth.User{}, data, options, nil)
 	}
 	if err := validateUsername(request.Username); err != nil {
 		return nil, err
 	}
-	user, err := auth.NewStore(a.db, a.library.Metrics).FindUser(r, request.Username)
+	user, err := auth.FindUser(r, a.db, request.Username)
 	if err != nil {
 		if database.IsErrNotFound(err) {
 			return nil, fail(401, "invalid_credentials", "This account or passkey could not be verified")
@@ -204,13 +202,12 @@ func (a *API) registerBegin(r *web.Request) (*web.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	store := auth.NewStore(a.db, a.library.Metrics)
-	if _, err = store.FindUser(r, name); err == nil {
+	if _, err = auth.FindUser(r, a.db, name); err == nil {
 		return nil, fail(409, "username_taken", "This username is already in use")
 	} else if !database.IsErrNotFound(err) {
 		return nil, err
 	}
-	user, err := store.NewUser(r, cuid.New(), name)
+	user, err := auth.NewUser(cuid.New(), name)
 	if err != nil {
 		return nil, err
 	}
@@ -229,7 +226,7 @@ func (a *API) passkeyBegin(r *web.Request) (*web.Response, error) {
 	if err != nil {
 		return nil, fail(401, "unauthenticated", "Please sign in to continue")
 	}
-	user, err := auth.NewStore(a.db, a.library.Metrics).GetUser(r, viewer(r))
+	user, err := auth.GetUser(r, a.db, viewer(r))
 	if err != nil {
 		return nil, err
 	}
@@ -256,13 +253,7 @@ func (a *API) consumeChallenge(r *web.Request, kinds ...string) (sessions.Sessio
 	if err = json.Unmarshal([]byte(s.Meta["data"]), &data); err != nil {
 		return s, data, fail(401, "challenge_expired", "Start the passkey request again")
 	}
-	claimer, ok := a.db.(interface {
-		ConsumeSessionChallenge(context.Context, string, map[string]string) (bool, error)
-	})
-	if !ok {
-		return s, data, fail(503, "passkeys_unavailable", "Passkey storage is unavailable")
-	}
-	claimed, err := claimer.ConsumeSessionChallenge(r, s.ID(), s.Meta)
+	claimed, err := a.db.ConsumeSessionChallenge(r, s.ID(), s.Meta)
 	if err != nil {
 		return s, data, err
 	}
@@ -283,7 +274,7 @@ func (a *API) loginFinish(r *web.Request) (*web.Response, error) {
 	if err := body(r, &raw); err != nil {
 		return nil, err
 	}
-	parsed, err := protocol.ParseCredentialRequestResponseBody(bytes.NewReader(raw))
+	parsed, err := protocol.ParseCredentialRequestResponseBytes(raw)
 	if err != nil {
 		return nil, fail(400, "invalid_credential", "The passkey response is invalid")
 	}
@@ -291,30 +282,27 @@ func (a *API) loginFinish(r *web.Request) (*web.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	store := auth.NewStore(a.db, a.library.Metrics)
+	claim := database.SessionChallengeClaim(s.Meta)
 	for range 3 {
 		var user auth.User
 		var credential *webauthn.Credential
 		if s.Meta["type"] == "webauthn-discoverable" {
-			resolved, verified, verifyErr := a.wa.ValidatePasskeyLogin(func(rawID, userHandle []byte) (webauthn.User, error) {
+			_, credential, err = a.wa.ValidatePasskeyLogin(func(rawID, userHandle []byte) (webauthn.User, error) {
 				if len(userHandle) == 0 || len(userHandle) > 64 {
 					return nil, errors.New("invalid user handle")
 				}
-				candidate, err := store.GetUser(r, string(userHandle))
+				candidate, err := auth.GetUser(r, a.db, string(userHandle))
 				if err != nil {
 					return nil, err
 				}
 				if _, owned := candidate.PasskeyRecord(rawID); !owned {
 					return nil, errors.New("credential does not belong to account")
 				}
-				return candidate, nil
+				user = candidate
+				return user, nil
 			}, data, parsed)
-			err = verifyErr
-			if err == nil {
-				user, credential = resolved.(auth.User), verified
-			}
 		} else {
-			user, err = store.GetUser(r, s.Meta["user_id"])
+			user, err = auth.GetUser(r, a.db, s.Meta["user_id"])
 			if err == nil {
 				credential, err = a.wa.ValidateLogin(user, data, parsed)
 			}
@@ -336,13 +324,10 @@ func (a *API) loginFinish(r *web.Request) (*web.Response, error) {
 		if err != nil {
 			return nil, err
 		}
-		writer, ok := a.db.(interface {
-			AuthenticateSession(context.Context, database.AuthenticationProof) (*models.Session, error)
+		authenticated, err := a.db.AuthenticateSession(r, database.AuthenticationProof{
+			SourceID: s.ID(), UserID: user.ID, Claim: claim, PasskeyID: record.ID,
+			ExpectedCredential: record.Data, UpdatedCredential: encoded,
 		})
-		if !ok {
-			return nil, fail(503, "passkeys_unavailable", "Passkey storage is unavailable")
-		}
-		authenticated, err := writer.AuthenticateSession(r, database.AuthenticationProof{SourceID: s.ID(), UserID: user.ID, Claim: database.SessionChallengeClaim(s.Meta), PasskeyID: record.ID, ExpectedCredential: record.Data, UpdatedCredential: encoded})
 		if errors.Is(err, database.ErrCredentialChanged) {
 			continue
 		}
@@ -376,7 +361,7 @@ func (a *API) finishRegistration(r *web.Request, additional bool) (*web.Response
 	if err := body(r, &raw); err != nil {
 		return nil, err
 	}
-	parsed, err := protocol.ParseCredentialCreationResponseBody(bytes.NewReader(raw))
+	parsed, err := protocol.ParseCredentialCreationResponseBytes(raw)
 	if err != nil {
 		return nil, fail(400, "invalid_credential", "The passkey response is invalid")
 	}
@@ -388,12 +373,11 @@ func (a *API) finishRegistration(r *web.Request, additional bool) (*web.Response
 	if err != nil {
 		return nil, err
 	}
-	store := auth.NewStore(a.db, a.library.Metrics)
 	var user auth.User
 	if additional {
-		user, err = store.GetUser(r, viewer(r))
+		user, err = auth.GetUser(r, a.db, viewer(r))
 	} else {
-		user, err = store.NewUser(r, s.Meta["user_id"], s.Meta["username"])
+		user, err = auth.NewUser(s.Meta["user_id"], s.Meta["username"])
 	}
 	if err != nil {
 		return nil, err
@@ -402,31 +386,25 @@ func (a *API) finishRegistration(r *web.Request, additional bool) (*web.Response
 	if err != nil {
 		return nil, fail(401, "invalid_credential", "This passkey could not be verified. Start again.")
 	}
-	if err = user.AddCredential(*credential); err != nil {
+	if _, duplicate := user.PasskeyRecord(credential.ID); duplicate {
 		return nil, fail(409, "duplicate_passkey", "This passkey is already registered")
 	}
 	if credential.Extensions.RK != nil && !*credential.Extensions.RK {
 		return nil, fail(401, "invalid_credential", "A discoverable passkey is required")
 	}
-	if additional {
-		if err = a.persistNewCredential(r, user.ID, credential, s); err != nil {
-			return nil, err
-		}
-		return sessionCookie(web.NoContent(), s)
-	}
-	creator, ok := a.db.(interface {
-		CreateUserWithPasskeySession(context.Context, string, string, []byte, string, string) (*models.Session, error)
-	})
-	if !ok {
-		return nil, fail(503, "passkeys_unavailable", "Passkey storage is unavailable")
-	}
 	encoded, err := encodePasskey(credential, nil, true)
 	if err != nil {
 		return nil, err
 	}
-	authenticated, err := creator.CreateUserWithPasskeySession(r, user.ID, user.Username, encoded, s.ID(), database.SessionChallengeClaim(s.Meta))
+	claim := database.SessionChallengeClaim(s.Meta)
+	var authenticated *models.Session
+	if additional {
+		err = a.db.AddUserPasskeyForClaim(r, user.ID, encoded, s.ID(), claim)
+	} else {
+		authenticated, err = a.db.CreateUserWithPasskeySession(r, user.ID, user.Username, encoded, s.ID(), claim)
+	}
 	if err != nil {
-		if errors.Is(err, database.ErrUsernameNotAvailable) {
+		if !additional && errors.Is(err, database.ErrUsernameNotAvailable) {
 			return nil, fail(409, "username_taken", "This username is already in use")
 		}
 		if errors.Is(err, database.ErrCredentialAlreadyRegistered) {
@@ -437,27 +415,10 @@ func (a *API) finishRegistration(r *web.Request, additional bool) (*web.Response
 		}
 		return nil, err
 	}
+	if additional {
+		return sessionCookie(web.NoContent(), s)
+	}
 	return a.authenticatedCookie(r, authenticated.ID)
-}
-
-func (a *API) persistNewCredential(ctx context.Context, userID string, credential *webauthn.Credential, s sessions.Session) error {
-	encoded, err := encodePasskey(credential, nil, true)
-	if err != nil {
-		return err
-	}
-	writer, ok := a.db.(interface {
-		AddUserPasskeyForClaim(context.Context, string, []byte, string, string) error
-	})
-	if !ok {
-		return fail(503, "passkeys_unavailable", "Passkey storage is unavailable")
-	}
-	if err = writer.AddUserPasskeyForClaim(ctx, userID, encoded, s.ID(), database.SessionChallengeClaim(s.Meta)); errors.Is(err, database.ErrCredentialAlreadyRegistered) {
-		return fail(409, "duplicate_passkey", "This passkey is already registered")
-	}
-	if database.IsErrNotFound(err) {
-		return fail(401, "challenge_expired", "Start the passkey request again")
-	}
-	return err
 }
 
 func (a *API) authenticatedCookie(r *web.Request, id string) (*web.Response, error) {

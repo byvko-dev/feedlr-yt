@@ -13,6 +13,25 @@ import (
 	"github.com/cufee/feedlr-yt/internal/database/models"
 )
 
+func registerWithPasskey(ctx context.Context, db Client, id, name string, data []byte) error {
+	claim := SessionChallengeClaim(map[string]string{"type": "webauthn-register", "user_id": id})
+	s, err := db.CreateSession(ctx, &models.Session{ExpiresAt: time.Now().Add(time.Hour), Meta: claimedSessionMeta(claim)})
+	if err != nil {
+		return err
+	}
+	_, err = db.CreateUserWithPasskeySession(ctx, id, name, data, s.ID, claim)
+	return err
+}
+
+func enrollPasskey(ctx context.Context, db Client, userID string, data []byte) error {
+	claim := SessionChallengeClaim(map[string]string{"type": "webauthn-add", "user_id": userID})
+	s, err := db.CreateSession(ctx, &models.Session{UserID: null.StringFrom(userID), ExpiresAt: time.Now().Add(time.Hour), Meta: claimedSessionMeta(claim)})
+	if err != nil {
+		return err
+	}
+	return db.AddUserPasskeyForClaim(ctx, userID, data, s.ID, claim)
+}
+
 func TestSessionChallengeCanBeConsumedOnlyOnceAcrossConnections(t *testing.T) {
 	clients := podcastProcessingFixture(t, 0)
 	ctx := context.Background()
@@ -61,7 +80,7 @@ func TestSessionChallengeCanBeConsumedOnlyOnceAcrossConnections(t *testing.T) {
 		if state == "expired" {
 			expiry = time.Now().Add(-time.Hour)
 		}
-		if _, err := clients[0].db.ExecContext(ctx, "UPDATE sessions SET meta=$1,expires_at=$2,deleted=$3 WHERE id='ceremony'", encoded, expiry, state == "deleted"); err != nil {
+		if _, err := clients[0].conn.Exec(ctx, "UPDATE sessions SET meta=?,expires_at=?,deleted=? WHERE id='ceremony'", encoded, expiry, state == "deleted"); err != nil {
 			t.Fatal(err)
 		}
 		if ok, err := clients[1].ConsumeSessionChallenge(ctx, "ceremony", meta); ok || err != nil {
@@ -73,23 +92,23 @@ func TestSessionChallengeCanBeConsumedOnlyOnceAcrossConnections(t *testing.T) {
 func TestRegistrationRollsBackAccountWhenCredentialCannotBeStored(t *testing.T) {
 	clients := podcastProcessingFixture(t, 0)
 	ctx := context.Background()
-	if _, err := clients[0].db.ExecContext(ctx, `CREATE FUNCTION reject_initial_key() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'key storage failure'; END$$;
+	if _, err := clients[0].conn.Unprepared(ctx, `CREATE FUNCTION reject_initial_key() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'key storage failure'; END$$;
 		CREATE TRIGGER reject_initial_key BEFORE INSERT ON passkeys FOR EACH ROW EXECUTE FUNCTION reject_initial_key()`); err != nil {
 		t.Fatal(err)
 	}
-	if err := clients[0].CreateUserWithPasskey(ctx, "failed", "new-user", []byte(`{"id":"a2V5"}`)); err == nil {
+	if err := registerWithPasskey(ctx, clients[0], "failed", "new-user", []byte(`{"id":"a2V5"}`)); err == nil {
 		t.Fatal("credential storage failure unexpectedly accepted")
 	}
 	if _, err := clients[1].GetUser(ctx, "failed"); !IsErrNotFound(err) {
 		t.Fatalf("failed credential reserved account: %v", err)
 	}
-	if _, err := clients[0].db.ExecContext(ctx, "DROP TRIGGER reject_initial_key ON passkeys"); err != nil {
+	if _, err := clients[0].conn.Exec(ctx, "DROP TRIGGER reject_initial_key ON passkeys"); err != nil {
 		t.Fatal(err)
 	}
-	if err := clients[1].CreateUserWithPasskey(ctx, "good", "new-user", []byte(`{"id":"a2V5"}`)); err != nil {
+	if err := registerWithPasskey(ctx, clients[1], "good", "new-user", []byte(`{"id":"a2V5"}`)); err != nil {
 		t.Fatal(err)
 	}
-	if err := clients[0].CreateUserWithPasskey(ctx, "duplicate", "NEW-USER", []byte(`{"id":"b3RoZXI="}`)); !errors.Is(err, ErrUsernameNotAvailable) {
+	if err := registerWithPasskey(ctx, clients[0], "duplicate", "NEW-USER", []byte(`{"id":"b3RoZXI="}`)); !errors.Is(err, ErrUsernameNotAvailable) {
 		t.Fatalf("case-insensitive username conflict accepted: %v", err)
 	}
 	if keys, err := clients[0].GetUserPasskeys(ctx, "good"); err != nil || len(keys) != 1 {
@@ -104,7 +123,8 @@ func TestCredentialIDsAreGloballyUniqueAcrossConcurrentRegistrations(t *testing.
 	var wg sync.WaitGroup
 	for n := range 16 {
 		wg.Go(func() {
-			errs <- clients[n%2].CreateUserWithPasskey(ctx, fmt.Sprintf("user-%d", n), fmt.Sprintf("user-%d", n), []byte(`{"id":"Z2xvYmFs"}`))
+			id := fmt.Sprintf("user-%d", n)
+			errs <- registerWithPasskey(ctx, clients[n%2], id, id, []byte(`{"id":"Z2xvYmFs"}`))
 		})
 	}
 	wg.Wait()
@@ -123,7 +143,7 @@ func TestCredentialIDsAreGloballyUniqueAcrossConcurrentRegistrations(t *testing.
 	if _, err := clients[0].CreateUser(ctx, "other", "other"); err != nil {
 		t.Fatal(err)
 	}
-	if err := clients[1].AddUserPasskey(ctx, "other", []byte(`{"id":"Z2xvYmFs"}`)); !errors.Is(err, ErrCredentialAlreadyRegistered) {
+	if err := enrollPasskey(ctx, clients[1], "other", []byte(`{"id":"Z2xvYmFs"}`)); !errors.Is(err, ErrCredentialAlreadyRegistered) {
 		t.Fatalf("additional enrollment reused another account's credential: %v", err)
 	}
 }
@@ -131,7 +151,7 @@ func TestCredentialIDsAreGloballyUniqueAcrossConcurrentRegistrations(t *testing.
 func TestPasskeyUpdatesPreserveLabelsAndCannotResurrectDeletedKeys(t *testing.T) {
 	clients := podcastProcessingFixture(t, 0)
 	ctx := context.Background()
-	if err := clients[0].CreateUserWithPasskey(ctx, "viewer", "viewer", []byte(`{"id":"a2V5"}`)); err != nil {
+	if err := registerWithPasskey(ctx, clients[0], "viewer", "viewer", []byte(`{"id":"a2V5"}`)); err != nil {
 		t.Fatal(err)
 	}
 	keys, err := clients[0].GetUserPasskeys(ctx, "viewer")
@@ -153,7 +173,7 @@ func TestPasskeyUpdatesPreserveLabelsAndCannotResurrectDeletedKeys(t *testing.T)
 		}
 		return AuthenticationProof{SourceID: id, UserID: "viewer", Claim: SessionChallengeClaim(meta), PasskeyID: key.ID, ExpectedCredential: key.Data, UpdatedCredential: []byte(`{"id":"a2V5","authenticator":{"signCount":1}}`)}
 	}
-	if _, err := clients[1].db.ExecContext(ctx, "UPDATE passkeys SET label='My phone' WHERE id=$1", key.ID); err != nil {
+	if _, err := clients[1].conn.Exec(ctx, "UPDATE passkeys SET label='My phone' WHERE id=?", key.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := clients[0].AuthenticateSession(ctx, claim("current")); err != nil {
@@ -166,7 +186,10 @@ func TestPasskeyUpdatesPreserveLabelsAndCannotResurrectDeletedKeys(t *testing.T)
 	if _, err := clients[0].AuthenticateSession(ctx, claim("stale")); !errors.Is(err, ErrCredentialChanged) {
 		t.Fatalf("stale credential update succeeded: %v", err)
 	}
-	if err := clients[1].DeleteUserPasskey(ctx, "viewer", key.ID); err != nil {
+	if err := enrollPasskey(ctx, clients[1], "viewer", []byte(`{"id":"b3RoZXI="}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := clients[1].DeleteUserPasskeyKeepingOne(ctx, "viewer", key.ID); err != nil {
 		t.Fatal(err)
 	}
 	deleted := claim("deleted")
@@ -179,10 +202,10 @@ func TestPasskeyUpdatesPreserveLabelsAndCannotResurrectDeletedKeys(t *testing.T)
 func TestConcurrentPasskeyRemovalAlwaysLeavesOneCredential(t *testing.T) {
 	clients := podcastProcessingFixture(t, 0)
 	ctx := context.Background()
-	if err := clients[0].CreateUserWithPasskey(ctx, "viewer", "viewer", []byte(`{"id":"a2V5"}`)); err != nil {
+	if err := registerWithPasskey(ctx, clients[0], "viewer", "viewer", []byte(`{"id":"a2V5"}`)); err != nil {
 		t.Fatal(err)
 	}
-	if err := clients[0].AddUserPasskey(ctx, "viewer", []byte(`{"id":"b3RoZXI="}`)); err != nil {
+	if err := enrollPasskey(ctx, clients[0], "viewer", []byte(`{"id":"b3RoZXI="}`)); err != nil {
 		t.Fatal(err)
 	}
 	keys, err := clients[0].GetUserPasskeys(ctx, "viewer")
@@ -218,7 +241,7 @@ func TestConcurrentPasskeyRemovalAlwaysLeavesOneCredential(t *testing.T) {
 func TestAuthenticationRotatesOnceAndCannotUndoLogoutOrNewChallenge(t *testing.T) {
 	clients := podcastProcessingFixture(t, 0)
 	ctx := context.Background()
-	if err := clients[0].CreateUserWithPasskey(ctx, "viewer", "viewer", []byte(`{"id":"a2V5"}`)); err != nil {
+	if err := registerWithPasskey(ctx, clients[0], "viewer", "viewer", []byte(`{"id":"a2V5"}`)); err != nil {
 		t.Fatal(err)
 	}
 	keys, err := clients[0].GetUserPasskeys(ctx, "viewer")
@@ -291,7 +314,7 @@ func TestAuthenticationRotatesOnceAndCannotUndoLogoutOrNewChallenge(t *testing.T
 func TestSupersededRegistrationAndAdditionalKeyHaveNoCommittedSideEffects(t *testing.T) {
 	clients := podcastProcessingFixture(t, 0)
 	ctx := context.Background()
-	if err := clients[0].CreateUserWithPasskey(ctx, "viewer", "viewer", []byte(`{"id":"a2V5"}`)); err != nil {
+	if err := registerWithPasskey(ctx, clients[0], "viewer", "viewer", []byte(`{"id":"a2V5"}`)); err != nil {
 		t.Fatal(err)
 	}
 	first := map[string]string{"type": "webauthn-register", "data": "challenge-A"}

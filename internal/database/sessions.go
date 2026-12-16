@@ -1,23 +1,21 @@
 package database
 
 import (
-	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"time"
 
-	"github.com/aarondl/null/v9"
 	"github.com/cufee/feedlr-yt/internal/database/models"
 	"go.laravel.com/db"
+	"go.laravel.com/model"
 )
 
 type SessionsClient interface {
 	CreateSession(ctx context.Context, data *models.Session) (*models.Session, error)
 	GetSession(ctx context.Context, id string) (*models.Session, error)
 	GetSessionReadOnly(ctx context.Context, id string) (*models.Session, error)
-	UpdateSessionUser(ctx context.Context, id string, userID null.String, connectionID null.String) error
 	UpdateSessionMeta(ctx context.Context, id string, meta map[string]string) error
 	SetSessionExpiration(ctx context.Context, id string, expiresAt time.Time) (*models.Session, error)
 	DeleteSession(ctx context.Context, id string) error
@@ -48,18 +46,11 @@ func (c *postgresClient) CreateSession(ctx context.Context, session *models.Sess
 
 func insertSession(ctx context.Context, session *models.Session, now time.Time) (*models.Session, error) {
 	session.ID = ensureID(session.ID)
-	session.CreatedAt = cmp.Or(session.CreatedAt, now)
-	session.UpdatedAt = cmp.Or(session.UpdatedAt, now)
 	session.LastUsed = now
 	if session.Meta == nil {
 		session.Meta = []byte{}
 	}
-	err := db.Table("sessions").Insert(ctx, db.Values{
-		"id": session.ID, "created_at": session.CreatedAt, "updated_at": session.UpdatedAt,
-		"user_id": session.UserID, "connection_id": session.ConnectionID, "expires_at": session.ExpiresAt,
-		"last_used": session.LastUsed, "deleted": session.Deleted, "meta": session.Meta,
-	})
-	if err != nil {
+	if err := model.Create(ctx, session); err != nil {
 		return nil, err
 	}
 	return session, nil
@@ -69,17 +60,10 @@ func (c *postgresClient) updateLiveSession(ctx context.Context, id string, value
 	now := time.Now()
 	values["last_used"] = now
 	updated, err := liveSession(id, now).Update(c.context(ctx), values)
-	if err != nil {
-		return err
-	}
-	if updated == 0 {
+	if err == nil && updated == 0 {
 		return sql.ErrNoRows
 	}
-	return nil
-}
-
-func (c *postgresClient) UpdateSessionUser(ctx context.Context, id string, userID null.String, connectionID null.String) error {
-	return c.updateLiveSession(ctx, id, db.Values{"user_id": userID, "connection_id": connectionID})
+	return err
 }
 
 func (c *postgresClient) UpdateSessionMeta(ctx context.Context, id string, meta map[string]string) error {

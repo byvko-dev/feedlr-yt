@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cufee/feedlr-yt/internal/api/podcastindex"
 	"github.com/cufee/feedlr-yt/internal/api/youtube"
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/logic"
@@ -30,7 +29,6 @@ type API struct {
 	library            *logic.Library
 	sessions           *sessions.SessionClient
 	wa                 *webauthn.WebAuthn
-	index              *podcastindex.Client
 	sync               *logic.YouTubeSyncService
 	tv                 *logic.YouTubeTVSyncService
 	documents          *httpclient.Client
@@ -39,8 +37,8 @@ type API struct {
 	refreshSlots       chan struct{}
 }
 
-func New(library *logic.Library, sc *sessions.SessionClient, wa *webauthn.WebAuthn, index *podcastindex.Client, sync *logic.YouTubeSyncService, tv *logic.YouTubeTVSyncService) *API {
-	return &API{db: library.DB, library: library, sessions: sc, wa: wa, index: index, sync: sync, tv: tv,
+func New(library *logic.Library, sc *sessions.SessionClient, wa *webauthn.WebAuthn, sync *logic.YouTubeSyncService, tv *logic.YouTubeTVSyncService) *API {
+	return &API{db: library.DB, library: library, sessions: sc, wa: wa, sync: sync, tv: tv,
 		documents: httpclient.CheckRedirect(legalRedirect).Timeout(8 * time.Second), refreshSlots: make(chan struct{}, 4)}
 }
 
@@ -85,13 +83,13 @@ func (a *API) Register(route *routing.Router) {
 	user.Get("/playlists", handle(a.playlists))
 	user.Post("/playlists", handle(a.createPlaylist))
 	user.Post("/playlists/import", handle(a.importPlaylist)).Timeout(providerRouteTimeout)
-	user.Get("/playlists/{id}", handle(a.playlist))
-	user.Patch("/playlists/{id}", handle(a.updatePlaylist))
-	user.Delete("/playlists/{id}", handle(a.deletePlaylist))
-	user.Post("/playlists/{id}/sync", handle(a.syncPlaylist)).Timeout(providerRouteTimeout)
-	user.Post("/playlists/{id}/items", handle(a.addPlaylistItem))
-	user.Put("/playlists/{id}/items/{mediaId}", handle(a.setPlaylistItem))
-	user.Post("/playlists/{id}/items/{mediaId}/move", handle(a.movePlaylistItem))
+	user.Get("/playlists/{id}", a.ownedPlaylist(a.playlist))
+	user.Patch("/playlists/{id}", a.ownedPlaylist(a.updatePlaylist))
+	user.Delete("/playlists/{id}", a.ownedPlaylist(a.deletePlaylist))
+	user.Post("/playlists/{id}/sync", a.ownedPlaylist(a.syncPlaylist)).Timeout(providerRouteTimeout)
+	user.Post("/playlists/{id}/items", a.ownedPlaylist(a.addPlaylistItem))
+	user.Put("/playlists/{id}/items/{mediaId}", a.ownedPlaylist(a.setPlaylistItem))
+	user.Post("/playlists/{id}/items/{mediaId}/move", a.ownedPlaylist(a.movePlaylistItem))
 	user.Get("/settings", handle(a.settings))
 	user.Patch("/settings", handle(a.patchSettings))
 	user.Post("/settings/youtube/connect", handle(a.connectYouTube))

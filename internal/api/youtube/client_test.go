@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/cufee/feedlr-yt/internal/api/youtube/auth"
+	"github.com/cufee/feedlr-yt/internal/database/models"
 	"github.com/cufee/feedlr-yt/tests/mock"
 )
 
@@ -23,7 +24,7 @@ func TestProviderCredentialsAndContextStayWithClient(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.WithValue(t.Context(), requestKey{}, name)
 			store := &mock.AuthStore{}
-			if _, err := store.CreateConfiguration(ctx, "youtube-oauth-store", []byte(`{"token":{"Refresh":"refresh"}}`)); err != nil {
+			if err := store.UpsertConfiguration(ctx, models.AppConfiguration{ID: "youtube-oauth-store", Version: 1, Data: []byte(`{"token":{"Refresh":"refresh"}}`)}); err != nil {
 				t.Fatal(err)
 			}
 			httpClient := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
