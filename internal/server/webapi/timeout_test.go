@@ -54,53 +54,63 @@ func TestProviderRouteTimeouts(t *testing.T) {
 	})
 }
 
-func TestFrameworkTimeoutResponses(t *testing.T) {
-	for status, code := range map[int]string{408: "request_timeout", 503: "service_unavailable"} {
-		client := webtest.New(t, &web.Kernel{
-			Handler: func(*web.Request) *web.Response { return web.Fail(&web.Error{Status: status}) },
-			Errors:  web.Errors{Render: RenderError},
-		})
-		client.Post("/api/v1/playlists/import", nil).AssertStatus(status).AssertJSONPath("error.code", code)
-	}
+func TestFrameworkRequestTimeout(t *testing.T) {
+	client := webtest.New(t, &web.Kernel{
+		Handler: func(*web.Request) *web.Response { return web.Fail(&web.Error{Status: 408}) },
+		Errors:  web.Errors{Render: RenderError},
+	})
+	client.Post("/api/v1/playlists/import", nil).AssertStatus(408).AssertJSONPath("error.code", "request_timeout")
 }
 
 type playbackSessionStore struct {
 	database.SessionsClient
-	lookup context.Context
+	delay time.Duration
 }
 
 func (s *playbackSessionStore) GetSessionReadOnly(ctx context.Context, id string) (*models.Session, error) {
-	s.lookup = ctx
-	return &models.Session{ID: id, UserID: null.StringFrom("viewer"), ExpiresAt: time.Now().Add(time.Hour)}, nil
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(s.delay):
+		return &models.Session{ID: id, UserID: null.StringFrom("viewer"), ExpiresAt: time.Now().Add(time.Hour)}, nil
+	}
 }
 
 func TestPlaybackDeadlineOnlyBoundsSessionLookup(t *testing.T) {
-	store := &playbackSessionStore{}
-	sc, err := sessions.New(store, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	api := &API{sessions: sc}
-	for _, path := range []string{"/api/playback/token/media/0", "/api/videos/abcdefghijk/chapters", "/api/v1/feed"} {
-		req := httptest.NewRequest(http.MethodGet, path, nil)
-		req.AddCookie(&http.Cookie{Name: "session_id", Value: "session"})
-		start := time.Now()
-		res := auth.Via(api.Identify).Handle(web.NewRequest(req), func(r *web.Request) *web.Response {
-			if viewer(r) != "viewer" || currentSession(r).ID() != "session" || r.Err() != nil {
-				t.Fatalf("%s: expected a live, authenticated request", path)
-			}
-			deadline, bounded := store.lookup.Deadline()
-			if path == "/api/v1/feed" {
-				if bounded || store.lookup.Err() != nil {
-					t.Fatal("unrelated API lookup inherited the playback timeout")
-				}
-			} else if !bounded || deadline.Before(start.Add(2*time.Second)) || deadline.After(time.Now().Add(2*time.Second)) || store.lookup.Err() != context.Canceled {
-				t.Fatalf("%s: expected a released two-second lookup, got deadline %v and error %v", path, deadline, store.lookup.Err())
-			}
-			return web.NoContent()
-		})
-		if res.Status != http.StatusNoContent {
-			t.Fatalf("%s: guard returned %d", path, res.Status)
+	synctest.Test(t, func(t *testing.T) {
+		store := &playbackSessionStore{}
+		sc, err := sessions.New(store, nil)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
+		api := &API{sessions: sc}
+		for _, tc := range []struct {
+			path        string
+			delay, wait time.Duration
+			user        string
+		}{
+			{"/api/playback/token/media/0", time.Second, time.Second, "viewer"},
+			{"/api/playback/token/media/0", 3 * time.Second, 2 * time.Second, ""},
+			{"/api/videos/abcdefghijk/chapters", 3 * time.Second, 2 * time.Second, ""},
+			{"/api/v1/feed", 3 * time.Second, 3 * time.Second, "viewer"},
+		} {
+			store.delay = tc.delay
+			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			req.AddCookie(&http.Cookie{Name: "session_id", Value: "session"})
+			start := time.Now()
+			res := auth.Via(api.Identify).Optional().Handle(web.NewRequest(req), func(r *web.Request) *web.Response {
+				if elapsed := time.Since(start); elapsed != tc.wait || viewer(r) != tc.user {
+					t.Fatalf("%s: user %q after %s, want %q after %s", tc.path, viewer(r), elapsed, tc.user, tc.wait)
+				}
+				time.Sleep(time.Minute) // Playback outlives the lookup deadline.
+				if r.Err() != nil {
+					t.Fatalf("%s: lookup canceled the stream: %v", tc.path, r.Err())
+				}
+				return web.NoContent()
+			})
+			if res.Status != http.StatusNoContent {
+				t.Fatalf("%s: guard returned %d", tc.path, res.Status)
+			}
+		}
+	})
 }

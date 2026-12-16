@@ -1,10 +1,8 @@
 package webapi
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -24,13 +22,16 @@ import (
 	laravel "go.laravel.com"
 	"go.laravel.com/auth"
 	"go.laravel.com/config"
+	"go.laravel.com/db"
+	"go.laravel.com/db/postgres"
 	"go.laravel.com/routing"
 	"go.laravel.com/web"
 )
 
 type fixture struct {
 	app          http.Handler
-	dbURL        string
+	api          *API
+	conn         *db.DB
 	db           database.Client
 	session      string
 	otherSession string
@@ -53,25 +54,14 @@ func apiApp(t *testing.T, api *API) http.Handler {
 	return app
 }
 
-func testApp(t *testing.T, db database.Client, sc *sessions.SessionClient, wa *webauthn.WebAuthn) http.Handler {
-	t.Helper()
-	return apiApp(t, New(&logic.Library{DB: db, Podcasts: logic.NewPodcasts(nil, nil, nil)}, sc, wa, nil, nil))
-}
-
-func serve(app http.Handler, req *http.Request) (*http.Response, error) {
-	w := httptest.NewRecorder()
-	app.ServeHTTP(w, req)
-	return w.Result(), nil
-}
-
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
-	ctx := context.Background()
-	dbURL := dbtest.URL(t)
-	db, err := database.NewPostgresClient(dbURL)
+	ctx := t.Context()
+	conn, err := db.Open(db.Config{URL: dbtest.URL(t)}, postgres.Driver)
 	if err != nil {
 		t.Fatal(err)
 	}
+	db := database.New(conn)
 	t.Cleanup(func() { _ = db.Close() })
 	for _, id := range []string{"viewer", "other"} {
 		if _, err = db.CreateUser(ctx, id, id); err != nil {
@@ -108,26 +98,14 @@ func newFixture(t *testing.T) *fixture {
 		}
 		return s.ID
 	}
-	f := &fixture{dbURL: dbURL, db: db, session: makeSession("viewer"), otherSession: makeSession("other")}
 	wa, err := webauthn.New(&webauthn.Config{RPDisplayName: "Feedlr", RPID: "example.com", RPOrigins: []string{"http://example.com"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.app = testApp(t, db, sc, wa)
-	doc, err := os.ReadFile("../../../api/frontend.openapi.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var spec struct {
-		Components struct {
-			Schemas map[string]any `json:"schemas"`
-		} `json:"components"`
-	}
-	if err = json.Unmarshal(doc, &spec); err != nil {
-		t.Fatal(err)
-	}
-	f.schemas = spec.Components.Schemas
-	return f
+	podcasts := logic.NewPodcasts(nil, nil, nil)
+	t.Cleanup(podcasts.Close)
+	api := New(&logic.Library{DB: db, Podcasts: podcasts}, sc, wa, nil, nil)
+	return &fixture{app: apiApp(t, api), api: api, conn: conn, db: db, session: makeSession("viewer"), otherSession: makeSession("other")}
 }
 
 func (f *fixture) request(t *testing.T, method, path, body, session, origin string) (*http.Response, any) {
@@ -142,32 +120,49 @@ func (f *fixture) request(t *testing.T, method, path, body, session, origin stri
 	if origin != "" {
 		req.Header.Set("Origin", origin)
 	}
-	res, err := serve(f.app, req)
-	if err != nil {
-		t.Fatal(err)
-	}
+	return f.serve(t, req)
+}
+
+func (f *fixture) serve(t *testing.T, req *http.Request) (*http.Response, any) {
+	t.Helper()
+	w := httptest.NewRecorder()
+	f.app.ServeHTTP(w, req)
+	res := w.Result()
 	defer res.Body.Close()
-	b, err := io.ReadAll(res.Body)
-	if err != nil {
-		t.Fatal(err)
+	if res.Header.Get("Location") != "" || res.Header.Get("HX-Redirect") != "" || res.Header.Get("Cache-Control") != "private, no-store" {
+		t.Fatalf("%s %s: redirect or cacheable response: %v", req.Method, req.URL, res.Header)
+	}
+	if res.StatusCode == 204 {
+		if w.Body.Len() != 0 {
+			t.Fatalf("%s %s: unexpected 204 body: %s", req.Method, req.URL, w.Body)
+		}
+		return res, nil
 	}
 	var value any
-	if len(b) > 0 {
-		if err = json.Unmarshal(b, &value); err != nil {
-			t.Fatalf("%s %s returned non-JSON %d: %s", method, path, res.StatusCode, b)
-		}
+	if !strings.HasPrefix(res.Header.Get("Content-Type"), "application/json") || json.Unmarshal(w.Body.Bytes(), &value) != nil {
+		t.Fatalf("%s %s returned non-JSON %d: %s", req.Method, req.URL, res.StatusCode, w.Body)
 	}
-	if res.StatusCode != 204 && !strings.HasPrefix(res.Header.Get("Content-Type"), "application/json") {
-		t.Fatalf("non-JSON content type: %v", res.Header)
-	}
-	if res.Header.Get("Location") != "" || res.Header.Get("HX-Redirect") != "" {
-		t.Fatalf("JSON request redirected: %v", res.Header)
+	if res.StatusCode >= 400 {
+		f.check(t, value, "Error")
 	}
 	return res, value
 }
 
 func (f *fixture) check(t *testing.T, value any, schema string) {
 	t.Helper()
+	if f.schemas == nil {
+		doc, err := os.ReadFile("../../../api/frontend.openapi.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var spec struct {
+			Components struct{ Schemas map[string]any }
+		}
+		if err := json.Unmarshal(doc, &spec); err != nil {
+			t.Fatal(err)
+		}
+		f.schemas = spec.Components.Schemas
+	}
 	if err := validate(value, f.schemas[schema], f.schemas); err != nil {
 		t.Fatalf("response violates %s: %v\n%#v", schema, err, value)
 	}
@@ -267,6 +262,10 @@ func validate(v, definition any, schemas map[string]any) error {
 				}
 			} else if s["additionalProperties"] == false {
 				return fmt.Errorf("unexpected %s", key)
+			} else if p, ok := s["additionalProperties"].(map[string]any); ok {
+				if err := validate(x, p, schemas); err != nil {
+					return fmt.Errorf("%s: %w", key, err)
+				}
 			}
 		}
 	}
@@ -275,36 +274,33 @@ func validate(v, definition any, schemas map[string]any) error {
 
 func TestAPIReadsUseThePublishedWireContract(t *testing.T) {
 	f := newFixture(t)
-	for _, path := range []string{"/feed", "/history", "/watch-later", "/subscriptions", "/playlists", "/settings"} {
-		res, v := f.request(t, "GET", path, "", f.session, "")
+	for _, tc := range []struct{ path, schema, session string }{
+		{"/feed", "Feed", f.session},
+		{"/history", "MediaList", f.session},
+		{"/watch-later", "MediaList", f.session},
+		{"/subscriptions", "ChannelList", f.session},
+		{"/playlists", "PlaylistList", f.session},
+		{"/settings", "Settings", f.session},
+		{"/session", "Session", f.session},
+		{"/session", "Session", ""},
+		{"/channels/show", "ChannelDetail", ""},
+	} {
+		res, v := f.request(t, "GET", tc.path, "", tc.session, "")
 		if res.StatusCode != 200 {
-			t.Fatalf("%s: %d %#v", path, res.StatusCode, v)
+			t.Fatalf("%s: %d %#v", tc.path, res.StatusCode, v)
 		}
-		schema := map[string]string{"/feed": "Feed", "/history": "MediaList", "/watch-later": "MediaList", "/subscriptions": "ChannelList", "/playlists": "PlaylistList", "/settings": "Settings"}[path]
-		f.check(t, v, schema)
-	}
-	for _, path := range []string{"/media/pe_first", "/channels/show"} {
-		res, v := f.request(t, "GET", path, "", "", "")
-		if res.StatusCode != 200 {
-			t.Fatalf("guest %s: %d %#v", path, res.StatusCode, v)
-		}
-		schema := "MediaDetail"
-		if strings.HasPrefix(path, "/channels") {
-			schema = "ChannelDetail"
-		}
-		f.check(t, v, schema)
+		f.check(t, v, tc.schema)
 	}
 	res, v := f.request(t, "GET", "/media/pe_first", "", "", "")
+	f.check(t, v, "MediaDetail")
 	detail := v.(map[string]any)
 	item := detail["item"].(map[string]any)
-	if res.StatusCode != 200 || detail["authenticated"] != false || detail["reportProgress"] != false || item["kind"] != "podcast" || item["streamUrl"] != "/media/stream/pe_first" || strings.Contains(item["descriptionHtml"].(string), "<script") {
+	if res.StatusCode != 200 || detail["authenticated"] != false || detail["reportProgress"] != false || item["kind"] != "podcast" || item["streamUrl"] != "/media/stream/pe_first" || item["artworkUrl"] != "/thumb/channel/show" || item["artworkUrl"] != item["channel"].(map[string]any)["artworkUrl"] {
 		t.Fatalf("guest media/notes contract: %#v", v)
 	}
-	res, v = f.request(t, "GET", "/session", "", f.session, "")
-	if res.StatusCode != 200 {
-		t.Fatal(res.StatusCode)
+	if html, _ := item["descriptionHtml"].(string); !strings.Contains(html, "notes") || strings.Contains(html, "<script") {
+		t.Fatalf("unsafe or missing episode notes: %s", html)
 	}
-	f.check(t, v, "Session")
 }
 
 func TestAPICachedChannelWithoutYouTubeClient(t *testing.T) {
@@ -325,7 +321,7 @@ func TestAPICachedChannelWithoutYouTubeClient(t *testing.T) {
 	detail := value.(map[string]any)
 	got := detail["channel"].(map[string]any)
 	items := detail["items"].([]any)
-	if got["title"] != channel.Title || got["source"] != "youtube" || len(items) != 1 || items[0].(map[string]any)["id"] != video.ID {
+	if got["title"] != channel.Title || got["source"] != "youtube" || len(items) != 1 || items[0].(map[string]any)["id"] != video.ID || items[0].(map[string]any)["artworkUrl"] != "/thumb/video/abcdefghijk/sddefault" {
 		t.Fatalf("unexpected cached channel: %#v", detail)
 	}
 	res, value = f.request(t, "GET", "/channels/missing", "", "", "")
@@ -360,11 +356,31 @@ func TestAPIExplicitIntentVisibilityCompletionAndSettings(t *testing.T) {
 	if res.StatusCode != 200 || item["hidden"] != true || item["completed"] != true || item["inWatchLater"] != false {
 		t.Fatalf("progress/visibility/completion: %#v", v)
 	}
-	for range 2 {
-		res, v = f.request(t, "PATCH", "/settings", `{"sponsorBlock":{"enabled":false,"categories":[]}}`, f.session, "")
-		if res.StatusCode != 204 {
-			t.Fatalf("preferences: %d %#v", res.StatusCode, v)
-		}
+	res, v = f.request(t, "PATCH", "/media/pe_first/state", `{"hidden":false}`, f.session, "")
+	if res.StatusCode != 204 {
+		t.Fatalf("unhide: %d %#v", res.StatusCode, v)
+	}
+	res, v = f.request(t, "GET", "/media/pe_first", "", f.session, "")
+	f.check(t, v, "MediaDetail")
+	item = v.(map[string]any)["item"].(map[string]any)
+	if res.StatusCode != 200 || item["hidden"] != false || item["progressSeconds"] != float64(3300) {
+		t.Fatalf("unhide lost progress or visibility: %#v", item)
+	}
+	res, v = f.request(t, "PUT", "/watch-later/pe_second", `{"present":false}`, f.session, "")
+	if res.StatusCode != 200 || v.(map[string]any)["present"] != false {
+		t.Fatalf("explicit removal: %d %#v", res.StatusCode, v)
+	}
+	res, v = f.request(t, "GET", "/watch-later", "", f.session, "")
+	if res.StatusCode != 200 || len(v.(map[string]any)["items"].([]any)) != 0 {
+		t.Fatalf("duplicate or completed items left in watch later: %#v", v)
+	}
+	res, v = f.request(t, "PATCH", "/settings", `{"sponsorBlock":{"enabled":false,"categories":[]}}`, f.session, "")
+	if res.StatusCode != 204 {
+		t.Fatalf("preferences: %d %#v", res.StatusCode, v)
+	}
+	res, v = f.request(t, "PATCH", "/settings", `{"sponsorBlock":{"enabled":true},"podcastSegments":{"categories":["unknown"]}}`, f.session, "")
+	if res.StatusCode != 422 {
+		t.Fatalf("invalid partial preferences: %d %#v", res.StatusCode, v)
 	}
 	res, v = f.request(t, "PATCH", "/media/pe_first/state", `{"volume":0}`, f.session, "")
 	if res.StatusCode != 204 {
@@ -390,7 +406,6 @@ func TestAPIPlaylistOwnershipAndRealMutations(t *testing.T) {
 	if res.StatusCode != 404 {
 		t.Fatalf("cross-user write: %d %#v", res.StatusCode, v)
 	}
-	f.check(t, v, "Error")
 	for range 2 {
 		res, v = f.request(t, "PUT", "/playlists/"+id+"/items/pe_first", `{"present":true}`, f.session, "")
 		if res.StatusCode != 204 {
@@ -407,8 +422,8 @@ func TestAPIPlaylistOwnershipAndRealMutations(t *testing.T) {
 		t.Fatalf("edit: %d %#v", res.StatusCode, v)
 	}
 	f.check(t, v, "Playlist")
-	if v.(map[string]any)["name"] != "My queue" {
-		t.Fatalf("omitted name replaced: %#v", v)
+	if v.(map[string]any)["name"] != "My queue" || v.(map[string]any)["description"] != "Changed" {
+		t.Fatalf("incorrect partial edit: %#v", v)
 	}
 	res, v = f.request(t, "DELETE", "/playlists/"+id, "", f.session, "")
 	if res.StatusCode != 204 {
@@ -420,29 +435,39 @@ func TestAPIPlaylistOwnershipAndRealMutations(t *testing.T) {
 	}
 }
 
-func TestAPIErrorsNeverRedirectAndLogoutRevokesSession(t *testing.T) {
+func TestAPIRejectsUnsafeWritesAndRevokesSession(t *testing.T) {
 	f := newFixture(t)
-	for _, test := range []struct {
-		method, path, body, session, origin string
-		status                              int
+	const pin = `{"present":true}`
+	for _, tc := range []struct {
+		body, contentType, origin, site, session string
+		status                                   int
+		code                                     string
 	}{
-		{"GET", "/watch-later", "", "", "", 401},
-		{"PUT", "/watch-later/pe_first", `{"present":true}`, f.session, "https://evil.example", 403},
-		{"PUT", "/watch-later/pe_first", `{`, f.session, "", 400},
-		{"PUT", "/watch-later/pe_first", `{"present":true} {}`, f.session, "", 400},
-		{"PUT", "/watch-later/pe_first", `{}`, f.session, "", 422},
-		{"GET", "/watch-later?offset=-1", "", f.session, "", 422},
-		{"GET", "/history?source=invalid", "", f.session, "", 422},
-		{"PATCH", "/settings", `{"sponsorBlock":{"categories":["unknown"]}}`, f.session, "", 422},
-		{"PATCH", "/media/pe_first/state", `{"progressSeconds":1,"completed":true}`, f.session, "", 422},
-		{"GET", "/does-not-exist", "", f.session, "", 404},
-		{"DELETE", "/passkeys/foreign", "", f.session, "", 404},
+		{pin, "application/json", "", "", "", 401, "unauthenticated"},
+		{pin, "application/json", "https://evil.example", "", f.session, 403, "origin_forbidden"},
+		{pin, "application/json", "", "cross-site", f.session, 403, "origin_forbidden"},
+		{pin, "text/plain", "", "", f.session, 415, "json_required"},
+		{pin + ` {}`, "application/json", "", "", f.session, 400, "invalid_json"},
+		{`{"present":true,"userId":"other"}`, "application/json", "", "", f.session, 400, "invalid_json"},
+		{pin + strings.Repeat(" ", 32769-len(pin)), "application/json", "", "", f.session, 413, "body_too_large"},
 	} {
-		res, v := f.request(t, test.method, test.path, test.body, test.session, test.origin)
-		if res.StatusCode != test.status {
-			t.Fatalf("%s %s: %d want %d (%#v)", test.method, test.path, res.StatusCode, test.status, v)
+		req := httptest.NewRequest("PUT", "http://example.com/api/v1/watch-later/pe_first", strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", tc.contentType)
+		req.Header.Set("Origin", tc.origin)
+		req.Header.Set("Sec-Fetch-Site", tc.site)
+		if tc.session != "" {
+			req.AddCookie(&http.Cookie{Name: "session_id", Value: tc.session})
 		}
-		f.check(t, v, "Error")
+		res, v := f.serve(t, req)
+		if res.StatusCode != tc.status || v.(map[string]any)["error"].(map[string]any)["code"] != tc.code {
+			t.Errorf("%s %s %.50s: got %d %#v, want %d %s", tc.origin, tc.site, tc.body, res.StatusCode, v, tc.status, tc.code)
+		}
+	}
+	for _, session := range []string{f.session, f.otherSession} {
+		res, v := f.request(t, "GET", "/watch-later", "", session, "")
+		if res.StatusCode != 200 || len(v.(map[string]any)["items"].([]any)) != 0 {
+			t.Fatalf("rejected request changed watch later: %d %#v", res.StatusCode, v)
+		}
 	}
 	res, v := f.request(t, "POST", "/logout", "", f.session, "")
 	if res.StatusCode != 204 {

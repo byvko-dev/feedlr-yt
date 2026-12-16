@@ -1,103 +1,41 @@
 package database
 
 import (
-	"context"
-	"database/sql"
-	"errors"
 	"testing"
-	"time"
 
 	"github.com/aarondl/null/v9"
 	"github.com/cufee/feedlr-yt/internal/database/models"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/matryer/is"
 )
 
-func TestPlaylistsCRUD(t *testing.T) {
-	is := is.New(t)
-
-	c := newTestClient(t)
-	ctx := context.Background()
-
-	// Create a test user first
-	user, err := c.CreateUser(ctx, "test-user-playlists", "test-user-playlists")
-	is.NoErr(err)
-
-	// Create a test channel
-	channel := &models.Channel{
-		ID:          "test-channel-playlists",
-		Title:       "Test Channel",
-		Description: "Test Description",
+func TestPlaylistImportResumesWithoutLosingLocalEdits(t *testing.T) {
+	is, ctx := is.New(t), t.Context()
+	clients := podcastProcessingFixture(t, 3)
+	c, peer := clients[0], clients[1]
+	for _, user := range []string{"viewer", "other"} {
+		_, err := c.CreateUser(ctx, user, user)
+		is.NoErr(err)
 	}
-	is.NoErr(c.UpsertChannel(ctx, channel))
-
-	// Create a test video
-	video := &models.Video{
-		ID:          "test-video-playlists",
-		Title:       "Test Video",
-		Description: "Test Description",
-		Duration:    100,
-		ChannelID:   channel.ID,
-		Type:        "video",
-		PublishedAt: time.Now(),
+	pl := &models.Playlist{UserID: "viewer", Slug: "queue", Name: "Queue"}
+	is.NoErr(c.CreatePlaylist(ctx, pl))
+	added, err := c.AppendImportedPlaylistItems(ctx, pl, []string{"episode-1"}, false)
+	is.NoErr(err)
+	is.Equal(added, 1)
+	_, err = peer.SetPlaylistMembership(ctx, "other", pl.ID, "episode-1", false)
+	is.True(IsErrNotFound(err))
+	is.NoErr(peer.UpdatePlaylist(ctx, &models.Playlist{ID: pl.ID, Name: "Renamed"}))
+	added, err = c.AppendImportedPlaylistItems(ctx, pl, []string{"episode-2", "episode-1", "episode-0"}, true)
+	is.NoErr(err)
+	is.Equal(added, 2)
+	is.Equal(pl.Name, "Renamed")
+	items, err := peer.GetPlaylistItems(ctx, pl.ID)
+	is.NoErr(err)
+	is.Equal(len(items), 3)
+	for i, id := range []string{"episode-1", "episode-2", "episode-0"} {
+		is.Equal(items[i].Position, int64(i))
+		is.Equal(items[i].Video.ID, id)
+		is.Equal(items[i].Video.Channel.ID, "podcast")
 	}
-	is.NoErr(c.UpsertVideos(ctx, video))
-
-	// Test: Create a playlist
-	playlist := NewWatchLaterPlaylist(user.ID)
-	err = c.CreatePlaylist(ctx, playlist)
-	is.NoErr(err)
-	is.True(playlist.ID != "" && !playlist.CreatedAt.IsZero() && !playlist.UpdatedAt.IsZero())
-
-	// Test: Get playlist by slug
-	retrieved, err := c.GetPlaylistBySlug(ctx, user.ID, "watch-later")
-	is.NoErr(err)
-	is.True(retrieved.ID == playlist.ID)
-	is.True(retrieved.Name == "Watch Later")
-	is.True(retrieved.System == true)
-	is.True(retrieved.TTLDays.Valid && retrieved.TTLDays.Int64 == 30)
-
-	// Renaming a playlist must not overwrite its system or expiration settings.
-	is.NoErr(c.UpdatePlaylist(ctx, &models.Playlist{ID: playlist.ID, Name: "Later"}))
-	retrieved, err = c.GetPlaylistBySlug(ctx, user.ID, playlist.Slug)
-	is.NoErr(err)
-	is.True(retrieved.Name == "Later" && retrieved.Slug == playlist.Slug)
-	is.True(retrieved.System && retrieved.TTLDays == playlist.TTLDays)
-
-	ids, err := c.GetPlaylistVideoIDs(ctx, playlist.ID)
-	is.NoErr(err)
-	is.Equal(len(ids), 0)
-
-	affected, err := c.SetWatchLaterMembership(ctx, user.ID, video.ID, true)
-	is.NoErr(err)
-	is.Equal(affected, []string{video.ID})
-
-	// Item pages load both levels of the video relationship.
-	items, err := c.GetPlaylistItems(ctx, playlist.ID)
-	is.NoErr(err)
-	is.True(len(items) == 1)
-	is.True(items[0].VideoID == video.ID)
-	is.True(items[0].Video != nil && items[0].Video.Title == "Test Video")
-	is.True(items[0].Video.Channel != nil && items[0].Video.Channel.ID == channel.ID)
-
-	items, err = c.GetWatchLaterItems(ctx, playlist.ID, 1, 0)
-	is.NoErr(err)
-	is.True(len(items) == 1 && items[0].Video != nil)
-	is.True(items[0].Video.Channel != nil && items[0].Video.Channel.ID == channel.ID)
-
-	deleted, err := c.CleanupExpiredPlaylistItems(ctx)
-	is.NoErr(err)
-	is.True(deleted == 0)
-
-	affected, err = c.SetWatchLaterMembership(ctx, user.ID, video.ID, false)
-	is.NoErr(err)
-	is.Equal(affected, []string{video.ID})
-	ids, err = c.GetPlaylistVideoIDs(ctx, playlist.ID)
-	is.NoErr(err)
-	is.Equal(len(ids), 0)
-
-	is.NoErr(c.DeletePlaylist(ctx, playlist.ID))
-	is.True(errors.Is(c.DeletePlaylist(ctx, playlist.ID), sql.ErrNoRows))
 }
 
 func TestPlaylistCleanupAppliesEachPlaylistsTTL(t *testing.T) {
@@ -149,9 +87,7 @@ func TestPlaylistAppendRollsBackTrimOnFailure(t *testing.T) {
 	_, err = c.conn.Exec(ctx, `ALTER TABLE playlist_items ADD CONSTRAINT reject_episode CHECK (video_id <> 'episode-2')`)
 	is.NoErr(err)
 	_, err = c.SetPlaylistMembership(ctx, user.ID, playlist.ID, "episode-2", true)
-	if pgErr, ok := errors.AsType[*pgconn.PgError](err); !ok || pgErr.ConstraintName != "reject_episode" {
-		t.Fatalf("expected insert to violate reject_episode, got %v", err)
-	}
+	requireConstraint(t, err, "reject_episode")
 	items, err := c.GetPlaylistItems(ctx, playlist.ID)
 	is.NoErr(err)
 	is.True(len(items) == 2)

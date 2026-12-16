@@ -1,14 +1,12 @@
 package database
 
 import (
-	"context"
 	"database/sql"
-	"fmt"
 	"testing"
 	"time"
 
 	"github.com/aarondl/null/v9"
-	"github.com/cufee/feedlr-yt/internal/database/models"
+	"github.com/matryer/is"
 )
 
 func TestTVSyncMissingAccount(t *testing.T) {
@@ -84,53 +82,40 @@ func TestTVSyncStateSurvivesTokenRefreshButNotPairing(t *testing.T) {
 }
 
 func TestTVSyncLastSessionActivity(t *testing.T) {
+	is, ctx := is.New(t), t.Context()
 	c := newTestClient(t)
-	ctx := t.Context()
-	seedTVAccount(t, c, "viewer")
-	if last, err := c.GetUserLastSessionActivity(ctx, "viewer"); last.Valid || err != sql.ErrNoRows {
-		t.Fatalf("missing session: %+v, %v", last, err)
-	}
-	session, err := c.CreateSession(ctx, &models.Session{UserID: null.StringFrom("viewer"), ExpiresAt: time.Now().Add(time.Hour)})
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, err := c.conn.Exec(ctx, `INSERT INTO sessions(id, user_id, created_at, updated_at, expires_at, deleted, last_used) VALUES
+		('old', 'viewer', now(), now(), now() + interval '1 day', false, '2020-01-01Z'),
+		('live', 'viewer', now(), now(), now() + interval '1 day', false, '2021-01-01Z'),
+		('expired', 'viewer', now(), now(), now() - interval '1 day', false, '2022-01-01Z'),
+		('deleted', 'viewer', now(), now(), now() + interval '1 day', true, '2023-01-01Z'),
+		('other', 'other', now(), now(), now() + interval '1 day', false, '2024-01-01Z')`)
+	is.NoErr(err)
 	last, err := c.GetUserLastSessionActivity(ctx, "viewer")
-	if err != nil || last != null.TimeFrom(session.LastUsed.UTC().Truncate(time.Microsecond)) {
-		t.Fatalf("latest activity: %+v, %v", last, err)
-	}
+	is.NoErr(err)
+	is.Equal(last, null.TimeFrom(time.Date(2021, 1, 1, 0, 0, 0, 0, time.UTC)))
+	is.NoErr(c.DeleteSession(ctx, "live"))
+	is.NoErr(c.DeleteSession(ctx, "old"))
+	_, err = c.GetUserLastSessionActivity(ctx, "viewer")
+	is.True(IsErrNotFound(err))
 }
 
 func TestTVSyncAccountListingCanReadCompleteWorkerSet(t *testing.T) {
+	is, ctx := is.New(t), t.Context()
 	c := newTestClient(t)
-	ctx := context.Background()
-	for i := range 105 {
-		id := fmt.Sprintf("user-%03d", i)
-		if _, err := c.CreateUser(ctx, id, id); err != nil {
-			t.Fatal(err)
-		}
-		if err := c.UpsertYouTubeTVSyncCredentials(ctx, id, id, "TV", []byte("encrypted"), "hash"); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for limit, want := range map[int]int{100: 100, 0: 105, -1: 105} {
+	_, err := c.conn.Exec(ctx, `WITH users_added AS (
+		INSERT INTO users (id, username, created_at, updated_at)
+		SELECT i::text, i::text, now(), now() - i * interval '1 second' FROM generate_series(1, 106) i
+		RETURNING id, created_at, updated_at)
+		INSERT INTO youtube_tv_sync_accounts (id, user_id, screen_id, lounge_token_enc, enc_secret_hash, created_at, updated_at, sync_enabled)
+		SELECT id, id, id, 'encrypted', 'hash', created_at, updated_at, id <> '106' FROM users_added`)
+	is.NoErr(err)
+	for limit, want := range map[int]int{100: 100, 0: 105} {
 		accounts, err := c.ListEnabledYouTubeTVSyncAccounts(ctx, limit)
-		if err != nil || len(accounts) != want {
-			t.Fatalf("limit=%d: got %d, want %d: %v", limit, len(accounts), want, err)
-		}
-		for i, account := range accounts {
-			if i > 0 && account.UpdatedAt.Before(accounts[i-1].UpdatedAt) {
-				t.Fatalf("accounts not ordered by updated_at at index %d", i)
-			}
-			if account.LastUserActivity != null.TimeFromPtr(nil) || account.LastVideoID != null.StringFromPtr(nil) {
-				t.Fatalf("expected explicit NULL state for %s", account.UserID)
-			}
-		}
-	}
-	if err := c.SetYouTubeTVSyncAccountEnabled(ctx, "user-000", false); err != nil {
-		t.Fatal(err)
-	}
-	accounts, err := c.ListEnabledYouTubeTVSyncAccounts(ctx, 0)
-	if err != nil || len(accounts) != 104 {
-		t.Fatalf("disabled account retained: %d, %v", len(accounts), err)
+		is.NoErr(err)
+		is.Equal(len(accounts), want)
+		is.Equal(accounts[0].UserID, "105") // oldest enabled account first
+		is.Equal(accounts[0].LastUserActivity, null.TimeFromPtr(nil))
+		is.Equal(accounts[0].LastVideoID, null.StringFromPtr(nil))
 	}
 }

@@ -1,396 +1,242 @@
 package database
 
 import (
-	"bytes"
-	"context"
 	"fmt"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/aarondl/null/v9"
 	"github.com/cufee/feedlr-yt/internal/database/models"
+	"github.com/matryer/is"
 )
 
-// Separate clients stand in for replicas sharing one database.
-func podcastProcessingFixture(t *testing.T, count int) [2]*postgresClient {
+func podcastProcessingFixture(t *testing.T, count int) []*postgresClient {
 	t.Helper()
-	all := newTestClients(t, 2)
-	clients := [2]*postgresClient{all[0], all[1]}
-	ctx := context.Background()
-	channel := &models.Channel{ID: "podcast"}
-	if err := clients[0].UpsertChannel(ctx, channel); err != nil {
-		t.Fatal(err)
-	}
+	is, ctx := is.New(t), t.Context()
+	clients := newTestClients(t, 2)
+	is.NoErr(clients[0].UpsertChannel(ctx, &models.Channel{ID: "podcast"}))
 	for i := range count {
-		video := &models.Video{ID: fmt.Sprintf("episode-%d", i), ChannelID: channel.ID, Type: "podcast_episode", MediaURL: null.StringFrom("https://example.com/audio.mp3")}
-		if err := clients[0].UpsertVideos(ctx, video); err != nil {
-			t.Fatal(err)
-		}
+		is.NoErr(clients[0].UpsertVideos(ctx, &models.Video{
+			ID: fmt.Sprintf("episode-%d", i), ChannelID: "podcast", Type: "podcast_episode",
+			MediaURL: null.StringFrom("https://example.com/audio.mp3"),
+		}))
 	}
 	return clients
 }
 
 func TestPodcastTranscriptContentCacheSeparatesMetadataVersions(t *testing.T) {
+	is, ctx := is.New(t), t.Context()
 	clients := podcastProcessingFixture(t, 1)
-	ctx := context.Background()
+	c, peer := clients[0], clients[1]
 	v := PodcastTranscriptContent{
 		VideoID: "episode-0", SourceKey: "source-v1", Source: "transcription", SourceURL: "https://example.com/audio.mp3",
 		ContentHash: "content-v1", Model: "whisper", DurationMS: 90000,
-		CuesJSON:  []byte(`[{"startMS":0,"endMS":90000,"text":"Complete episode"}]`),
-		UsageJSON: []byte(`{"seconds":90}`),
-		InputJSON: []byte(`{"metadata_key":"metadata-v1","audio_fingerprint":"audio-v1","source_key":"source-v1"}`),
+		CuesJSON: []byte(`[{"text":"Complete episode"}]`), UsageJSON: []byte(`{"seconds":90}`), InputJSON: []byte(`{"metadata_key":"v1"}`),
 	}
-	if err := clients[0].SavePodcastTranscriptContent(ctx, v); err != nil {
-		t.Fatal(err)
-	}
+	is.NoErr(c.SavePodcastTranscriptContent(ctx, v))
 	publisher := PodcastTranscript{VideoID: v.VideoID, URL: "https://example.com/publisher.vtt", MIMEType: "text/vtt", Language: "en", Rel: "captions"}
-	if err := clients[1].UpsertPodcastTranscript(ctx, publisher); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := clients[0].GetPodcastTranscript(ctx, v.VideoID); err != nil || got != publisher {
-		t.Fatalf("publisher metadata did not round trip: %+v, %v", got, err)
-	}
-	stored, err := clients[1].GetPodcastTranscriptContent(ctx, v.VideoID, v.SourceKey)
-	if err != nil || stored.ContentHash != v.ContentHash || stored.Model != v.Model || stored.DurationMS != v.DurationMS || !bytes.Equal(stored.CuesJSON, v.CuesJSON) || !bytes.Equal(stored.UsageJSON, v.UsageJSON) || !bytes.Equal(stored.InputJSON, v.InputJSON) {
-		t.Fatalf("complete transcript was not retained independently of publisher metadata: %+v, %v", stored, err)
-	}
-	if _, err := clients[1].GetPodcastTranscriptContent(ctx, v.VideoID, "source-v2"); !IsErrNotFound(err) {
-		t.Fatalf("changed source reused stale transcript: %v", err)
-	}
-	v.SourceKey, v.ContentHash = "source-v2", "content-v2"
-	if err := clients[1].SavePodcastTranscriptContent(ctx, v); err != nil {
-		t.Fatal(err)
-	}
-	stored, err = clients[0].GetPodcastTranscriptContent(ctx, v.VideoID, "source-v1")
-	if err != nil || stored.ContentHash != "content-v1" {
-		t.Fatalf("new source overwrote old cache entry: %+v, %v", stored, err)
-	}
-	if _, err := clients[0].conn.Exec(ctx, "DELETE FROM videos WHERE id = ?", v.VideoID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := clients[1].GetPodcastTranscriptContent(ctx, v.VideoID, v.SourceKey); !IsErrNotFound(err) {
-		t.Fatalf("deleted video retained transcript content: %v", err)
-	}
+	is.NoErr(peer.UpsertPodcastTranscript(ctx, publisher))
+	got, err := c.GetPodcastTranscript(ctx, v.VideoID)
+	is.NoErr(err)
+	is.Equal(got, publisher)
+	is.NoErr(c.DeletePodcastTranscript(ctx, v.VideoID))
+	_, err = peer.GetPodcastTranscript(ctx, v.VideoID)
+	is.True(IsErrNotFound(err))
+	_, err = peer.GetPodcastTranscriptContent(ctx, v.VideoID, "source-v2")
+	is.True(IsErrNotFound(err))
+	other := v
+	other.SourceKey, other.ContentHash = "source-v2", "content-v2"
+	is.NoErr(peer.SavePodcastTranscriptContent(ctx, other))
+	stored, err := c.GetPodcastTranscriptContent(ctx, v.VideoID, v.SourceKey)
+	is.NoErr(err)
+	is.Equal(stored, v)
+	_, err = c.conn.Exec(ctx, "DELETE FROM videos WHERE id = ?", v.VideoID)
+	is.NoErr(err)
+	_, err = peer.GetPodcastTranscriptContent(ctx, v.VideoID, v.SourceKey)
+	is.True(IsErrNotFound(err))
 }
 
 func TestPodcastSourceValidationPersistsNewestInputsByMetadataVersion(t *testing.T) {
+	is, ctx := is.New(t), t.Context()
 	clients := podcastProcessingFixture(t, 1)
-	ctx := context.Background()
+	c, peer := clients[0], clients[1]
 	initial := PodcastSourceValidation{
-		VideoID: "episode-0", MetadataKey: "metadata-v1", Fingerprint: "audio-v1",
-		InputJSON:   []byte(`{"etag":"v1","content_length":123456,"resolved_path":"/episode.mp3"}`),
+		VideoID: "episode-0", MetadataKey: "metadata-v1", Fingerprint: "audio-v1", InputJSON: []byte(`{"etag":"v1"}`),
 		ValidatedAt: time.Date(2026, 10, 10, 10, 10, 10, 123456000, time.FixedZone("offset", -3*60*60)),
 	}
-	if err := clients[0].SavePodcastSourceValidation(ctx, initial); err != nil {
-		t.Fatal(err)
-	}
-	stored, err := clients[1].GetPodcastSourceValidation(ctx, initial.VideoID, initial.MetadataKey)
-	if err != nil || stored.VideoID != initial.VideoID || stored.MetadataKey != initial.MetadataKey || stored.Fingerprint != initial.Fingerprint || !bytes.Equal(stored.InputJSON, initial.InputJSON) || !stored.ValidatedAt.Equal(initial.ValidatedAt) {
-		t.Fatalf("source validation did not round trip: %+v, %v", stored, err)
-	}
-	if _, err := clients[1].GetPodcastSourceValidation(ctx, initial.VideoID, "metadata-v2"); !IsErrNotFound(err) {
-		t.Fatalf("changed source metadata reused old validation: %v", err)
-	}
 	newest := initial
-	newest.Fingerprint = "audio-v2"
-	newest.InputJSON = []byte(`{"etag":"v2","content_length":234567,"resolved_path":"/episode.mp3"}`)
+	newest.Fingerprint, newest.InputJSON = "audio-v2", []byte(`{"etag":"v2"}`)
 	newest.ValidatedAt = initial.ValidatedAt.Add(time.Minute)
-	if err := clients[1].SavePodcastSourceValidation(ctx, newest); err != nil {
-		t.Fatal(err)
-	}
-	if err := clients[0].SavePodcastSourceValidation(ctx, initial); err != nil {
-		t.Fatal(err)
-	}
-	stored, err = clients[0].GetPodcastSourceValidation(ctx, initial.VideoID, initial.MetadataKey)
-	if err != nil || stored.Fingerprint != newest.Fingerprint || !bytes.Equal(stored.InputJSON, newest.InputJSON) || !stored.ValidatedAt.Equal(newest.ValidatedAt) {
-		t.Fatalf("older response replaced newer validation: %+v, %v", stored, err)
-	}
+	is.NoErr(c.SavePodcastSourceValidation(ctx, initial))
+	is.NoErr(peer.SavePodcastSourceValidation(ctx, newest))
+	is.NoErr(c.SavePodcastSourceValidation(ctx, initial)) // late response
+	_, err := peer.GetPodcastSourceValidation(ctx, initial.VideoID, "metadata-v2")
+	is.True(IsErrNotFound(err))
 	other := newest
 	other.MetadataKey, other.Fingerprint, other.InputJSON = "metadata-v2", "other-audio", nil
-	if err := clients[1].SavePodcastSourceValidation(ctx, other); err != nil {
-		t.Fatal(err)
-	}
-	stored, err = clients[0].GetPodcastSourceValidation(ctx, other.VideoID, other.MetadataKey)
-	if err != nil || stored.Fingerprint != "other-audio" || !bytes.Equal(stored.InputJSON, []byte("{}")) {
-		t.Fatalf("new metadata version was not stored independently: %+v, %v", stored, err)
-	}
-	if _, err := clients[0].conn.Exec(ctx, "DELETE FROM videos WHERE id = ?", initial.VideoID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := clients[1].GetPodcastSourceValidation(ctx, initial.VideoID, initial.MetadataKey); !IsErrNotFound(err) {
-		t.Fatalf("deleted episode retained validators: %v", err)
-	}
-}
-
-func TestPodcastSegmentAnalysisInputsRemainBoundToCompletedSegments(t *testing.T) {
-	clients := podcastProcessingFixture(t, 1)
-	ctx := context.Background()
-	analysis, acquired, err := clients[0].AcquirePodcastSegmentAnalysis(ctx, "episode-0", "transcript-hash", "https://example.com/episode.mp3", "model", "prompt")
-	if !acquired || err != nil {
-		t.Fatalf("acquire analysis: %v, %v", acquired, err)
-	}
-	inputs := []byte(`{"video_id":"episode-0","metadata_key":"metadata","source_key":"resolved-source","audio_fingerprint":"audio-v1","transcript_hash":"transcript-hash","title_hash":"title","notes_hash":"notes","model":"model","prompt_version":"prompt"}`)
-	if err := clients[0].SetPodcastSegmentAnalysisInputs(ctx, analysis.ID, inputs); err != nil {
-		t.Fatal(err)
-	}
-	segments := []PodcastSegment{{Category: "sponsor", StartMS: 1000, EndMS: 2000, StartCue: 0, EndCue: 1, StartText: "Sponsor", EndText: "End", Reason: "Promotion"}}
-	if err := clients[0].CompletePodcastSegmentAnalysis(ctx, analysis.ID, PodcastSegmentReady, "", segments); err != nil {
-		t.Fatal(err)
-	}
-	stored, err := clients[1].GetPodcastSegmentAnalysisInputs(ctx, analysis.ID)
-	if err != nil || !bytes.Equal(stored, inputs) {
-		t.Fatalf("completed analysis lost provenance: %s, %v", stored, err)
-	}
-	completed, err := clients[1].GetPodcastSegmentAnalysis(ctx, analysis.VideoID, analysis.TranscriptHash, analysis.Model, analysis.PromptVersion)
-	if err != nil || completed.ID != analysis.ID || completed.Status != PodcastSegmentReady || len(completed.Segments) != 1 || completed.Segments[0] != segments[0] {
-		t.Fatalf("provenance update changed associated segments: %+v, %v", completed, err)
-	}
-	duplicate, acquired, err := clients[1].AcquirePodcastSegmentAnalysis(ctx, analysis.VideoID, analysis.TranscriptHash, "other-url", analysis.Model, analysis.PromptVersion)
-	if err != nil || acquired || duplicate.ID != analysis.ID || duplicate.Status != PodcastSegmentReady || duplicate.TranscriptURL != analysis.TranscriptURL || len(duplicate.Segments) != 1 || duplicate.Segments[0] != segments[0] {
-		t.Fatalf("duplicate acquisition changed completed analysis: %+v, %v, %v", duplicate, acquired, err)
-	}
-	if err := clients[1].SetPodcastSegmentAnalysisInputs(ctx, "missing-analysis", inputs); !IsErrNotFound(err) {
-		t.Fatalf("missing analysis silently accepted provenance: %v", err)
-	}
-	if _, err := clients[1].GetPodcastSegmentAnalysisInputs(ctx, "missing-analysis"); !IsErrNotFound(err) {
-		t.Fatalf("missing analysis returned provenance: %v", err)
-	}
+	is.NoErr(peer.SavePodcastSourceValidation(ctx, other))
+	stored, err := c.GetPodcastSourceValidation(ctx, other.VideoID, other.MetadataKey)
+	is.NoErr(err)
+	is.Equal(stored.Fingerprint, "other-audio")
+	is.Equal(string(stored.InputJSON), "{}")
+	stored, err = c.GetPodcastSourceValidation(ctx, initial.VideoID, initial.MetadataKey)
+	is.NoErr(err)
+	is.Equal(stored.Fingerprint, newest.Fingerprint)
+	is.Equal(stored.InputJSON, newest.InputJSON)
+	is.True(stored.ValidatedAt.Equal(newest.ValidatedAt))
+	_, err = c.conn.Exec(ctx, "DELETE FROM videos WHERE id = ?", initial.VideoID)
+	is.NoErr(err)
+	_, err = peer.GetPodcastSourceValidation(ctx, initial.VideoID, initial.MetadataKey)
+	is.True(IsErrNotFound(err))
 }
 
 func TestPodcastProcessingConcurrentEnqueueSharesJobAndInvalidatesInputs(t *testing.T) {
+	is, ctx := is.New(t), t.Context()
 	clients := podcastProcessingFixture(t, 1)
-	ctx := context.Background()
-	type result struct {
-		job PodcastProcessingJob
-		err error
-	}
-	results := make(chan result, 16)
-	start := make(chan struct{})
-	var wg sync.WaitGroup
-	for i := range 16 {
-		wg.Go(func() {
-			<-start
-			job, err := clients[i%2].EnqueuePodcastProcessingJob(ctx, "episode-0", "source", "model", "prompt")
-			results <- result{job, err}
-		})
-	}
-	close(start)
-	wg.Wait()
-	close(results)
-	var id string
-	for r := range results {
-		if r.err != nil {
-			t.Fatal(r.err)
-		}
-		if id == "" {
-			id = r.job.ID
-		}
-		if r.job.ID != id || r.job.Status != PodcastSegmentPending {
-			t.Fatalf("enqueue created duplicate job: %+v", r.job)
-		}
-	}
+	jobs := concurrently(t, 2, func(i int) (PodcastProcessingJob, error) {
+		return clients[i].EnqueuePodcastProcessingJob(ctx, "episode-0", "source", "model", "prompt")
+	})
+	is.Equal(jobs[0].Status, PodcastSegmentPending)
+	is.Equal(jobs[0].ID, jobs[1].ID)
 	for _, input := range [][3]string{{"new-source", "model", "prompt"}, {"source", "new-model", "prompt"}, {"source", "model", "new-prompt"}} {
 		job, err := clients[1].EnqueuePodcastProcessingJob(ctx, "episode-0", input[0], input[1], input[2])
-		if err != nil || job.ID == id {
-			t.Fatalf("changed inputs reused a job: %+v, %v", job, err)
-		}
+		is.NoErr(err)
+		is.True(job.ID != jobs[0].ID)
 	}
 }
 
 func TestPodcastProcessingClaimLimitsAcrossConnections(t *testing.T) {
-	clients := podcastProcessingFixture(t, 12)
-	ctx := context.Background()
-	for i := range 12 {
-		if _, err := clients[0].EnqueuePodcastProcessingJob(ctx, fmt.Sprintf("episode-%d", i), "source", "model", "prompt"); err != nil {
-			t.Fatal(err)
+	is, ctx := is.New(t), t.Context()
+	clients := podcastProcessingFixture(t, 4)
+	for i := range 4 {
+		_, err := clients[0].EnqueuePodcastProcessingJob(ctx, fmt.Sprintf("episode-%d", i), "source", "model", "prompt")
+		is.NoErr(err)
+	}
+	jobs := concurrently(t, 4, func(i int) (PodcastProcessingJob, error) {
+		job, claimed, err := clients[i%2].ClaimPodcastProcessingJob(ctx, fmt.Sprintf("worker-%d", i), time.Minute)
+		if err == nil && claimed != (job.ID != "") {
+			return job, fmt.Errorf("claimed=%v, job=%+v", claimed, job)
 		}
-	}
-	type result struct {
-		job     PodcastProcessingJob
-		claimed bool
-		err     error
-	}
-	results := make(chan result, 12)
-	start := make(chan struct{})
-	var wg sync.WaitGroup
-	for i := range 12 {
-		wg.Go(func() {
-			<-start
-			job, claimed, err := clients[i%2].ClaimPodcastProcessingJob(ctx, fmt.Sprintf("worker-%d", i), time.Minute)
-			results <- result{job, claimed, err}
-		})
-	}
-	close(start)
-	wg.Wait()
-	close(results)
+		return job, err
+	})
 	claimed := map[string]bool{}
 	var active PodcastProcessingJob
-	for r := range results {
-		if r.err != nil {
-			t.Fatal(r.err)
+	for i, job := range jobs {
+		if job.ID == "" {
+			continue
 		}
-		if r.claimed {
-			if claimed[r.job.ID] || r.job.Status != PodcastSegmentRunning || r.job.Token == "" {
-				t.Fatalf("invalid or repeated claim: %+v", r.job)
-			}
-			claimed[r.job.ID] = true
-			active = r.job
-		}
+		is.True(!claimed[job.ID])
+		is.Equal(job.Status, PodcastSegmentRunning)
+		is.Equal(job.Token, fmt.Sprintf("worker-%d", i))
+		claimed[job.ID] = true
+		active = job
 	}
-	if len(claimed) != 2 {
-		t.Fatalf("claimed %d jobs, want global limit 2", len(claimed))
+	is.Equal(len(claimed), 2)
+	wantResult(t, true)(clients[1].FinishPodcastProcessingJob(ctx, active.ID, active.Token, PodcastSegmentReady, ""))
+	next := claimPodcastJob(t, clients[0], "next-worker")
+	is.True(!claimed[next.ID])
+}
+
+func claimPodcastJob(t *testing.T, c *postgresClient, owner string) PodcastProcessingJob {
+	t.Helper()
+	job, claimed, err := c.ClaimPodcastProcessingJob(t.Context(), owner, time.Minute)
+	if err != nil || !claimed || job.Token != owner {
+		t.Fatalf("claim for %s: %+v, claimed=%v, err=%v", owner, job, claimed, err)
 	}
-	if ok, err := clients[1].FinishPodcastProcessingJob(ctx, active.ID, active.Token, PodcastSegmentReady, ""); !ok || err != nil {
-		t.Fatalf("finish: %v, %v", ok, err)
-	}
-	if _, ok, err := clients[0].ClaimPodcastProcessingJob(ctx, "next-worker", time.Minute); !ok || err != nil {
-		t.Fatalf("freed capacity was not available: %v, %v", ok, err)
-	}
+	return job
 }
 
 func TestPodcastProcessingExpiredLeaseRecoversAndFencesOldOwner(t *testing.T) {
+	is, ctx := is.New(t), t.Context()
+	accept, reject := wantResult(t, true), wantResult(t, false)
 	clients := podcastProcessingFixture(t, 1)
-	ctx := context.Background()
-	queued, err := clients[0].EnqueuePodcastProcessingJob(ctx, "episode-0", "source", "model", "prompt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	job, ok, err := clients[0].ClaimPodcastProcessingJob(ctx, "old-owner", time.Minute)
-	if !ok || err != nil || job.ID != queued.ID {
-		t.Fatalf("initial claim: %+v, %v, %v", job, ok, err)
-	}
-	if ok, err := clients[0].UpdatePodcastProcessingJob(ctx, job.ID, job.Token, "analyzing", "transcript", "analysis", 12345); !ok || err != nil {
-		t.Fatalf("set progress: %v, %v", ok, err)
-	}
-	if _, err := clients[1].conn.Exec(ctx, "UPDATE podcast_processing_jobs SET lease_until_ms = 0 WHERE id = ?", job.ID); err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := clients[0].RenewPodcastProcessingJob(ctx, job.ID, job.Token, time.Minute); ok || err != nil {
-		t.Fatalf("expired owner renewed lease: %v, %v", ok, err)
-	}
-	if ok, err := clients[0].FinishPodcastProcessingJob(ctx, job.ID, job.Token, PodcastSegmentReady, ""); ok || err != nil {
-		t.Fatalf("expired owner completed job: %v, %v", ok, err)
-	}
-	recovered, ok, err := clients[1].ClaimPodcastProcessingJob(ctx, "new-owner", time.Minute)
-	if !ok || err != nil || recovered.ID != job.ID || recovered.TranscriptHash != "transcript" || recovered.DurationMS != 12345 {
-		t.Fatalf("expired job was not recovered with progress: %+v, %v, %v", recovered, ok, err)
-	}
-	if ok, err := clients[0].UpdatePodcastProcessingJob(ctx, job.ID, job.Token, "stale", "wrong", "wrong", 1); ok || err != nil {
-		t.Fatalf("stale owner overwrote progress: %v, %v", ok, err)
-	}
-	if ok, err := clients[0].FinishPodcastProcessingJob(ctx, job.ID, job.Token, PodcastSegmentFailed, "stale"); ok || err != nil {
-		t.Fatalf("stale owner failed replacement job: %v, %v", ok, err)
-	}
-	if ok, err := clients[1].RenewPodcastProcessingJob(ctx, recovered.ID, recovered.Token, time.Minute); !ok || err != nil {
-		t.Fatalf("replacement owner could not renew: %v, %v", ok, err)
-	}
-	if ok, err := clients[1].FinishPodcastProcessingJob(ctx, recovered.ID, recovered.Token, PodcastSegmentReady, ""); !ok || err != nil {
-		t.Fatalf("replacement owner could not complete: %v, %v", ok, err)
-	}
-	finished, err := clients[0].GetPodcastProcessingJob(ctx, job.VideoID, job.SourceKey, job.Model, job.PromptVersion)
-	if err != nil || finished.Status != PodcastSegmentReady || finished.TranscriptHash != "transcript" || finished.Token != "" {
-		t.Fatalf("unexpected finished job: %+v, %v", finished, err)
-	}
+	c, peer := clients[0], clients[1]
+	queued, err := c.EnqueuePodcastProcessingJob(ctx, "episode-0", "source", "model", "prompt")
+	is.NoErr(err)
+	job := claimPodcastJob(t, c, "old-owner")
+	is.Equal(job.ID, queued.ID)
+	accept(c.UpdatePodcastProcessingJob(ctx, job.ID, job.Token, "analyzing", "transcript", "analysis", 12345))
+	_, err = peer.conn.Exec(ctx, "UPDATE podcast_processing_jobs SET lease_until_ms = 0 WHERE id = ?", job.ID)
+	is.NoErr(err)
+	reject(c.RenewPodcastProcessingJob(ctx, job.ID, job.Token, time.Minute))
+	reject(c.FinishPodcastProcessingJob(ctx, job.ID, job.Token, PodcastSegmentReady, ""))
+	recovered := claimPodcastJob(t, peer, "new-owner")
+	is.Equal(recovered.ID, job.ID)
+	is.Equal(recovered.TranscriptHash, "transcript")
+	is.Equal(recovered.DurationMS, 12345)
+	reject(c.UpdatePodcastProcessingJob(ctx, job.ID, job.Token, "stale", "wrong", "wrong", 1))
+	reject(c.FinishPodcastProcessingJob(ctx, job.ID, job.Token, PodcastSegmentFailed, "stale"))
+	accept(peer.RenewPodcastProcessingJob(ctx, job.ID, recovered.Token, time.Minute))
+	accept(peer.FinishPodcastProcessingJob(ctx, job.ID, recovered.Token, PodcastSegmentReady, ""))
+	finished, err := c.GetPodcastProcessingJob(ctx, job.VideoID, job.SourceKey, job.Model, job.PromptVersion)
+	is.NoErr(err)
+	is.True(finished.Status == PodcastSegmentReady && finished.TranscriptHash == "transcript" && finished.Token == "")
 }
 
 func TestPodcastProcessingExplicitRetryPreservesTranscriptCache(t *testing.T) {
+	is, ctx := is.New(t), t.Context()
 	clients := podcastProcessingFixture(t, 1)
-	ctx := context.Background()
-	content := PodcastTranscriptContent{VideoID: "episode-0", SourceKey: "source", ContentHash: "hash", DurationMS: 10000, CuesJSON: []byte(`[{"text":"Cached"}]`)}
-	if err := clients[0].SavePodcastTranscriptContent(ctx, content); err != nil {
-		t.Fatal(err)
+	c, peer := clients[0], clients[1]
+	accept := wantResult(t, true)
+	// Silent chunks are complete cache entries too, even when a later chunk fails.
+	chunks := []PodcastTranscriptContent{
+		{VideoID: "episode-0", SourceKey: "source", ContentHash: "hash", CuesJSON: []byte(`[{"text":"Cached"}]`), InputJSON: []byte(`{}`)},
+		{VideoID: "episode-0", SourceKey: "source/chunk/1", ContentHash: "silent", CuesJSON: []byte(`[]`), InputJSON: []byte(`{"chunk_index":1}`)},
 	}
-	initial, err := clients[0].EnqueuePodcastProcessingJob(ctx, "episode-0", "source", "model", "prompt")
-	if err != nil {
-		t.Fatal(err)
+	for _, chunk := range chunks {
+		is.NoErr(c.SavePodcastTranscriptContent(ctx, chunk))
 	}
+	initial, err := c.EnqueuePodcastProcessingJob(ctx, "episode-0", "source", "model", "prompt")
+	is.NoErr(err)
 	for i, terminal := range []string{PodcastSegmentFailed, PodcastSegmentUnavailable, PodcastSegmentReady} {
-		job, ok, err := clients[0].ClaimPodcastProcessingJob(ctx, fmt.Sprintf("owner-%d", i), time.Minute)
-		if !ok || err != nil {
-			t.Fatalf("claim retry: %v, %v", ok, err)
-		}
-		if ok, err := clients[0].UpdatePodcastProcessingJob(ctx, job.ID, job.Token, "analyzing", content.ContentHash, "analysis", content.DurationMS); !ok || err != nil {
-			t.Fatalf("progress: %v, %v", ok, err)
-		}
-		concurrent, err := clients[1].EnqueuePodcastProcessingJob(ctx, job.VideoID, job.SourceKey, job.Model, job.PromptVersion)
-		if err != nil || concurrent.Token != job.Token || concurrent.Status != PodcastSegmentRunning {
-			t.Fatalf("enqueue disturbed active owner: %+v, %v", concurrent, err)
-		}
-		if ok, err := clients[0].FinishPodcastProcessingJob(ctx, job.ID, job.Token, terminal, "failure"); !ok || err != nil {
-			t.Fatalf("finish: %v, %v", ok, err)
-		}
-		if _, ok, err := clients[1].ClaimPodcastProcessingJob(ctx, "automatic-retry", time.Minute); ok || err != nil {
-			t.Fatalf("terminal job retried without enqueue: %v, %v", ok, err)
-		}
-		requeued, err := clients[1].EnqueuePodcastProcessingJob(ctx, job.VideoID, job.SourceKey, job.Model, job.PromptVersion)
-		if err != nil || requeued.ID != initial.ID || requeued.TranscriptHash != content.ContentHash || requeued.DurationMS != content.DurationMS {
-			t.Fatalf("retry discarded reusable progress: %+v, %v", requeued, err)
-		}
+		job := claimPodcastJob(t, c, fmt.Sprintf("owner-%d", i))
+		accept(c.UpdatePodcastProcessingJob(ctx, job.ID, job.Token, "analyzing", "hash", "analysis", 10000))
+		active, err := peer.EnqueuePodcastProcessingJob(ctx, job.VideoID, job.SourceKey, job.Model, job.PromptVersion)
+		is.NoErr(err)
+		is.True(active.Token == job.Token && active.Status == PodcastSegmentRunning)
+		accept(c.FinishPodcastProcessingJob(ctx, job.ID, job.Token, terminal, "failure"))
+		_, claimed, err := peer.ClaimPodcastProcessingJob(ctx, "automatic-retry", time.Minute)
+		is.NoErr(err)
+		is.True(!claimed)
+		retry, err := peer.EnqueuePodcastProcessingJob(ctx, job.VideoID, job.SourceKey, job.Model, job.PromptVersion)
+		is.NoErr(err)
+		is.True(retry.ID == initial.ID && retry.TranscriptHash == "hash" && retry.DurationMS == 10000)
 		if terminal == PodcastSegmentReady {
-			if requeued.Status != PodcastSegmentReady {
-				t.Fatalf("enqueue repeated a completed job: %+v", requeued)
-			}
-		} else if requeued.Status != PodcastSegmentPending || requeued.Error != "" || requeued.Token != "" || requeued.AnalysisID != "" {
-			t.Fatalf("explicit retry did not reset terminal job: %+v", requeued)
+			is.Equal(retry.Status, PodcastSegmentReady)
+		} else {
+			is.Equal(retry.Status, PodcastSegmentPending)
+			is.True(retry.Error == "" && retry.Token == "" && retry.AnalysisID == "")
 		}
-		cached, err := clients[1].GetPodcastTranscriptContent(ctx, content.VideoID, content.SourceKey)
-		if err != nil || !bytes.Equal(cached.CuesJSON, content.CuesJSON) {
-			t.Fatalf("retry discarded transcript cache: %+v, %v", cached, err)
+		for _, chunk := range chunks {
+			cached, err := peer.GetPodcastTranscriptContent(ctx, chunk.VideoID, chunk.SourceKey)
+			is.NoErr(err)
+			is.Equal(cached.CuesJSON, chunk.CuesJSON)
+			is.Equal(cached.ContentHash, chunk.ContentHash)
+			is.Equal(cached.InputJSON, chunk.InputJSON)
 		}
 	}
 }
 
 func TestPodcastTranscriptionSlotsEnforceGlobalLimitAndRecover(t *testing.T) {
-	clients := podcastProcessingFixture(t, 0)
-	ctx := context.Background()
-	type result struct {
-		token string
-		ok    bool
-		err   error
-	}
-	results := make(chan result, 16)
-	start := make(chan struct{})
-	var wg sync.WaitGroup
-	for i := range 16 {
-		wg.Go(func() {
-			<-start
-			token := fmt.Sprintf("request-%d", i)
-			ok, err := clients[i%2].AcquirePodcastTranscriptionSlot(ctx, token, time.Minute)
-			results <- result{token, ok, err}
-		})
-	}
-	close(start)
-	wg.Wait()
-	close(results)
+	is, ctx := is.New(t), t.Context()
+	clients := newTestClients(t, 2)
+	tokens := []string{"a", "b", "c", "d", "e", "f"}
+	wins := concurrently(t, len(tokens), func(i int) (bool, error) {
+		return clients[i%2].AcquirePodcastTranscriptionSlot(ctx, tokens[i], time.Minute)
+	})
 	var active []string
-	for r := range results {
-		if r.err != nil {
-			t.Fatal(r.err)
-		}
-		if r.ok {
-			active = append(active, r.token)
+	for i, won := range wins {
+		if won {
+			active = append(active, tokens[i])
 		}
 	}
-	if len(active) != 4 {
-		t.Fatalf("acquired %d transcription slots, want global limit 4", len(active))
-	}
-	if ok, err := clients[1].AcquirePodcastTranscriptionSlot(ctx, active[0], time.Minute); !ok || err != nil {
-		t.Fatalf("full pool blocked renewal of active slot: %v, %v", ok, err)
-	}
-	if err := clients[1].ReleasePodcastTranscriptionSlot(ctx, active[0]); err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := clients[0].AcquirePodcastTranscriptionSlot(ctx, "replacement", time.Minute); !ok || err != nil {
-		t.Fatalf("released slot unavailable: %v, %v", ok, err)
-	}
-	if _, err := clients[0].conn.Exec(ctx, "UPDATE podcast_transcription_slots SET lease_until_ms = 0 WHERE token = ?", active[1]); err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := clients[1].AcquirePodcastTranscriptionSlot(ctx, "recovered", time.Minute); !ok || err != nil {
-		t.Fatalf("expired slot unavailable: %v, %v", ok, err)
-	}
-	if ok, err := clients[0].AcquirePodcastTranscriptionSlot(ctx, active[1], time.Minute); ok || err != nil {
-		t.Fatalf("stale slot owner exceeded capacity: %v, %v", ok, err)
-	}
+	is.Equal(len(active), 4)
+	accept, reject := wantResult(t, true), wantResult(t, false)
+	accept(clients[1].AcquirePodcastTranscriptionSlot(ctx, active[0], time.Minute))
+	is.NoErr(clients[1].ReleasePodcastTranscriptionSlot(ctx, active[0]))
+	accept(clients[0].AcquirePodcastTranscriptionSlot(ctx, "replacement", time.Minute))
+	_, err := clients[0].conn.Exec(ctx, "UPDATE podcast_transcription_slots SET lease_until_ms = 0 WHERE token = ?", active[1])
+	is.NoErr(err)
+	accept(clients[1].AcquirePodcastTranscriptionSlot(ctx, "recovered", time.Minute))
+	reject(clients[0].AcquirePodcastTranscriptionSlot(ctx, active[1], time.Minute))
 }

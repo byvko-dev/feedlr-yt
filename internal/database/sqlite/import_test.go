@@ -2,37 +2,33 @@ package sqlite
 
 import (
 	"bytes"
-	"context"
 	"database/sql"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/database/dbtest"
+	"github.com/matryer/is"
 )
 
 // sqliteFixture builds a database the way production did: the SQLite
 // migrations in order, an Atlas revision row, and rows written both by
 // go-sqlite3 (time.Time parameters) and by SQL defaults such as datetime('now').
-func sqliteFixture(t *testing.T, version string) string {
+func sqliteFixture(t *testing.T) (string, time.Time) {
 	t.Helper()
+	is := is.New(t)
 	path := filepath.Join(t.TempDir(), "prod")
 	db, err := sql.Open("sqlite3", "file:"+path+"?_fk=1")
-	if err != nil {
-		t.Fatal(err)
-	}
+	is.NoErr(err)
 	defer db.Close()
-	files, _ := filepath.Glob("migrations/*.sql")
-	sort.Strings(files)
+	files, err := filepath.Glob("migrations/*.sql")
+	is.NoErr(err)
 	for _, f := range files {
 		script, err := os.ReadFile(f)
-		if err != nil {
-			t.Fatal(err)
-		}
+		is.NoErr(err)
 		if _, err := db.Exec(string(script)); err != nil {
 			t.Fatalf("%s: %v", f, err)
 		}
@@ -44,11 +40,11 @@ func sqliteFixture(t *testing.T, version string) string {
 		}
 	}
 	exec(`CREATE TABLE atlas_schema_revisions (version text NOT NULL PRIMARY KEY, description text NOT NULL, error text NULL)`)
-	exec(`INSERT INTO atlas_schema_revisions (version, description) VALUES ('20240807155610', 'init'), (?, 'latest')`, version)
+	exec(`INSERT INTO atlas_schema_revisions (version, description) VALUES ('20240807155610', 'init'), (?, 'latest')`, FinalVersion)
 
 	chicago := time.FixedZone("CDT", -5*60*60)
 	created := time.Date(2026, 3, 4, 5, 6, 7, 891234567, chicago) // nanoseconds and an offset
-	expires := time.Date(2026, 12, 31, 23, 59, 59, 0, time.UTC)
+	expires := time.Now().UTC().Add(24 * time.Hour).Truncate(time.Second)
 	blob := []byte{0x00, 0xff, 0x10, '{', '}'}
 
 	exec(`INSERT INTO users (id, created_at, updated_at, permissions, username) VALUES ('u1', ?, ?, 'admin', 'Ana'), ('u2', ?, ?, '', 'bö')`, created, created, created, created)
@@ -79,21 +75,17 @@ func sqliteFixture(t *testing.T, version string) string {
 	exec(`INSERT INTO podcast_processing_jobs (id, video_id, source_key, model, prompt_version, status, phase, error, transcript_hash, analysis_id, duration_ms, token, lease_until_ms, created_at_ms, updated_at_ms) VALUES ('j1', 'ep1', 'k', 'm', 'p', 'ready', 'ready', '', 'h', 'an1', 1, '', 0, 1, 2)`)
 	exec(`INSERT INTO podcast_transcription_slots (token, lease_until_ms) VALUES ('slot', 5)`)
 	exec(`INSERT INTO podcast_source_validations (video_id, metadata_key, fingerprint, input_json, validated_at) VALUES ('ep1', 'mk', 'fp', ?, ?)`, []byte(`{}`), created)
-	return path
+	return path, expires
 }
 
 func TestImportCopiesEveryTableAndReadsBackThroughTheApplication(t *testing.T) {
-	ctx := context.Background()
-	source := sqliteFixture(t, FinalVersion)
+	is, ctx := is.New(t), t.Context()
 	url := dbtest.URL(t)
+	source, expires := sqliteFixture(t)
 
 	reports, err := Import(ctx, source, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(reports) != len(Tables) {
-		t.Fatalf("reported %d tables, want %d", len(reports), len(Tables))
-	}
+	is.NoErr(err)
+	is.Equal(len(reports), len(Tables))
 	for _, r := range reports {
 		if r.Rows == 0 {
 			t.Errorf("%s copied no rows; the fixture should cover every table", r.Table)
@@ -101,21 +93,17 @@ func TestImportCopiesEveryTableAndReadsBackThroughTheApplication(t *testing.T) {
 	}
 
 	db, err := database.NewPostgresClient(url)
-	if err != nil {
-		t.Fatal(err)
-	}
+	is.NoErr(err)
 	defer db.Close()
 	user, err := db.GetUser(ctx, "u1")
-	if err != nil {
-		t.Fatal(err)
-	}
+	is.NoErr(err)
 	wantCreated := time.Date(2026, 3, 4, 10, 6, 7, 891235000, time.UTC) // UTC, rounded to microseconds
 	if !user.CreatedAt.Equal(wantCreated) || user.Permissions != "admin" {
 		t.Fatalf("user = %+v, want created %v", user, wantCreated)
 	}
 	never, err := db.GetChannel(ctx, "c1")
-	if err != nil || !never.FeedUpdatedAt.IsZero() {
-		t.Fatalf("feed_updated_at default '0' should read as zero time: %v %v", never.FeedUpdatedAt, err)
+	if err != nil || !never.FeedUpdatedAt.IsZero() || never.Title != "Channel ☕" {
+		t.Fatalf("channel with default '0' feed_updated_at: %+v %v", never, err)
 	}
 	video, err := db.GetVideoByID(ctx, "v1")
 	if err != nil || video == nil || video.Duration != 9876543210 || video.Private {
@@ -138,7 +126,7 @@ func TestImportCopiesEveryTableAndReadsBackThroughTheApplication(t *testing.T) {
 		t.Fatalf("binary data = %+v, %v", config, err)
 	}
 	session, err := db.GetSession(ctx, "s1")
-	if err != nil || !bytes.Equal(session.Meta, []byte(`{"type":"user"}`)) || session.ExpiresAt.Year() != 2026 {
+	if err != nil || !bytes.Equal(session.Meta, []byte(`{"type":"user"}`)) || !session.ExpiresAt.Equal(expires) {
 		t.Fatalf("session = %+v, %v", session, err)
 	}
 	if _, err := db.GetSession(ctx, "s2"); !database.IsErrNotFound(err) {
@@ -161,30 +149,43 @@ func TestImportCopiesEveryTableAndReadsBackThroughTheApplication(t *testing.T) {
 }
 
 func TestImportRefusesOtherSchemaVersionsAndBadValuesWithoutWriting(t *testing.T) {
-	ctx := context.Background()
+	is, ctx := is.New(t), t.Context()
 	url := dbtest.URL(t)
-	if _, err := Import(ctx, sqliteFixture(t, "20261010172904"), url); err == nil || !strings.Contains(err.Error(), FinalVersion) {
-		t.Fatalf("old schema version accepted: %v", err)
-	}
-
-	bad := sqliteFixture(t, FinalVersion)
-	raw, err := sql.Open("sqlite3", "file:"+bad)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := raw.Exec(`UPDATE videos SET published_at = 'next tuesday' WHERE id = 'ep1'`); err != nil {
-		t.Fatal(err)
-	}
-	raw.Close()
-	if _, err := Import(ctx, bad, url); err == nil || !strings.Contains(err.Error(), "unparseable timestamp") {
-		t.Fatalf("bad timestamp accepted: %v", err)
-	}
+	source, _ := sqliteFixture(t)
+	raw, err := sql.Open("sqlite3", "file:"+source)
+	is.NoErr(err)
+	defer raw.Close()
 	db, err := database.NewPostgresClient(url)
-	if err != nil {
-		t.Fatal(err)
-	}
+	is.NoErr(err)
 	defer db.Close()
-	if _, err := db.GetUser(ctx, "u1"); !database.IsErrNotFound(err) {
-		t.Fatalf("failed import left rows behind: %v", err)
+	refuse := func(reason string) {
+		t.Helper()
+		if _, err := Import(ctx, source, url); err == nil || !strings.Contains(err.Error(), reason) {
+			t.Fatalf("expected %q, got %v", reason, err)
+		}
+		if _, err := db.GetUser(ctx, "u1"); !database.IsErrNotFound(err) {
+			t.Fatalf("failed import left rows behind: %v", err)
+		}
 	}
+	_, err = raw.Exec(`UPDATE atlas_schema_revisions SET version='20261010172904' WHERE description='latest'`)
+	is.NoErr(err)
+	refuse(FinalVersion)
+	_, err = raw.Exec(`UPDATE atlas_schema_revisions SET version=?, error='failed' WHERE description='latest'`, FinalVersion)
+	is.NoErr(err)
+	refuse("1 failed migrations")
+	_, err = raw.Exec(`UPDATE atlas_schema_revisions SET error=NULL; UPDATE videos SET published_at='next tuesday' WHERE id='ep1'`)
+	is.NoErr(err)
+	refuse("unparseable timestamp")
+
+	// A target-side transformation can preserve row counts but corrupt the copy.
+	_, err = raw.Exec(`UPDATE videos SET published_at=created_at WHERE id='ep1'`)
+	is.NoErr(err)
+	target, err := sql.Open("pgx", url)
+	is.NoErr(err)
+	defer target.Close()
+	_, err = target.ExecContext(ctx, `CREATE FUNCTION corrupt_copy() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN NEW.username = upper(NEW.username); RETURN NEW; END$$;
+		CREATE TRIGGER corrupt_copy BEFORE INSERT ON users FOR EACH ROW EXECUTE FUNCTION corrupt_copy()`)
+	is.NoErr(err)
+	refuse("content checksum mismatch")
 }

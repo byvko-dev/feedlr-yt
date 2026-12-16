@@ -1,7 +1,6 @@
 package database
 
 import (
-	"context"
 	"fmt"
 	"testing"
 	"time"
@@ -9,31 +8,6 @@ import (
 	"github.com/cufee/feedlr-yt/internal/database/models"
 	"github.com/matryer/is"
 )
-
-func TestInsertAndGetChannels(t *testing.T) {
-	is := is.New(t)
-
-	c := newTestClient(t)
-
-	c1 := models.Channel{
-		ID:          "channel-1",
-		Title:       "Channel 1 Title",
-		Description: "Channel 1 Description",
-	}
-	err := c.UpsertChannel(context.Background(), &c1)
-	is.NoErr(err)
-
-	rc1, err := c.GetChannel(context.Background(), "channel-1")
-	is.NoErr(err)
-	is.True(rc1.ID == c1.ID)
-	is.True(rc1.Title == c1.Title)
-	is.True(rc1.Description == c1.Description)
-
-	rc2, err := c.GetChannel(t.Context(), c1.ID, "podcast_show")
-	is.NoErr(err)
-	is.Equal(rc2.ID, c1.ID)
-	is.True(rc2.PodcastShow == nil)
-}
 
 func TestSubscribedChannelsLoadRelationsAndRefreshBySource(t *testing.T) {
 	is := is.New(t)
@@ -43,16 +17,27 @@ func TestSubscribedChannelsLoadRelationsAndRefreshBySource(t *testing.T) {
 	is.NoErr(err)
 	for _, id := range []string{"due", "fresh", "podcast"} {
 		is.NoErr(c.UpsertChannel(ctx, &models.Channel{ID: id}))
-		sub, err := c.NewSubscription(ctx, "viewer", id)
+		_, err := c.NewSubscription(ctx, "viewer", id)
 		is.NoErr(err)
-		is.Equal(sub.VideoFilter, "all")
 	}
 	is.NoErr(c.UpsertPodcastShow(ctx, &models.PodcastShow{ID: "podcast", FeedURL: "https://example.test/feed"}))
 
+	_, err = c.CreateUser(ctx, "other", "other")
+	is.NoErr(err)
+	_, err = c.NewSubscription(ctx, "other", "due")
+	is.NoErr(err)
+	is.NoErr(c.UpdateSubscriptionFilter(ctx, "other", "due", "streams"))
+	other, err := c.FindSubscription(ctx, "other", "due")
+	is.NoErr(err)
+	is.Equal(other.VideoFilter, "streams")
+	is.NoErr(c.DeleteSubscription(ctx, "other", "due"))
+	_, err = c.FindSubscription(ctx, "other", "due")
+	is.True(IsErrNotFound(err))
 	subs, err := c.UserSubscriptions(ctx, "viewer", "channel.podcast_show")
 	is.NoErr(err)
 	is.Equal(len(subs), 3)
 	for _, sub := range subs {
+		is.Equal(sub.VideoFilter, "all")
 		ch := sub.Channel
 		is.Equal(ch.ID, sub.ChannelID)
 		is.Equal(ch.PodcastShow != nil, ch.ID == "podcast")
@@ -80,4 +65,9 @@ func TestSubscribedChannelsLoadRelationsAndRefreshBySource(t *testing.T) {
 	ids, err := c.GetChannelsForUpdate(ctx)
 	is.NoErr(err)
 	is.Equal(ids, []string{"due"})
+	stamp := now.Truncate(time.Microsecond)
+	is.NoErr(c.SetChannelFeedUpdatedAt(ctx, "due", stamp))
+	ch, err := c.GetChannel(ctx, "due", "podcast_show")
+	is.NoErr(err)
+	is.True(ch.FeedUpdatedAt.Equal(stamp) && ch.PodcastShow == nil)
 }

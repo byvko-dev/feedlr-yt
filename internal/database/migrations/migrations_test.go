@@ -78,13 +78,25 @@ func TestFreshSchema(t *testing.T) {
 func TestIncompleteSchemaNotRecorded(t *testing.T) {
 	m := testMigrator(t)
 	ctx := m.DB.Context(t.Context())
-	if _, err := db.Exec(ctx, `ALTER TABLE playback_sessions RENAME TO incomplete`); err != nil {
+	// Retry adoption as an operator restores first the missing table, then the lease column.
+	for _, ddl := range []string{
+		`ALTER TABLE playback_sessions RENAME TO incomplete`,
+		`ALTER TABLE incomplete RENAME TO playback_sessions; ALTER TABLE youtube_tv_sync_accounts RENAME owner_id TO missing_owner`,
+	} {
+		if _, err := db.Unprepared(ctx, ddl); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.Migrate(ctx); err == nil {
+			t.Fatalf("adopted incomplete schema after %s", ddl)
+		}
+		if n, err := db.Table("migrations").Count(ctx); err != nil || n != 1 {
+			t.Fatalf("expected only baseline in migration history, got %d rows: %v", n, err)
+		}
+	}
+	if _, err := db.Exec(ctx, `ALTER TABLE youtube_tv_sync_accounts RENAME missing_owner TO owner_id`); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := m.Migrate(ctx); err == nil || n != 1 {
-		t.Fatalf("expected only baseline to be adopted, recorded %d migrations: %v", n, err)
-	}
-	if n, err := db.Table("migrations").Count(ctx); err != nil || n != 1 {
-		t.Fatalf("expected only baseline in migration history, got %d rows: %v", n, err)
+	if n, err := m.Migrate(ctx); err != nil || n != len(All)-1 {
+		t.Fatalf("resuming adoption: recorded %d migrations: %v", n, err)
 	}
 }

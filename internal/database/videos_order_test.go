@@ -9,157 +9,76 @@ import (
 	"github.com/matryer/is"
 )
 
-func TestGetChannelVideosOrdersByPublishedAtFirst(t *testing.T) {
-	is := is.New(t)
-	client := setupVideoOrderFixture(t)
-
-	videos, err := client.GetChannelVideos(t.Context(), []string{"channel-1"}, "all", 4)
-	is.NoErr(err)
-	is.Equal(len(videos), 4)
-
-	// Expected: published_at DESC, created_at DESC, id DESC.
-	is.Equal(videos[0].ID, "video-c")
-	is.Equal(videos[1].ID, "video-b")
-	is.Equal(videos[2].ID, "video-a")
-	is.Equal(videos[3].ID, "video-z-old-backfill")
-}
-
 func TestGetChannelVideosFiltersBeforeGlobalLimit(t *testing.T) {
-	is := is.New(t)
-	client := setupVideoOrderFixture(t)
-	ctx := t.Context()
-	is.NoErr(client.UpsertChannel(ctx, &models.Channel{ID: "channel-2", Title: "Channel 2"}))
-	stamp := time.Date(2026, 1, 16, 0, 0, 0, 0, time.UTC)
-	is.NoErr(client.UpsertVideos(ctx,
-		&models.Video{ID: "stream", Type: "live_stream", ChannelID: "channel-2", PublishedAt: stamp},
-		&models.Video{ID: "private", Type: "private", ChannelID: "channel-1", PublishedAt: stamp.Add(time.Hour)},
-		&models.Video{ID: "short", Type: "short", ChannelID: "channel-2", PublishedAt: stamp.Add(time.Hour)},
+	is, ctx := is.New(t), t.Context()
+	c := newTestClient(t)
+	channels := []string{"one", "two"}
+	for _, id := range channels {
+		is.NoErr(c.UpsertChannel(ctx, &models.Channel{ID: id, Title: "Channel " + id}))
+	}
+	// Publication wins over backfill time; creation then ID break ties in that order.
+	stamp := time.Unix(1000, 0)
+	later := stamp.Add(time.Hour)
+	is.NoErr(c.UpsertVideos(ctx,
+		&models.Video{ID: "y", ChannelID: "one", Type: "video", PublishedAt: stamp, CreatedAt: stamp},
+		&models.Video{ID: "z", ChannelID: "one", Type: "video", PublishedAt: stamp.Add(-time.Hour), CreatedAt: later},
+		&models.Video{ID: "b", ChannelID: "one", Type: "video", PublishedAt: stamp, CreatedAt: later},
+		&models.Video{ID: "c", ChannelID: "one", Type: "video", PublishedAt: stamp, CreatedAt: later},
+		&models.Video{ID: "stream", ChannelID: "two", Type: "live_stream", PublishedAt: later},
+		&models.Video{ID: "private", ChannelID: "one", Type: "private", PublishedAt: later.Add(time.Hour)},
+		&models.Video{ID: "short", ChannelID: "two", Type: "short", PublishedAt: later.Add(time.Hour)},
 	))
-
-	ids := []string{"channel-1", "channel-2"}
-	videos, err := client.GetChannelVideos(ctx, ids, "all", 2)
+	for _, tc := range []struct {
+		filter string
+		limit  int
+		want   []string
+	}{
+		{"all", 2, []string{"stream", "c"}},
+		{"videos", 4, []string{"c", "b", "y", "z"}},
+		{"streams", 2, []string{"stream"}},
+	} {
+		videos, err := c.GetChannelVideos(ctx, channels, tc.filter, tc.limit)
+		is.NoErr(err)
+		var ids []string
+		for _, v := range videos {
+			is.Equal(v.Channel.Title, "Channel "+v.ChannelID)
+			ids = append(ids, v.ID)
+		}
+		is.Equal(ids, tc.want)
+	}
+	// Failed lookups must not crowd retryable uploads out of the cache window.
+	is.NoErr(c.UpsertVideos(ctx, &models.Video{ID: "failure", ChannelID: "one", Type: "failed", PublishedAt: later.Add(2 * time.Hour)}))
+	ids, err := c.GetCachedVideoIDs(ctx, "one", 2)
 	is.NoErr(err)
-	is.Equal(len(videos), 2)
-	is.Equal(videos[0].ID, "stream")
-	is.Equal(videos[0].Channel.Title, "Channel 2")
-	is.Equal(videos[1].ID, "video-c")
-	is.Equal(videos[1].Channel.Title, "Channel 1")
-
-	videos, err = client.GetChannelVideos(ctx, ids, "videos", 1)
-	is.NoErr(err)
-	is.Equal(len(videos), 1)
-	is.Equal(videos[0].ID, "video-c")
-	videos, err = client.GetChannelVideos(ctx, ids, "streams", 2)
-	is.NoErr(err)
-	is.Equal(len(videos), 1)
-	is.Equal(videos[0].ID, "stream")
-}
-
-func TestGetCachedVideoIDsLeavesFailedVideosForRetry(t *testing.T) {
-	is := is.New(t)
-	client := setupVideoOrderFixture(t)
-	ctx := t.Context()
-	is.NoErr(client.UpsertVideos(ctx, &models.Video{ID: "failure", ChannelID: "channel-1", Type: "failed", PublishedAt: time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)}))
-	ids, err := client.GetCachedVideoIDs(ctx, "channel-1", 2)
-	is.NoErr(err)
-	is.Equal(ids, []string{"video-c", "video-b"})
+	is.Equal(ids, []string{"private", "c"})
 }
 
 func TestVideoAndViewUpsertsKeepOriginalIdentityAndCreationTime(t *testing.T) {
-	is := is.New(t)
-	c := setupVideoOrderFixture(t)
-	ctx := t.Context()
-	original, err := c.GetVideoByID(ctx, "video-a")
-	is.NoErr(err)
-	refresh := &models.Video{ID: original.ID, ChannelID: original.ChannelID, Type: "video", Title: "refreshed", PublishedAt: original.PublishedAt}
+	is, ctx := is.New(t), t.Context()
+	c := newTestClient(t)
+	is.NoErr(c.UpsertChannel(ctx, &models.Channel{ID: "channel"}))
+	created := time.Unix(1000, 0)
+	is.NoErr(c.UpsertVideos(ctx, &models.Video{ID: "video", ChannelID: "channel", Type: "video", CreatedAt: created}))
+	refresh := &models.Video{ID: "video", ChannelID: "channel", Type: "video", Title: "refreshed"}
 	is.NoErr(c.UpsertVideos(ctx, refresh))
-	is.True(refresh.CreatedAt.Equal(original.CreatedAt))
-	video, err := c.GetVideoByID(ctx, original.ID, "channel")
+	is.True(refresh.CreatedAt.Equal(created))
+	video, err := c.GetVideoByID(ctx, "video", "channel")
 	is.NoErr(err)
 	is.Equal(video.Title, "refreshed")
-	is.Equal(video.Channel.ID, original.ChannelID)
-	is.True(video.CreatedAt.Equal(original.CreatedAt))
+	is.Equal(video.Channel.ID, "channel")
+	is.True(video.CreatedAt.Equal(created))
 
 	_, err = c.CreateUser(ctx, "viewer", "viewer")
 	is.NoErr(err)
-	first := &models.View{UserID: "viewer", VideoID: original.ID, Hidden: null.BoolFrom(true)}
+	first := &models.View{UserID: "viewer", VideoID: video.ID, Hidden: null.BoolFrom(true), CreatedAt: created}
 	is.NoErr(c.UpsertView(ctx, first))
-	update := &models.View{UserID: "viewer", VideoID: original.ID, Progress: 42}
+	update := &models.View{UserID: "viewer", VideoID: video.ID, Progress: 42}
 	is.NoErr(c.UpsertView(ctx, update))
 	is.Equal(update.ID, first.ID)
-	is.True(update.CreatedAt.Equal(first.CreatedAt))
-	views, err := c.GetUserViews(ctx, "viewer", original.ID)
+	is.True(update.CreatedAt.Equal(created))
+	views, err := c.GetUserViews(ctx, "viewer", video.ID)
 	is.NoErr(err)
 	is.Equal(len(views), 1)
 	is.Equal(views[0].Progress, update.Progress)
 	is.Equal(views[0].Hidden, null.BoolFrom(false))
-}
-
-func setupVideoOrderFixture(t *testing.T) *postgresClient {
-	t.Helper()
-	is := is.New(t)
-
-	client := newTestClient(t)
-	ctx := t.Context()
-
-	now := time.Date(2026, 2, 8, 12, 0, 0, 0, time.UTC)
-	_, err := client.conn.Exec(ctx,
-		`INSERT INTO channels (id, created_at, updated_at, title, description, thumbnail, feed_updated_at, uploads_playlist_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		"channel-1",
-		now,
-		now,
-		"Channel 1",
-		"desc",
-		"thumb.png",
-		now,
-		"upl-1",
-	)
-	is.NoErr(err)
-
-	type videoRow struct {
-		id          string
-		createdAt   time.Time
-		publishedAt time.Time
-	}
-	rows := []videoRow{
-		{
-			id:          "video-a",
-			createdAt:   time.Date(2026, 1, 15, 8, 0, 0, 0, time.UTC),
-			publishedAt: time.Date(2026, 1, 15, 8, 0, 0, 0, time.UTC),
-		},
-		{
-			id:          "video-z-old-backfill",
-			createdAt:   time.Date(2026, 1, 16, 8, 0, 0, 0, time.UTC),
-			publishedAt: time.Date(2024, 2, 1, 8, 0, 0, 0, time.UTC),
-		},
-		{
-			id:          "video-b",
-			createdAt:   time.Date(2026, 1, 15, 9, 0, 0, 0, time.UTC),
-			publishedAt: time.Date(2026, 1, 15, 8, 0, 0, 0, time.UTC),
-		},
-		{
-			id:          "video-c",
-			createdAt:   time.Date(2026, 1, 15, 9, 0, 0, 0, time.UTC),
-			publishedAt: time.Date(2026, 1, 15, 8, 0, 0, 0, time.UTC),
-		},
-	}
-
-	for _, v := range rows {
-		_, err = client.conn.Exec(ctx,
-			`INSERT INTO videos (id, created_at, updated_at, title, description, duration, published_at, private, type, channel_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			v.id,
-			v.createdAt,
-			now,
-			"title",
-			"desc",
-			100,
-			v.publishedAt,
-			false,
-			"video",
-			"channel-1",
-		)
-		is.NoErr(err)
-	}
-
-	return client
 }

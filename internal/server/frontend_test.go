@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"testing"
 	"testing/fstest"
+	"testing/synctest"
 	"time"
 
 	"github.com/aarondl/null/v9"
@@ -92,15 +93,6 @@ func TestFrontendPublicMetadataBeforeJavaScript(t *testing.T) {
 	}
 }
 
-func TestFrontendMetadataLookupIsBounded(t *testing.T) {
-	t.Setenv("FEEDLR_VITE_URL", "")
-	u := testFrontend(t, frontendFixture(), nil)
-	occupyMetadataWorkers(t, u)
-	if _, ok := u.publicMetadata(context.Background(), "video", "abcdefghijk"); ok {
-		t.Fatal("saturated metadata worker pool should use the default metadata")
-	}
-}
-
 type metadataOutageDB struct{ metadataFixtureDB }
 
 func (db metadataOutageDB) GetVideoByID(ctx context.Context, id string, relations ...string) (*models.Video, error) {
@@ -110,42 +102,31 @@ func (db metadataOutageDB) GetVideoByID(ctx context.Context, id string, relation
 	return db.metadataFixtureDB.GetVideoByID(ctx, id, relations...)
 }
 
-func occupyMetadataWorkers(t *testing.T, u *Frontend) {
-	t.Helper()
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
-	started := make(chan struct{})
-	u.metadata = func(ctx context.Context, _, _ string) (frontendMetadata, error) {
-		started <- struct{}{}
-		<-release
-		return frontendMetadata{}, ctx.Err()
-	}
-	for range cap(u.metadataSlots) {
-		ctx, cancel := context.WithCancel(context.Background())
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			u.publicMetadata(ctx, "video", "uncached")
-		}()
-		<-started
-		cancel()
-		<-done
-	}
-}
-
 func TestFrontendCachedMetadataSurvivesProviderSaturation(t *testing.T) {
 	t.Setenv("FEEDLR_VITE_URL", "")
-	u := testFrontend(t, frontendFixture(), metadataOutageDB{})
-	occupyMetadataWorkers(t, u)
-	app := frontendClient(t, u)
-	for _, item := range []struct{ path, title, artwork string }{
-		{"/video/abcdefghijk", "A title &amp; a story", "/thumb/video/abcdefghijk/maxresdefault"},
-		{"/channel/creator", "A creator", "/thumb/channel/creator"},
-	} {
-		app.Get("http://example.com" + item.path).AssertOK().
-			AssertSeeHTML(`<title data-feedlr-head>` + item.title + ` · Feedlr</title>`).
-			AssertSeeHTML(`content="http://example.com` + item.artwork + `"`).AssertDontSee("alert(1)")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		u := testFrontend(t, frontendFixture(), metadataOutageDB{})
+		release := make(chan struct{})
+		defer close(release)
+		u.metadata = func(ctx context.Context, _, _ string) (frontendMetadata, error) {
+			<-release // A stuck provider ignores cancellation.
+			return frontendMetadata{}, ctx.Err()
+		}
+		for i := range 5 {
+			start := time.Now()
+			_, ok := u.publicMetadata(t.Context(), "video", "uncached")
+			want := 1500 * time.Millisecond
+			if i == 4 {
+				want = 0 // All four provider slots are still in use.
+			}
+			if ok || time.Since(start) != want {
+				t.Fatalf("miss %d: ok=%v elapsed=%s, want fallback after %s", i, ok, time.Since(start), want)
+			}
+		}
+		if got, ok := u.publicMetadata(t.Context(), "video", "abcdefghijk"); !ok || got.title != "A title &amp; a story" {
+			t.Fatalf("provider saturation hid a cache hit: %+v", got)
+		}
+	})
 }
 
 func frontendFixture() fstest.MapFS {

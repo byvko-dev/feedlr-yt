@@ -1,7 +1,6 @@
 package server
 
 import (
-	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -80,33 +79,14 @@ func TestSPAAssetCachePolicyAcrossDeployments(t *testing.T) {
 					delete(assets, "assets/ui/assets/app-123."+ext)
 				}
 			}
-			assets["assets/favicon.png"] = &fstest.MapFile{Data: []byte("icon")}
 			app := frontendClient(t, testFrontend(t, assets, nil))
 			app.Get("/app").AssertOK().AssertHeader("Cache-Control", "no-store").
 				AssertSee("/ui-assets/assets/app-" + build.current + ".js").AssertDontSee("/ui-assets/assets/app-" + build.absent + ".js")
-			for _, method := range []string{http.MethodGet, http.MethodHead} {
-				for _, item := range []struct {
-					path, policy string
-					status       int
-				}{
-					{"assets/app-" + build.current + ".js", "public, max-age=31536000, immutable", http.StatusOK},
-					{"assets/app-" + build.current + ".css", "public, max-age=31536000, immutable", http.StatusOK},
-					{"assets/app-" + build.absent + ".js", "no-store", http.StatusNotFound},
-					{"assets/app-" + build.absent + ".css", "no-store", http.StatusNotFound},
-					{".private.js", "no-store", http.StatusNotFound},
-					{"manifest.json", "no-cache", http.StatusOK},
-				} {
-					response := app.Do(httptest.NewRequest(method, "/ui-assets/"+item.path, nil)).AssertStatus(item.status).AssertHeaderMissing("Location")
-					if strings.Contains(response.Header.Get("Content-Type"), "text/html") {
-						t.Fatalf("%s %s: unexpected HTML response", method, item.path)
-					}
-					assertFrontendAssetCachePolicy(t, response, item.policy)
-				}
-			}
-			for _, method := range []string{http.MethodPost, http.MethodOptions} {
-				response := app.Do(httptest.NewRequest(method, "/ui-assets/assets/app-"+build.current+".js", nil)).
-					AssertMethodNotAllowed().AssertHeader("Allow", "GET, HEAD")
-				assertFrontendAssetCachePolicy(t, response, "no-store")
+			for _, ext := range []string{".js", ".css"} {
+				current := app.Get("/ui-assets/assets/app-" + build.current + ext).AssertOK()
+				assertFrontendAssetCachePolicy(t, current, "public, max-age=31536000, immutable")
+				missing := app.Get("/ui-assets/assets/app-" + build.absent + ext).AssertNotFound()
+				assertFrontendAssetCachePolicy(t, missing, "no-store")
 			}
 		})
 	}

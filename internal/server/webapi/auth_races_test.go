@@ -8,62 +8,26 @@ import (
 
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/database/models"
-	"github.com/cufee/feedlr-yt/internal/sessions"
 	"github.com/go-webauthn/webauthn/webauthn"
 )
 
-type authCommitStorage interface {
-	database.Client
-	ConsumeSessionChallenge(context.Context, string, map[string]string) (bool, error)
-	AuthenticateSession(context.Context, database.AuthenticationProof) (*models.Session, error)
-	CreateUserWithPasskeySession(context.Context, string, string, []byte, string, string) (*models.Session, error)
-	AddUserPasskeyForClaim(context.Context, string, []byte, string, string) error
-	GetSessionReadOnly(context.Context, string) (*models.Session, error)
-	DeleteUserPasskeyKeepingOne(context.Context, string, string) error
-}
 type pausedAuthCommit struct {
-	authCommitStorage
-	beforeLogin, beforeRegister, beforeAdd func()
-	login, register, add                   sync.Once
+	database.Client
+	beforeCommit func()
+	once         sync.Once
 }
 
 func (d *pausedAuthCommit) AuthenticateSession(ctx context.Context, p database.AuthenticationProof) (*models.Session, error) {
-	d.login.Do(func() {
-		if d.beforeLogin != nil {
-			d.beforeLogin()
-		}
-	})
-	return d.authCommitStorage.AuthenticateSession(ctx, p)
+	d.once.Do(d.beforeCommit)
+	return d.Client.AuthenticateSession(ctx, p)
 }
 func (d *pausedAuthCommit) CreateUserWithPasskeySession(ctx context.Context, id, name string, data []byte, source, claim string) (*models.Session, error) {
-	d.register.Do(func() {
-		if d.beforeRegister != nil {
-			d.beforeRegister()
-		}
-	})
-	return d.authCommitStorage.CreateUserWithPasskeySession(ctx, id, name, data, source, claim)
+	d.once.Do(d.beforeCommit)
+	return d.Client.CreateUserWithPasskeySession(ctx, id, name, data, source, claim)
 }
 func (d *pausedAuthCommit) AddUserPasskeyForClaim(ctx context.Context, user string, data []byte, source, claim string) error {
-	d.add.Do(func() {
-		if d.beforeAdd != nil {
-			d.beforeAdd()
-		}
-	})
-	return d.authCommitStorage.AddUserPasskeyForClaim(ctx, user, data, source, claim)
-}
-func pauseAuthentication(t *testing.T, f *fixture) *pausedAuthCommit {
-	t.Helper()
-	db := &pausedAuthCommit{authCommitStorage: f.db.(authCommitStorage)}
-	sc, err := sessions.New(db, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wa, err := webauthn.New(&webauthn.Config{RPDisplayName: "Feedlr", RPID: "example.com", RPOrigins: []string{"http://example.com"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.app = testApp(t, db, sc, wa)
-	return db
+	d.once.Do(d.beforeCommit)
+	return d.Client.AddUserPasskeyForClaim(ctx, user, data, source, claim)
 }
 
 func TestAuthenticationCommitRejectsNewerConsumedCeremonyAndDeletedCredential(t *testing.T) {
@@ -74,8 +38,7 @@ func TestAuthenticationCommitRejectsNewerConsumedCeremonyAndDeletedCredential(t 
 			saveAssertionKey(t, f, key, true)
 			saveAssertionKey(t, f, makeAssertionKey(t, "spare", false, 0), true)
 			challenge, cookie, _ := beginAssertion(t, f, `{}`, "")
-			db := pauseAuthentication(t, f)
-			db.beforeLogin = func() {
+			beforeLogin := func() {
 				switch scenario {
 				case "newer consumed challenge":
 					newer, next, _ := beginAssertion(t, f, `{}`, cookie)
@@ -98,7 +61,7 @@ func TestAuthenticationCommitRejectsNewerConsumedCeremonyAndDeletedCredential(t 
 							t.Fatal(err)
 						}
 						if string(credential.ID) == "modern" {
-							if err := db.DeleteUserPasskeyKeepingOne(context.Background(), "viewer", stored.ID); err != nil {
+							if err := f.db.DeleteUserPasskeyKeepingOne(context.Background(), "viewer", stored.ID); err != nil {
 								t.Fatal(err)
 							}
 						}
@@ -110,6 +73,7 @@ func TestAuthenticationCommitRejectsNewerConsumedCeremonyAndDeletedCredential(t 
 					}
 				}
 			}
+			f.api.db = &pausedAuthCommit{Client: f.db, beforeCommit: beforeLogin}
 			body := key.assertion(t, assertionInput{id: key.id, handle: []byte("viewer"), challenge: challenge, origin: "http://example.com", rp: "example.com", flags: 5, count: 1})
 			response, value := f.request(t, "POST", "/auth/login/finish", body, cookie, "")
 			if response.StatusCode != 401 {
@@ -133,11 +97,11 @@ func TestSupersededEnrollmentDoesNotCreateAccountOrAdditionalKey(t *testing.T) {
 			if response.StatusCode != 200 {
 				t.Fatalf("begin: %d %#v", response.StatusCode, value)
 			}
+			f.check(t, value, "WebAuthnCreationOptions")
 			if !additional {
 				cookie = sessionID(t, response)
 			}
 			challenge := value.(map[string]any)["publicKey"].(map[string]any)["challenge"].(string)
-			db := pauseAuthentication(t, f)
 			newerConsumed := func() {
 				response, value := f.request(t, "POST", path+"/begin", body, cookie, "")
 				if response.StatusCode != 200 {
@@ -149,11 +113,7 @@ func TestSupersededEnrollmentDoesNotCreateAccountOrAdditionalKey(t *testing.T) {
 					t.Fatalf("newer unverified creation: %d %#v", response.StatusCode, value)
 				}
 			}
-			if additional {
-				db.beforeAdd = newerConsumed
-			} else {
-				db.beforeRegister = newerConsumed
-			}
+			f.api.db = &pausedAuthCommit{Client: f.db, beforeCommit: newerConsumed}
 			response, value = f.request(t, "POST", path+"/finish", key.registration(t, challenge, "http://example.com", "example.com", 69, true), cookie, "")
 			if response.StatusCode != 401 {
 				t.Fatalf("superseded enrollment succeeded: %d %#v", response.StatusCode, value)

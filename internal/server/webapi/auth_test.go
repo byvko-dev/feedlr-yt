@@ -1,18 +1,12 @@
 package webapi
 
 import (
-	"context"
-	"encoding/base64"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strings"
+	"net/url"
 	"testing"
 
-	"github.com/cufee/feedlr-yt/internal/database/models"
 	"github.com/cufee/feedlr-yt/internal/logic"
-	"github.com/cufee/feedlr-yt/internal/sessions"
-	"github.com/go-webauthn/webauthn/webauthn"
 	"github.com/segmentio/ksuid"
 )
 
@@ -33,127 +27,65 @@ func sessionID(t *testing.T, res *http.Response) string {
 	return ""
 }
 
-func TestNativePasskeyBeginsAndErrorsAreJSON(t *testing.T) {
+func TestPasskeyRequestErrors(t *testing.T) {
 	f := newFixture(t)
-	for _, test := range []struct {
+	for _, tc := range []struct {
 		path, body, cookie string
 		status             int
+		code               string
 	}{
-		{"/auth/register/begin", `{`, "", 400},
-		{"/auth/register/begin", `{"username":"tiny"}`, "", 422},
-		{"/auth/register/begin", `{"username":"viewer"}`, "", 409},
-		{"/auth/login/begin", `{"username":"missing"}`, "", 401},
-		{"/auth/login/begin", `{"username":"viewer"}`, f.session, 409},
-		{"/auth/login/finish", `{}`, "", 400},
-		{"/auth/register/finish", `{}`, "", 400},
-		{"/passkeys/add/begin", "", "", 401},
-		{"/passkeys/add/finish", `{}`, f.session, 400},
+		{"/auth/register/begin", `{`, "", 400, "invalid_json"},
+		{"/auth/register/begin", `{"username":"tiny"}`, "", 422, "validation"},
+		{"/auth/register/begin", `{"username":"<b>viewer</b>"}`, "", 422, "validation"},
+		{"/auth/register/begin", `{"username":"viewer"}`, "", 409, "username_taken"},
+		{"/auth/login/begin", `{"username":"view\ner"}`, "", 422, "validation"},
+		{"/auth/login/begin", `{"username":"missing"}`, "", 401, "invalid_credentials"},
+		{"/auth/login/begin", `{"username":"viewer"}`, f.session, 409, "already_authenticated"},
+		{"/auth/login/finish", `{}`, "", 400, "invalid_credential"},
+		{"/auth/register/finish", `{}`, "", 400, "invalid_credential"},
+		{"/passkeys/add/begin", "", "", 401, "unauthenticated"},
+		{"/passkeys/add/finish", `{}`, "", 401, "unauthenticated"},
+		{"/passkeys/add/finish", `{}`, f.session, 400, "invalid_credential"},
 	} {
-		res, v := f.request(t, "POST", test.path, test.body, test.cookie, "")
-		if res.StatusCode != test.status {
-			t.Fatalf("%s %d want%d %#v", test.path, res.StatusCode, test.status, v)
+		res, v := f.request(t, "POST", tc.path, tc.body, tc.cookie, "")
+		if res.StatusCode != tc.status || v.(map[string]any)["error"].(map[string]any)["code"] != tc.code {
+			t.Errorf("%s %s: got %d %#v, want %d %s", tc.path, tc.body, res.StatusCode, v, tc.status, tc.code)
 		}
-		f.check(t, v, "Error")
 	}
-	res, v := f.request(t, "POST", "/auth/register/begin", `{"username":"newviewer"}`, "", "")
-	if res.StatusCode != 200 {
-		t.Fatalf("register begin %d %#v", res.StatusCode, v)
-	}
-	f.check(t, v, "WebAuthnCreationOptions")
-	pending := sessionID(t, res)
-	sc, err := sessions.New(f.db, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s, err := sc.Get(context.Background(), pending)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if s.Meta["type"] != "webauthn-register" || s.Meta["username"] != "newviewer" || s.Meta["data"] == "" {
-		t.Fatal("registration challenge was not bound to its user and ceremony")
-	}
-	if _, authenticated := s.UserID(); authenticated {
-		t.Fatal("begin authenticated an unverified account")
-	}
-	res, v = f.request(t, "POST", "/passkeys/add/begin", "", f.session, "")
-	if res.StatusCode != 200 {
-		t.Fatalf("add begin %d %#v", res.StatusCode, v)
-	}
-	f.check(t, v, "WebAuthnCreationOptions")
-	res, v = f.request(t, "POST", "/logout", "", pending, "")
-	if res.StatusCode != 204 {
-		t.Fatalf("pending logout %d %#v", res.StatusCode, v)
-	}
-	if _, err = sc.GetReadOnly(context.Background(), pending); err == nil {
-		t.Fatal("logout did not revoke a pending ceremony session")
-	}
-}
-
-func TestPasskeysUnavailableReturnsJSONWithoutPanicking(t *testing.T) {
-	f := newFixture(t)
-	sc, err := sessions.New(f.db, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.app = testApp(t, f.db, sc, nil)
+	f.api.wa = nil
 	for _, path := range []string{"/auth/login/begin", "/auth/login/finish", "/auth/register/begin", "/auth/register/finish", "/passkeys/add/begin", "/passkeys/add/finish"} {
 		res, v := f.request(t, "POST", path, `{}`, f.session, "")
-		if res.StatusCode != 503 {
-			t.Fatalf("%s unavailable %d %#v", path, res.StatusCode, v)
+		if res.StatusCode != 503 || v.(map[string]any)["error"].(map[string]any)["code"] != "passkeys_unavailable" {
+			t.Errorf("%s unavailable: %d %#v", path, res.StatusCode, v)
 		}
-		f.check(t, v, "Error")
 	}
 }
 
-func TestLoginChallengeIsOneUseAndPurposeBound(t *testing.T) {
+func TestRegistrationChallengeIsPurposeBoundAndRevokedOnLogout(t *testing.T) {
 	f := newFixture(t)
-	ctx := context.Background()
-	encoded, err := json.Marshal(webauthn.Credential{ID: []byte{1, 2, 3}, PublicKey: []byte("fixture")})
-	if err != nil {
-		t.Fatal(err)
+	key := makeAssertionKey(t, "modern", false, 0)
+	saveAssertionKey(t, f, key, true)
+	res, v := f.request(t, "POST", "/auth/register/begin", `{"username":"newviewer"}`, "", "")
+	f.check(t, v, "WebAuthnCreationOptions")
+	pending := sessionID(t, res)
+	challenge := v.(map[string]any)["publicKey"].(map[string]any)["challenge"].(string)
+	login := key.assertion(t, assertionInput{id: key.id, handle: []byte("viewer"), challenge: challenge, origin: "http://example.com", rp: "example.com", flags: 5, count: 1})
+	res, v = f.request(t, "POST", "/auth/login/finish", login, pending, "")
+	if res.StatusCode != 401 || v.(map[string]any)["error"].(map[string]any)["code"] != "challenge_expired" {
+		t.Fatalf("used registration challenge for login: %d %#v", res.StatusCode, v)
 	}
-	if err = f.db.SaveUserPasskey(ctx, &models.Passkey{UserID: "viewer", Data: encoded}); err != nil {
-		t.Fatal(err)
-	}
-	res, v := f.request(t, "POST", "/auth/login/begin", `{"username":"viewer"}`, "", "")
-	if res.StatusCode != 200 {
-		t.Fatalf("login begin %d %#v", res.StatusCode, v)
-	}
-	f.check(t, v, "WebAuthnRequestOptions")
-	loginSession := sessionID(t, res)
-	clientData := base64.RawURLEncoding.EncodeToString([]byte(`{"type":"webauthn.get","challenge":"dGVzdA","origin":"http://example.com"}`))
-	authenticatorData := base64.RawURLEncoding.EncodeToString(make([]byte, 37))
-	credential := `{"id":"AQID","rawId":"AQID","type":"public-key","response":{"clientDataJSON":"` + clientData + `","authenticatorData":"` + authenticatorData + `","signature":"AQID"}}`
-	res, v = f.request(t, "POST", "/auth/register/begin", `{"username":"newviewer"}`, "", "")
-	if res.StatusCode != 200 {
-		t.Fatalf("register begin %d %#v", res.StatusCode, v)
-	}
-	wrongPurpose := sessionID(t, res)
-	res, v = f.request(t, "POST", "/auth/login/finish", credential, wrongPurpose, "")
+	res, v = f.request(t, "GET", "/settings", "", pending, "")
 	if res.StatusCode != 401 {
-		t.Fatalf("wrong ceremony accepted %d %#v", res.StatusCode, v)
+		t.Fatalf("pending account accessed settings: %d %#v", res.StatusCode, v)
 	}
-	f.check(t, v, "Error")
-	for range 2 {
-		res, v = f.request(t, "POST", "/auth/login/finish", credential, loginSession, "")
-		if res.StatusCode != 401 {
-			t.Fatalf("invalid credential/challenge replay %d %#v", res.StatusCode, v)
-		}
-		f.check(t, v, "Error")
+	res, v = f.request(t, "POST", "/logout", "", pending, "")
+	if res.StatusCode != 204 {
+		t.Fatalf("pending logout: %d %#v", res.StatusCode, v)
 	}
-	sc, err := sessions.New(f.db, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s, err := sc.Get(ctx, loginSession)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if s.Meta["type"] != "webauthn-claimed" || s.Meta["data"] != "" {
-		t.Fatal("the failed verification retained a reusable challenge")
-	}
-	if _, ok := s.UserID(); ok {
-		t.Fatal("a failed passkey response authenticated a user")
+	registration := makeAssertionKey(t, "new", false, 0).registration(t, challenge, "http://example.com", "example.com", 69, true)
+	res, v = f.request(t, "POST", "/auth/register/finish", registration, pending, "")
+	if res.StatusCode != 401 || v.(map[string]any)["error"].(map[string]any)["code"] != "challenge_expired" {
+		t.Fatalf("logged-out registration: %d %#v", res.StatusCode, v)
 	}
 }
 
@@ -167,11 +99,7 @@ func TestOAuthBeginAndCallbackBindingUseNativeJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sc, err := sessions.New(f.db, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.app = apiApp(t, &API{db: f.db, sessions: sc, sync: service})
+	f.api.sync = service
 	res, v := f.request(t, "POST", "/settings/youtube/connect", "", f.session, "")
 	if res.StatusCode != 200 {
 		t.Fatalf("OAuth begin %d %#v", res.StatusCode, v)
@@ -179,40 +107,44 @@ func TestOAuthBeginAndCallbackBindingUseNativeJSON(t *testing.T) {
 	f.check(t, v, "RedirectURL")
 	var state string
 	for _, cookie := range res.Cookies() {
-		if cookie.Name == "youtube_sync_state" {
+		if cookie.Name == "youtube_sync_state" && cookie.HttpOnly {
 			state = cookie.Value
-			if !cookie.HttpOnly {
-				t.Fatal("OAuth state cookie is not HTTP-only")
-			}
 		}
 	}
-	if state == "" || !strings.Contains(v.(map[string]any)["redirectUrl"].(string), "accounts.google.com") {
-		t.Fatal("OAuth begin did not provide provider navigation")
+	redirect, err := url.Parse(v.(map[string]any)["redirectUrl"].(string))
+	if err != nil || redirect.Scheme != "https" || redirect.Host != "accounts.google.com" || state == "" || redirect.Query().Get("state") != state+":viewer" {
+		t.Fatalf("provider URL does not bind the HTTP-only cookie to the viewer: %v (%v)", redirect, err)
 	}
 	for _, path := range []string{"/auth/youtube/callback", "/api/settings/youtube-sync/connect/callback"} {
-		for _, test := range []struct {
-			state, cookie string
-			want          int
-		}{{"wrong", f.session, 400}, {state + ":viewer", f.session, 400}, {state + ":viewer", f.otherSession, 400}, {state + ":viewer", "", 401}} {
-			req := httptest.NewRequest("GET", "http://example.com"+path+"?state="+test.state, nil)
-			req.AddCookie(&http.Cookie{Name: "youtube_sync_state", Value: state})
-			if test.cookie != "" {
-				req.AddCookie(&http.Cookie{Name: "session_id", Value: test.cookie})
+		for _, tc := range []struct {
+			query, cookie, session string
+			status                 int
+			code                   string
+		}{
+			{"wrong", state, f.session, 400, "invalid_oauth_state"},
+			{state + ":viewer", "", f.session, 400, "invalid_oauth_state"},
+			{state + ":viewer", state, f.otherSession, 400, "invalid_oauth_state"},
+			{state + ":viewer", state, "", 401, "unauthenticated"},
+			{state + ":viewer", state, f.session, 400, "oauth_code_missing"},
+			{state + ":viewer&error=access_denied", state, f.session, 400, "oauth_cancelled"},
+		} {
+			req := httptest.NewRequest("GET", "http://example.com"+path+"?state="+tc.query, nil)
+			if tc.cookie != "" {
+				req.AddCookie(&http.Cookie{Name: "youtube_sync_state", Value: tc.cookie})
 			}
-			response, err := serve(f.app, req)
-			if err != nil {
-				t.Fatal(err)
+			if tc.session != "" {
+				req.AddCookie(&http.Cookie{Name: "session_id", Value: tc.session})
 			}
-			var value any
-			err = json.NewDecoder(response.Body).Decode(&value)
-			response.Body.Close()
-			if err != nil {
-				t.Fatal(err)
+			res, v := f.serve(t, req)
+			if res.StatusCode != tc.status || v.(map[string]any)["error"].(map[string]any)["code"] != tc.code {
+				t.Errorf("%s: got %d %#v, want %d %s", path, res.StatusCode, v, tc.status, tc.code)
 			}
-			if response.StatusCode != test.want || response.Header.Get("Location") != "" {
-				t.Fatalf("callback binding %s: %d %#v", path, response.StatusCode, value)
+			if tc.session != "" {
+				cookies := res.Cookies()
+				if len(cookies) != 1 || cookies[0].Name != "youtube_sync_state" || cookies[0].MaxAge >= 0 {
+					t.Errorf("%s %s: callback did not expire state: %v", path, tc.code, cookies)
+				}
 			}
-			f.check(t, value, "Error")
 		}
 	}
 }

@@ -1,340 +1,156 @@
 package database
 
 import (
-	"bytes"
-	"context"
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/matryer/is"
 )
 
 func linkedPodcastAggregate(t *testing.T, c *postgresClient) (PodcastProcessingJob, PodcastSegmentAnalysis) {
 	t.Helper()
-	ctx := context.Background()
-	if _, err := c.EnqueuePodcastProcessingJob(ctx, "episode-0", "source", "model", "prompt"); err != nil {
-		t.Fatal(err)
-	}
-	job, claimed, err := c.ClaimPodcastProcessingJob(ctx, "original-owner", time.Minute)
-	if !claimed || err != nil {
-		t.Fatalf("claim aggregate job: %v, %v", claimed, err)
-	}
-	analysis, _, err := c.AcquirePodcastSegmentAnalysis(ctx, job.VideoID, "aggregate-hash", "https://example.com/audio.mp3", job.Model, job.PromptVersion)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := c.UpdatePodcastProcessingJob(ctx, job.ID, job.Token, "scanning", analysis.TranscriptHash, analysis.ID, 1200000); !ok || err != nil {
-		t.Fatalf("link aggregate job: %v, %v", ok, err)
-	}
-	job.TranscriptHash, job.AnalysisID = analysis.TranscriptHash, analysis.ID
+	is, ctx := is.New(t), t.Context()
+	_, err := c.EnqueuePodcastProcessingJob(ctx, "episode-0", "source", "model", "prompt")
+	is.NoErr(err)
+	job := claimPodcastJob(t, c, "original-owner")
+	analysis, acquired, err := c.AcquirePodcastSegmentAnalysis(ctx, job.VideoID, "aggregate-hash", "url", job.Model, job.PromptVersion)
+	is.NoErr(err)
+	is.True(acquired)
+	wantResult(t, true)(c.UpdatePodcastProcessingJob(ctx, job.ID, job.Token, "scanning", analysis.TranscriptHash, analysis.ID, 1200000))
 	return job, analysis
 }
 
-func assertPodcastAggregateSegments(t *testing.T, c *postgresClient, analysis PodcastSegmentAnalysis, want []PodcastSegment) PodcastSegmentAnalysis {
+func checkAnalysis(t *testing.T, c *postgresClient, a PodcastSegmentAnalysis, status string, segments []PodcastSegment, inputs string) {
 	t.Helper()
-	stored, err := c.GetPodcastSegmentAnalysis(context.Background(), analysis.VideoID, analysis.TranscriptHash, analysis.Model, analysis.PromptVersion)
-	if err != nil || !slices.Equal(stored.Segments, want) {
-		t.Fatalf("aggregate segments = %+v, want %+v; error = %v", stored.Segments, want, err)
+	stored, err := c.GetPodcastSegmentAnalysis(t.Context(), a.VideoID, a.TranscriptHash, a.Model, a.PromptVersion)
+	if err != nil || stored.Status != status || stored.CompletedAt.Valid != (status == PodcastSegmentReady) || !slices.Equal(stored.Segments, segments) {
+		t.Fatalf("analysis = %+v, want %s with %+v: %v", stored, status, segments, err)
 	}
-	return stored
+	got, err := c.GetPodcastSegmentAnalysisInputs(t.Context(), a.ID)
+	if err != nil || string(got) != inputs {
+		t.Fatalf("inputs = %s, want %s: %v", got, inputs, err)
+	}
 }
 
 func TestPodcastProgressPublicationFencesOwnershipAndPreservesRetrySegments(t *testing.T) {
+	is, ctx := is.New(t), t.Context()
 	clients := podcastProcessingFixture(t, 2)
-	ctx := context.Background()
-	job, aggregate := linkedPodcastAggregate(t, clients[0])
-	first := []PodcastSegment{{Category: "sponsor", StartMS: 1000, EndMS: 5000, StartCue: 0, EndCue: 1, Reason: "First core"}}
-	canonical := append(slices.Clone(first), PodcastSegment{Category: "sponsor", StartMS: 601000, EndMS: 605000, StartCue: 20, EndCue: 21, Reason: "Second core"})
-	if ok, err := clients[0].PublishPodcastSegmentAnalysis(ctx, job.ID, job.Token, aggregate.ID, first); !ok || err != nil {
-		t.Fatalf("publish initial confirmed segments: %v, %v", ok, err)
+	c, peer := clients[0], clients[1]
+	accept, reject := wantResult(t, true), wantResult(t, false)
+	job, aggregate := linkedPodcastAggregate(t, c)
+	segments := []PodcastSegment{
+		{Category: "sponsor", StartMS: 1000, EndMS: 5000, EndCue: 1, Reason: "First core"},
+		{Category: "sponsor", StartMS: 601000, EndMS: 605000, StartCue: 20, EndCue: 21, Reason: "Second core"},
 	}
-	stored := assertPodcastAggregateSegments(t, clients[1], aggregate, first)
-	if stored.Status != PodcastSegmentRunning || stored.CompletedAt.Valid {
-		t.Fatalf("partial publication prematurely completed analysis: %+v", stored)
+	const first, both = `{"confirmed_chunks":[0]}`, `{"confirmed_chunks":[0,1]}`
+	accept(c.SetPodcastProcessingAnalysisInputs(ctx, job.ID, job.Token, aggregate.ID, []byte(first)))
+	accept(c.PublishPodcastSegmentAnalysis(ctx, job.ID, job.Token, aggregate.ID, segments[:1]))
+	checkAnalysis(t, peer, aggregate, PodcastSegmentRunning, segments[:1], first)
+
+	// All three writes must respect the token, job link, episode and expiry.
+	refuseWrites := func(token, id string) {
+		t.Helper()
+		reject(peer.SetPodcastProcessingAnalysisInputs(ctx, job.ID, token, id, []byte(`{"wrong":true}`)))
+		reject(peer.PublishPodcastSegmentAnalysis(ctx, job.ID, token, id, segments[1:]))
+		reject(peer.CompletePodcastProcessingAnalysis(ctx, job.ID, token, id, segments[1:]))
 	}
-	if ok, err := clients[1].PublishPodcastSegmentAnalysis(ctx, job.ID, "wrong-owner", aggregate.ID, nil); ok || err != nil {
-		t.Fatalf("wrong owner erased confirmed segments: %v, %v", ok, err)
-	}
-	unlinked, _, err := clients[0].AcquirePodcastSegmentAnalysis(ctx, job.VideoID, "unlinked-hash", "url", job.Model, job.PromptVersion)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := clients[1].PublishPodcastSegmentAnalysis(ctx, job.ID, job.Token, unlinked.ID, canonical); ok || err != nil {
-		t.Fatalf("owner published into an unlinked analysis: %v, %v", ok, err)
-	}
-	other, _, err := clients[0].AcquirePodcastSegmentAnalysis(ctx, "episode-1", "other-hash", "url", job.Model, job.PromptVersion)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := clients[0].UpdatePodcastProcessingJob(ctx, job.ID, job.Token, "scanning", job.TranscriptHash, other.ID, 1200000); !ok || err != nil {
-		t.Fatalf("set test link: %v, %v", ok, err)
-	}
-	if ok, err := clients[1].PublishPodcastSegmentAnalysis(ctx, job.ID, job.Token, other.ID, canonical); ok || err != nil {
-		t.Fatalf("owner published into another episode: %v, %v", ok, err)
-	}
-	assertPodcastAggregateSegments(t, clients[1], other, nil)
-	if ok, err := clients[0].UpdatePodcastProcessingJob(ctx, job.ID, job.Token, "scanning", job.TranscriptHash, aggregate.ID, 1200000); !ok || err != nil {
-		t.Fatalf("restore aggregate link: %v, %v", ok, err)
-	}
-	if _, err := clients[0].conn.Exec(ctx, `UPDATE podcast_processing_jobs SET lease_until_ms = 0 WHERE id = ?`, job.ID); err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := clients[1].PublishPodcastSegmentAnalysis(ctx, job.ID, job.Token, aggregate.ID, canonical); ok || err != nil {
-		t.Fatalf("expired owner published: %v, %v", ok, err)
-	}
-	if ok, err := clients[1].CompletePodcastProcessingAnalysis(ctx, job.ID, job.Token, aggregate.ID, canonical); ok || err != nil {
-		t.Fatalf("expired owner completed aggregate: %v, %v", ok, err)
-	}
-	assertPodcastAggregateSegments(t, clients[1], aggregate, first)
-	recovered, claimed, err := clients[1].ClaimPodcastProcessingJob(ctx, "replacement-owner", time.Minute)
-	if !claimed || err != nil || recovered.ID != job.ID {
-		t.Fatalf("recover owner: %+v, %v, %v", recovered, claimed, err)
-	}
-	if ok, err := clients[0].PublishPodcastSegmentAnalysis(ctx, job.ID, job.Token, aggregate.ID, nil); ok || err != nil {
-		t.Fatalf("stale owner published after recovery: %v, %v", ok, err)
-	}
-	if ok, err := clients[0].CompletePodcastProcessingAnalysis(ctx, job.ID, job.Token, aggregate.ID, nil); ok || err != nil {
-		t.Fatalf("stale owner completed replacement aggregate: %v, %v", ok, err)
-	}
-	if ok, err := clients[1].PublishPodcastSegmentAnalysis(ctx, recovered.ID, recovered.Token, aggregate.ID, canonical); !ok || err != nil {
-		t.Fatalf("replacement owner could not publish canonical accumulation: %v, %v", ok, err)
-	}
-	assertPodcastAggregateSegments(t, clients[0], aggregate, canonical)
-	if ok, err := clients[1].FinishPodcastProcessingJob(ctx, recovered.ID, recovered.Token, PodcastSegmentFailed, "later_chunk_failed"); !ok || err != nil {
-		t.Fatalf("record later chunk failure: %v, %v", ok, err)
-	}
-	assertPodcastAggregateSegments(t, clients[0], aggregate, canonical)
-	if _, err := clients[0].EnqueuePodcastProcessingJob(ctx, job.VideoID, job.SourceKey, job.Model, job.PromptVersion); err != nil {
-		t.Fatal(err)
-	}
-	assertPodcastAggregateSegments(t, clients[1], aggregate, canonical)
-	retry, claimed, err := clients[0].ClaimPodcastProcessingJob(ctx, "retry-owner", time.Minute)
-	if !claimed || err != nil {
-		t.Fatalf("claim explicit retry: %v, %v", claimed, err)
-	}
-	if ok, err := clients[0].UpdatePodcastProcessingJob(ctx, retry.ID, retry.Token, "scanning", aggregate.TranscriptHash, aggregate.ID, 1200000); !ok || err != nil {
-		t.Fatalf("relink retry aggregate: %v, %v", ok, err)
-	}
-	if ok, err := clients[0].PublishPodcastSegmentAnalysis(ctx, retry.ID, retry.Token, aggregate.ID, canonical); !ok || err != nil {
-		t.Fatalf("republish retry without duplicating spans: %v, %v", ok, err)
-	}
-	if ok, err := clients[0].CompletePodcastProcessingAnalysis(ctx, retry.ID, retry.Token, aggregate.ID, canonical); !ok || err != nil {
-		t.Fatalf("complete aggregate with live owner: %v, %v", ok, err)
-	}
-	stored = assertPodcastAggregateSegments(t, clients[1], aggregate, canonical)
-	if stored.Status != PodcastSegmentReady || !stored.CompletedAt.Valid {
-		t.Fatalf("final completion did not remain compatible: %+v", stored)
-	}
+	refuseWrites("wrong-owner", aggregate.ID)
+	unlinked, _, err := c.AcquirePodcastSegmentAnalysis(ctx, job.VideoID, "unlinked", "url", job.Model, job.PromptVersion)
+	is.NoErr(err)
+	refuseWrites(job.Token, unlinked.ID)
+	checkAnalysis(t, c, unlinked, PodcastSegmentRunning, nil, "{}")
+	other, _, err := c.AcquirePodcastSegmentAnalysis(ctx, "episode-1", "other", "url", job.Model, job.PromptVersion)
+	is.NoErr(err)
+	accept(c.UpdatePodcastProcessingJob(ctx, job.ID, job.Token, "scanning", other.TranscriptHash, other.ID, 1200000))
+	refuseWrites(job.Token, other.ID)
+	checkAnalysis(t, c, other, PodcastSegmentRunning, nil, "{}")
+	accept(c.UpdatePodcastProcessingJob(ctx, job.ID, job.Token, "scanning", aggregate.TranscriptHash, aggregate.ID, 1200000))
+	_, err = c.conn.Exec(ctx, `UPDATE podcast_processing_jobs SET lease_until_ms = 0 WHERE id = ?`, job.ID)
+	is.NoErr(err)
+	refuseWrites(job.Token, aggregate.ID)
+	checkAnalysis(t, c, aggregate, PodcastSegmentRunning, segments[:1], first)
+
+	recovered := claimPodcastJob(t, peer, "replacement-owner")
+	is.Equal(recovered.ID, job.ID)
+	accept(peer.SetPodcastProcessingAnalysisInputs(ctx, job.ID, recovered.Token, aggregate.ID, []byte(both)))
+	accept(peer.PublishPodcastSegmentAnalysis(ctx, job.ID, recovered.Token, aggregate.ID, segments))
+	refuseWrites(job.Token, aggregate.ID)
+	accept(peer.FinishPodcastProcessingJob(ctx, job.ID, recovered.Token, PodcastSegmentFailed, "later_chunk_failed"))
+	refuseWrites(recovered.Token, aggregate.ID)
+	_, err = c.EnqueuePodcastProcessingJob(ctx, job.VideoID, job.SourceKey, job.Model, job.PromptVersion)
+	is.NoErr(err)
+	checkAnalysis(t, peer, aggregate, PodcastSegmentRunning, segments, both)
+	retry := claimPodcastJob(t, c, "retry-owner")
+	accept(c.UpdatePodcastProcessingJob(ctx, retry.ID, retry.Token, "scanning", aggregate.TranscriptHash, aggregate.ID, 1200000))
+	accept(c.PublishPodcastSegmentAnalysis(ctx, retry.ID, retry.Token, aggregate.ID, segments))
+	accept(c.CompletePodcastProcessingAnalysis(ctx, retry.ID, retry.Token, aggregate.ID, segments))
+	checkAnalysis(t, peer, aggregate, PodcastSegmentReady, segments, both)
 }
 
 func TestPodcastProgressPublicationRollsBackErrorsAndExpiryDuringReplacement(t *testing.T) {
+	is, ctx := is.New(t), t.Context()
 	clients := podcastProcessingFixture(t, 1)
-	ctx := context.Background()
-	job, aggregate := linkedPodcastAggregate(t, clients[0])
+	c, peer := clients[0], clients[1]
+	accept, reject := wantResult(t, true), wantResult(t, false)
+	job, a := linkedPodcastAggregate(t, c)
 	first := []PodcastSegment{{Category: "sponsor", StartMS: 1000, EndMS: 2000, Reason: "Confirmed"}}
-	if ok, err := clients[0].PublishPodcastSegmentAnalysis(ctx, job.ID, job.Token, aggregate.ID, first); !ok || err != nil {
-		t.Fatalf("initial publication: %v, %v", ok, err)
+	accept(c.PublishPodcastSegmentAnalysis(ctx, job.ID, job.Token, a.ID, first))
+	accept(c.SetPodcastProcessingAnalysisInputs(ctx, job.ID, job.Token, a.ID, nil))
+	_, err := c.conn.Exec(ctx, `ALTER TABLE podcast_episode_segments ADD CONSTRAINT reject_segment CHECK (reason <> 'reject')`)
+	is.NoErr(err)
+	// Reject the replacement batch after the original segment has been deleted.
+	replacement := []PodcastSegment{
+		{Category: "sponsor", StartMS: 1000, EndMS: 2500, Reason: "Revised"},
+		{Category: "sponsor", StartMS: 3000, EndMS: 4000, Reason: "reject"},
 	}
-	_, err := clients[0].conn.Unprepared(ctx, `CREATE FUNCTION reject_podcast_segment() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'test insertion failure'; END$$;
-		CREATE TRIGGER reject_podcast_segment BEFORE INSERT ON podcast_episode_segments
-		FOR EACH ROW WHEN (NEW.reason = 'reject') EXECUTE FUNCTION reject_podcast_segment()`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rejected := append(slices.Clone(first), PodcastSegment{Category: "sponsor", StartMS: 3000, EndMS: 4000, Reason: "reject"})
-	if ok, err := clients[1].PublishPodcastSegmentAnalysis(ctx, job.ID, job.Token, aggregate.ID, rejected); ok || err == nil {
-		t.Fatalf("insertion failure was not rolled back: %v, %v", ok, err)
-	}
-	assertPodcastAggregateSegments(t, clients[0], aggregate, first)
-	_, err = clients[0].conn.Unprepared(ctx, `CREATE FUNCTION expire_podcast_owner() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN UPDATE podcast_processing_jobs SET lease_until_ms = 0 WHERE analysis_id = NEW.analysis_id; RETURN NULL; END$$;
-		CREATE TRIGGER expire_podcast_owner AFTER INSERT ON podcast_episode_segments
-		FOR EACH ROW WHEN (NEW.reason = 'expire') EXECUTE FUNCTION expire_podcast_owner()`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	expired := append(slices.Clone(first), PodcastSegment{Category: "sponsor", StartMS: 3000, EndMS: 4000, Reason: "expire"})
-	if ok, err := clients[1].PublishPodcastSegmentAnalysis(ctx, job.ID, job.Token, aggregate.ID, expired); ok || err != nil {
-		t.Fatalf("expiry during replacement was not fenced: %v, %v", ok, err)
-	}
-	if ok, err := clients[1].CompletePodcastProcessingAnalysis(ctx, job.ID, job.Token, aggregate.ID, expired); ok || err != nil {
-		t.Fatalf("expiry during final completion was not fenced: %v, %v", ok, err)
-	}
-	stored := assertPodcastAggregateSegments(t, clients[0], aggregate, first)
-	if stored.Status != PodcastSegmentRunning || stored.CompletedAt.Valid {
-		t.Fatalf("expired completion leaked ready state: %+v", stored)
-	}
-	if ok, err := clients[0].RenewPodcastProcessingJob(ctx, job.ID, job.Token, time.Minute); !ok || err != nil {
-		t.Fatalf("publication rollback changed original lease: %v, %v", ok, err)
-	}
-}
+	ok, err := peer.PublishPodcastSegmentAnalysis(ctx, job.ID, job.Token, a.ID, replacement)
+	requireConstraint(t, err, "reject_segment")
+	is.True(!ok)
+	checkAnalysis(t, c, a, PodcastSegmentRunning, first, "{}")
 
-func TestPodcastProgressAggregateInputsFenceExpiredAndReplacedOwners(t *testing.T) {
-	clients := podcastProcessingFixture(t, 2)
-	ctx := context.Background()
-	job, aggregate := linkedPodcastAggregate(t, clients[0])
-	original := []byte(`{"owner":"original","confirmed_chunks":[0]}`)
-	if ok, err := clients[0].SetPodcastProcessingAnalysisInputs(ctx, job.ID, job.Token, aggregate.ID, original); !ok || err != nil {
-		t.Fatalf("live owner could not write aggregate inputs: %v, %v", ok, err)
-	}
-	assertInputs := func(analysisID string, want []byte) {
-		t.Helper()
-		got, err := clients[1].GetPodcastSegmentAnalysisInputs(ctx, analysisID)
-		if err != nil || !bytes.Equal(got, want) {
-			t.Fatalf("aggregate inputs = %s, want %s; error = %v", got, want, err)
-		}
-	}
-	if ok, err := clients[1].SetPodcastProcessingAnalysisInputs(ctx, job.ID, "wrong-owner", aggregate.ID, nil); ok || err != nil {
-		t.Fatalf("wrong owner erased aggregate proofs: %v, %v", ok, err)
-	}
-	unlinked, _, err := clients[0].AcquirePodcastSegmentAnalysis(ctx, job.VideoID, "unlinked-inputs", "url", job.Model, job.PromptVersion)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := clients[1].SetPodcastProcessingAnalysisInputs(ctx, job.ID, job.Token, unlinked.ID, original); ok || err != nil {
-		t.Fatalf("owner changed unlinked cache provenance: %v, %v", ok, err)
-	}
-	other, _, err := clients[0].AcquirePodcastSegmentAnalysis(ctx, "episode-1", "other-inputs", "url", job.Model, job.PromptVersion)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := clients[0].UpdatePodcastProcessingJob(ctx, job.ID, job.Token, "scanning", job.TranscriptHash, other.ID, 1200000); !ok || err != nil {
-		t.Fatalf("set cross-episode test link: %v, %v", ok, err)
-	}
-	if ok, err := clients[1].SetPodcastProcessingAnalysisInputs(ctx, job.ID, job.Token, other.ID, original); ok || err != nil {
-		t.Fatalf("owner changed another episode's provenance: %v, %v", ok, err)
-	}
-	assertInputs(other.ID, []byte(`{}`))
-	if ok, err := clients[0].UpdatePodcastProcessingJob(ctx, job.ID, job.Token, "scanning", job.TranscriptHash, aggregate.ID, 1200000); !ok || err != nil {
-		t.Fatalf("restore aggregate link: %v, %v", ok, err)
-	}
-	if _, err := clients[0].conn.Exec(ctx, `UPDATE podcast_processing_jobs SET lease_until_ms = 0 WHERE id = ?`, job.ID); err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := clients[1].SetPodcastProcessingAnalysisInputs(ctx, job.ID, job.Token, aggregate.ID, nil); ok || err != nil {
-		t.Fatalf("expired owner erased aggregate provenance: %v, %v", ok, err)
-	}
-	assertInputs(aggregate.ID, original)
-	recovered, claimed, err := clients[1].ClaimPodcastProcessingJob(ctx, "proof-successor", time.Minute)
-	if !claimed || err != nil || recovered.ID != job.ID {
-		t.Fatalf("recover aggregate owner: %+v, %v, %v", recovered, claimed, err)
-	}
-	successor := []byte(`{"owner":"successor","confirmed_chunks":[0,1],"context_hash":"new-proof"}`)
-	if ok, err := clients[1].SetPodcastProcessingAnalysisInputs(ctx, recovered.ID, recovered.Token, aggregate.ID, successor); !ok || err != nil {
-		t.Fatalf("successor could not write new proofs: %v, %v", ok, err)
-	}
-	if ok, err := clients[0].SetPodcastProcessingAnalysisInputs(ctx, job.ID, job.Token, aggregate.ID, original); ok || err != nil {
-		t.Fatalf("stale owner overwrote successor proofs: %v, %v", ok, err)
-	}
-	assertInputs(aggregate.ID, successor)
-	if ok, err := clients[1].FinishPodcastProcessingJob(ctx, recovered.ID, recovered.Token, PodcastSegmentReady, ""); !ok || err != nil {
-		t.Fatalf("finish successor job: %v, %v", ok, err)
-	}
-	if ok, err := clients[1].SetPodcastProcessingAnalysisInputs(ctx, recovered.ID, recovered.Token, aggregate.ID, nil); ok || err != nil {
-		t.Fatalf("terminal job changed aggregate provenance: %v, %v", ok, err)
-	}
-	assertInputs(aggregate.ID, successor)
-}
-
-func TestPodcastProgressAggregateInputsRollBackExpiryDuringWrite(t *testing.T) {
-	clients := podcastProcessingFixture(t, 1)
-	ctx := context.Background()
-	job, aggregate := linkedPodcastAggregate(t, clients[0])
-	if ok, err := clients[0].SetPodcastProcessingAnalysisInputs(ctx, job.ID, job.Token, aggregate.ID, nil); !ok || err != nil {
-		t.Fatalf("default input JSON was not accepted: %v, %v", ok, err)
-	}
-	_, err := clients[0].conn.Unprepared(ctx, `CREATE FUNCTION expire_podcast_input_owner() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN UPDATE podcast_processing_jobs SET lease_until_ms = 0 WHERE analysis_id = NEW.id; RETURN NULL; END$$;
-		CREATE TRIGGER expire_podcast_input_owner AFTER UPDATE OF input_json ON podcast_segment_analyses
-		FOR EACH ROW WHEN (convert_from(NEW.input_json, 'UTF8') LIKE '%expire%') EXECUTE FUNCTION expire_podcast_input_owner()`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := clients[1].SetPodcastProcessingAnalysisInputs(ctx, job.ID, job.Token, aggregate.ID, []byte(`{"expire":true}`)); ok || err != nil {
-		t.Fatalf("lease expiry during provenance write was not fenced: %v, %v", ok, err)
-	}
-	got, err := clients[0].GetPodcastSegmentAnalysisInputs(ctx, aggregate.ID)
-	if err != nil || !bytes.Equal(got, []byte(`{}`)) {
-		t.Fatalf("expired input write escaped rollback: %s, %v", got, err)
-	}
-	if ok, err := clients[0].RenewPodcastProcessingJob(ctx, job.ID, job.Token, time.Minute); !ok || err != nil {
-		t.Fatalf("rolled back input write changed original lease: %v, %v", ok, err)
-	}
-}
-
-func TestPodcastChunkTranscriptCachesRetainSilentChunksAcrossRetry(t *testing.T) {
-	clients := podcastProcessingFixture(t, 1)
-	ctx := context.Background()
-	chunks := []PodcastTranscriptContent{
-		{VideoID: "episode-0", SourceKey: "parent-v1/chunk-v1/0", Source: "generated", Model: "whisper", ContentHash: "cue-hash", DurationMS: 600000,
-			CuesJSON: []byte(`[{"startMS":0,"endMS":1000,"text":"Hello"}]`), InputJSON: []byte(`{"source_key":"parent-v1","audio_sha256":"audio-v1","chunk_index":0,"start_ms":0,"core_end_ms":600000,"end_ms":610000,"language":"en"}`)},
-		{VideoID: "episode-0", SourceKey: "parent-v1/chunk-v1/1", Source: "generated", Model: "whisper", ContentHash: "silent-hash", DurationMS: 600000,
-			CuesJSON: []byte(`[]`), InputJSON: []byte(`{"source_key":"parent-v1","audio_sha256":"audio-v1","chunk_index":1,"start_ms":600000,"core_end_ms":1200000,"end_ms":1200000,"language":"en"}`)},
-	}
-	for _, chunk := range chunks {
-		if err := clients[0].SavePodcastTranscriptContent(ctx, chunk); err != nil {
-			t.Fatal(err)
-		}
-	}
-	job, _ := linkedPodcastAggregate(t, clients[0])
-	if ok, err := clients[0].FinishPodcastProcessingJob(ctx, job.ID, job.Token, PodcastSegmentFailed, "third_chunk_failed"); !ok || err != nil {
-		t.Fatalf("fail job: %v, %v", ok, err)
-	}
-	if _, err := clients[1].EnqueuePodcastProcessingJob(ctx, job.VideoID, job.SourceKey, job.Model, job.PromptVersion); err != nil {
-		t.Fatal(err)
-	}
-	for _, chunk := range chunks {
-		stored, err := clients[1].GetPodcastTranscriptContent(ctx, chunk.VideoID, chunk.SourceKey)
-		if err != nil || stored.ContentHash != chunk.ContentHash || !bytes.Equal(stored.CuesJSON, chunk.CuesJSON) || !bytes.Equal(stored.InputJSON, chunk.InputJSON) {
-			t.Fatalf("retry lost completed or silent chunk: %+v, %v", stored, err)
-		}
-	}
-	for _, changed := range []string{"parent-v1", "parent-v2/chunk-v1/0", "parent-v1/chunk-v2/0", "parent-v1/chunk-v1/2"} {
-		if _, err := clients[1].GetPodcastTranscriptContent(ctx, "episode-0", changed); !IsErrNotFound(err) {
-			t.Fatalf("wrong source, normalization version, or chunk reused cache %q: %v", changed, err)
-		}
-	}
+	// Expire inside each transaction, between the initial ownership check and commit.
+	_, err = c.conn.Unprepared(ctx, `CREATE FUNCTION expire_owner() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN UPDATE podcast_processing_jobs SET lease_until_ms = 0; RETURN NULL; END$$;
+		CREATE TRIGGER expire_on_segment AFTER INSERT ON podcast_episode_segments FOR EACH ROW EXECUTE FUNCTION expire_owner();
+		CREATE TRIGGER expire_on_input AFTER UPDATE OF input_json ON podcast_segment_analyses FOR EACH ROW EXECUTE FUNCTION expire_owner()`)
+	is.NoErr(err)
+	reject(peer.SetPodcastProcessingAnalysisInputs(ctx, job.ID, job.Token, a.ID, []byte(`{"expire":true}`)))
+	reject(peer.PublishPodcastSegmentAnalysis(ctx, job.ID, job.Token, a.ID, replacement[:1]))
+	reject(peer.CompletePodcastProcessingAnalysis(ctx, job.ID, job.Token, a.ID, replacement[:1]))
+	checkAnalysis(t, c, a, PodcastSegmentRunning, first, "{}")
+	accept(c.RenewPodcastProcessingJob(ctx, job.ID, job.Token, time.Minute))
 }
 
 func TestPodcastCoreScanCachesInvalidateContextAndRemainSeparateFromAggregate(t *testing.T) {
+	is, ctx := is.New(t), t.Context()
 	clients := podcastProcessingFixture(t, 1)
-	ctx := context.Background()
-	job, aggregate := linkedPodcastAggregate(t, clients[0])
+	c, peer := clients[0], clients[1]
+	job, aggregate := linkedPodcastAggregate(t, c)
 	canonical := []PodcastSegment{{Category: "sponsor", StartMS: 1000, EndMS: 2000, Reason: "Episode aggregate"}}
-	if ok, err := clients[0].PublishPodcastSegmentAnalysis(ctx, job.ID, job.Token, aggregate.ID, canonical); !ok || err != nil {
-		t.Fatalf("publish aggregate: %v, %v", ok, err)
+	wantResult(t, true)(c.PublishPodcastSegmentAnalysis(ctx, job.ID, job.Token, aggregate.ID, canonical))
+	const scan = "scan:context-v1"
+	core, acquired, err := c.AcquirePodcastSegmentAnalysis(ctx, job.VideoID, scan, "url", "model", "prompt")
+	is.NoErr(err)
+	is.True(acquired)
+	const inputs = `{"kind":"chunk_scan","context_hash":"context-v1"}`
+	is.NoErr(c.SetPodcastSegmentAnalysisInputs(ctx, core.ID, []byte(inputs)))
+	segments := []PodcastSegment{{Category: "sponsor", StartMS: 601000, EndMS: 602000, StartText: "Sponsor", EndText: "End", Reason: "Core result"}}
+	is.NoErr(c.CompletePodcastSegmentAnalysis(ctx, core.ID, PodcastSegmentReady, "", segments))
+	duplicate, acquired, err := peer.AcquirePodcastSegmentAnalysis(ctx, job.VideoID, scan, "other-url", "model", "prompt")
+	is.NoErr(err)
+	is.True(!acquired && duplicate.ID == core.ID && duplicate.TranscriptURL == core.TranscriptURL)
+	is.Equal(duplicate.Segments, segments)
+	checkAnalysis(t, peer, core, PodcastSegmentReady, segments, inputs)
+	is.True(IsErrNotFound(peer.SetPodcastSegmentAnalysisInputs(ctx, "missing", []byte(inputs))))
+	_, err = peer.GetPodcastSegmentAnalysisInputs(ctx, "missing")
+	is.True(IsErrNotFound(err))
+	for _, input := range [][3]string{{"scan:context-v2", "model", "prompt"}, {scan, "new-model", "prompt"}, {scan, "model", "new-prompt"}} {
+		_, err := peer.GetPodcastSegmentAnalysis(ctx, job.VideoID, input[0], input[1], input[2])
+		is.True(IsErrNotFound(err))
 	}
-	scanHash := "scan:source-v1:core-v1:context-v1:normalization-v1"
-	core, _, err := clients[0].AcquirePodcastSegmentAnalysis(ctx, "episode-0", scanHash, "url", "model", "prompt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	inputs := []byte(`{"kind":"chunk_scan","source_key":"source-v1","core_hash":"core-v1","context_hash":"context-v1","model":"model","prompt_version":"prompt"}`)
-	if err := clients[0].SetPodcastSegmentAnalysisInputs(ctx, core.ID, inputs); err != nil {
-		t.Fatal(err)
-	}
-	coreSegments := []PodcastSegment{{Category: "sponsor", StartMS: 601000, EndMS: 602000, Reason: "Core result"}}
-	if err := clients[0].CompletePodcastSegmentAnalysis(ctx, core.ID, PodcastSegmentReady, "", coreSegments); err != nil {
-		t.Fatal(err)
-	}
-	stored, err := clients[1].GetPodcastSegmentAnalysis(ctx, "episode-0", scanHash, "model", "prompt")
-	if err != nil || stored.ID != core.ID || !slices.Equal(stored.Segments, coreSegments) {
-		t.Fatalf("core scan cache did not round trip: %+v, %v", stored, err)
-	}
-	storedInputs, err := clients[1].GetPodcastSegmentAnalysisInputs(ctx, core.ID)
-	if err != nil || !bytes.Equal(storedInputs, inputs) {
-		t.Fatalf("core scan lost provenance: %s, %v", storedInputs, err)
-	}
-	for _, input := range [][3]string{
-		{"scan:source-v2:core-v1:context-v1:normalization-v1", "model", "prompt"},
-		{"scan:source-v1:core-v2:context-v1:normalization-v1", "model", "prompt"},
-		{"scan:source-v1:core-v1:context-v2:normalization-v1", "model", "prompt"},
-		{scanHash, "new-model", "prompt"},
-		{scanHash, "model", "new-prompt"},
-	} {
-		if _, err := clients[1].GetPodcastSegmentAnalysis(ctx, "episode-0", input[0], input[1], input[2]); !IsErrNotFound(err) {
-			t.Fatalf("changed scan inputs reused old cache %v: %v", input, err)
-		}
-	}
-	latest, err := clients[1].GetLatestPodcastSegmentAnalysis(ctx, "episode-0")
-	if err != nil || latest.ID != aggregate.ID || !slices.Equal(latest.Segments, canonical) {
-		t.Fatalf("core cache replaced episode aggregate: %+v, %v", latest, err)
-	}
+	latest, err := peer.GetLatestPodcastSegmentAnalysis(ctx, job.VideoID)
+	is.NoErr(err)
+	is.Equal(latest.ID, aggregate.ID)
+	is.Equal(latest.Segments, canonical)
 }
