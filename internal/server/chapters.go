@@ -30,14 +30,14 @@ type chapterCache struct {
 	mu      sync.Mutex
 	entries map[string]chapterCacheEntry
 	flights map[string]*chapterFlight
-	now     func() time.Time
 	load    func(context.Context, string, float64, string) (youtube.VideoTimeline, error)
 }
 
 func newChapterCache(ctx context.Context, yt *youtube.Client) *chapterCache {
 	return &chapterCache{
 		ctx:     ctx,
-		entries: make(map[string]chapterCacheEntry), flights: make(map[string]*chapterFlight), now: time.Now,
+		entries: make(map[string]chapterCacheEntry),
+		flights: make(map[string]*chapterFlight),
 		load: func(ctx context.Context, id string, duration float64, description string) (youtube.VideoTimeline, error) {
 			if yt == nil {
 				return youtube.VideoTimeline{}, errors.New("YouTube client unavailable")
@@ -49,7 +49,7 @@ func newChapterCache(ctx context.Context, yt *youtube.Client) *chapterCache {
 
 func (cache *chapterCache) get(ctx context.Context, id string, duration float64, description string) youtube.VideoTimeline {
 	cache.mu.Lock()
-	if entry, ok := cache.entries[id]; ok && entry.expires.After(cache.now()) {
+	if entry, ok := cache.entries[id]; ok && entry.expires.After(time.Now()) {
 		cache.mu.Unlock()
 		return entry.timeline
 	}
@@ -97,7 +97,7 @@ func (cache *chapterCache) fetch(id string, duration float64, description string
 		}
 		delete(cache.entries, oldestID)
 	}
-	cache.entries[id] = chapterCacheEntry{timeline: timeline, expires: cache.now().Add(ttl)}
+	cache.entries[id] = chapterCacheEntry{timeline: timeline, expires: time.Now().Add(ttl)}
 	flight.timeline = timeline
 	delete(cache.flights, id)
 	close(flight.done)
@@ -107,7 +107,7 @@ func (cache *chapterCache) peek(id string) youtube.VideoTimeline {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	entry := cache.entries[id]
-	if !entry.expires.After(cache.now()) {
+	if !entry.expires.After(time.Now()) {
 		return youtube.VideoTimeline{}
 	}
 	return entry.timeline

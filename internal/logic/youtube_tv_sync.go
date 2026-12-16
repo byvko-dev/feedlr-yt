@@ -193,12 +193,6 @@ func (r *tvSyncRuntime) clearCurrentVideo() {
 	r.mu.Unlock()
 }
 
-func (r *tvSyncRuntime) setCurrentPlaybackState(state string) {
-	r.mu.Lock()
-	r.currentPlaybackState = state
-	r.mu.Unlock()
-}
-
 func (r *tvSyncRuntime) currentPlaybackSnapshot() (string, string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

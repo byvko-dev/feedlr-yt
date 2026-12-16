@@ -5,10 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,6 +16,7 @@ import (
 	"github.com/cufee/feedlr-yt/internal/api/youtube/auth"
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/database/models"
+	"github.com/cufee/feedlr-yt/tests/mock"
 	"github.com/matryer/is"
 )
 
@@ -120,7 +119,7 @@ func TestCacheChannelVideosInterruptedRefreshRetriesFirstImport(t *testing.T) {
 	is.NoErr(db.UpsertChannel(ctx, &models.Channel{ID: cacheTestChannelID}))
 	err := db.UpsertConfiguration(ctx, models.AppConfiguration{ID: "youtube-oauth-store", Version: 1, Data: []byte(`{"token":{"Refresh":"refresh"}}`)})
 	is.NoErr(err)
-	httpClient := &http.Client{Transport: podcastChunkCacheTransport(func(r *http.Request) (*http.Response, error) {
+	httpClient := &http.Client{Transport: mock.Transport(func(r *http.Request) (*http.Response, error) {
 		var body string
 		switch r.URL.Path {
 		case "/o/oauth2/token":
@@ -138,7 +137,7 @@ func TestCacheChannelVideosInterruptedRefreshRetriesFirstImport(t *testing.T) {
 		default:
 			return nil, fmt.Errorf("unexpected request: %s", r.URL.Path)
 		}
-		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+		return mock.Response(http.StatusOK, body), nil
 	})}
 	session, err := auth.NewClientWithHTTPClient(db, httpClient, nil)
 	is.NoErr(err)

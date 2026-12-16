@@ -8,106 +8,74 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cufee/feedlr-yt/internal/api/youtube"
 	"github.com/cufee/feedlr-yt/internal/database/models"
 )
 
-func TestChapterCacheCoalescesAndExpires(t *testing.T) {
-	cache := newChapterCache(t.Context(), nil)
-	now := time.Now()
-	cache.now = func() time.Time { return now }
-	var calls atomic.Int64
-	cache.load = func(ctx context.Context, id string, duration float64, description string) (youtube.VideoTimeline, error) {
-		calls.Add(1)
-		return youtube.VideoTimeline{Chapters: []youtube.Chapter{{Start: 0, End: duration, Title: "Intro"}}}, nil
-	}
-	var wg sync.WaitGroup
-	for range 20 {
-		wg.Go(func() {
-			got := cache.get(context.Background(), "abcdefghijk", 60, "")
-			if len(got.Chapters) != 1 || got.Chapters[0].End != 60 {
-				t.Errorf("bad cached chapters: %+v", got)
+func TestChapterCacheSharesWorkAcrossCanceledRequests(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache := newChapterCache(t.Context(), nil)
+		var calls atomic.Int32
+		cache.load = func(ctx context.Context, _ string, _ float64, _ string) (youtube.VideoTimeline, error) {
+			calls.Add(1)
+			time.Sleep(time.Second)
+			if ctx.Err() != nil {
+				return youtube.VideoTimeline{}, ctx.Err()
 			}
-		})
-	}
-	wg.Wait()
-	if calls.Load() != 1 {
-		t.Fatalf("duplicate upstream calls: %d", calls.Load())
-	}
-	now = now.Add(6*time.Hour + time.Second)
-	cache.get(context.Background(), "abcdefghijk", 60, "")
-	if calls.Load() != 2 {
-		t.Fatal("expired cache did not retry")
-	}
-}
-
-func TestChapterCacheFailureHasShortTTLAndBoundedSize(t *testing.T) {
-	cache := newChapterCache(t.Context(), nil)
-	now := time.Now()
-	cache.now = func() time.Time { return now }
-	var calls atomic.Int64
-	cache.load = func(context.Context, string, float64, string) (youtube.VideoTimeline, error) {
-		calls.Add(1)
-		return youtube.VideoTimeline{}, errors.New("upstream unavailable")
-	}
-	cache.get(context.Background(), "abcdefghijk", 60, "")
-	cache.get(context.Background(), "abcdefghijk", 60, "")
-	if calls.Load() != 1 {
-		t.Fatal("failure was not cached")
-	}
-	now = now.Add(61 * time.Second)
-	cache.get(context.Background(), "abcdefghijk", 60, "")
-	if calls.Load() != 2 {
-		t.Fatal("failure did not expire promptly")
-	}
-	for i := range 300 {
-		cache.get(context.Background(), fmt.Sprint(i), 60, "")
-	}
-	cache.mu.Lock()
-	defer cache.mu.Unlock()
-	if len(cache.entries) > 256 {
-		t.Fatalf("unbounded cache: %d", len(cache.entries))
-	}
-}
-
-func TestChapterCacheCancellationAndRequestLimit(t *testing.T) {
-	cache := newChapterCache(t.Context(), nil)
-	started := make(chan struct{}, 10)
-	release := make(chan struct{})
-	cache.load = func(ctx context.Context, id string, duration float64, description string) (youtube.VideoTimeline, error) {
-		started <- struct{}{}
-		select {
-		case <-release:
-		case <-ctx.Done():
+			return youtube.VideoTimeline{Chapters: []youtube.Chapter{{Title: "Upstream"}}}, nil
 		}
-		return youtube.VideoTimeline{}, nil
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	for i := range 8 {
-		cache.get(ctx, fmt.Sprint(i), 60, "")
-		<-started
-	}
-	description := "0:00 Intro\n0:20 Middle\n0:40 End"
-	chapters := cache.get(context.Background(), "ninth", 60, description)
-	if len(chapters.Chapters) != 3 {
-		t.Fatal("saturated requests did not use description fallback")
-	}
-	cache.mu.Lock()
-	flights := make([]*chapterFlight, 0, len(cache.flights))
-	for _, flight := range cache.flights {
-		flights = append(flights, flight)
-	}
-	cache.mu.Unlock()
-	close(release)
-	for _, flight := range flights {
-		<-flight.done
-	}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		for i := range 8 {
+			cache.get(ctx, fmt.Sprint(i), 60, "")
+		}
+		synctest.Wait()
+		if got := cache.get(t.Context(), "ninth", 60, "0:00 Intro\n0:20 Middle\n0:40 End"); len(got.Chapters) != 3 {
+			t.Fatalf("saturated cache did not use description: %+v", got)
+		}
+		got := cache.get(t.Context(), "0", 60, "")
+		synctest.Wait()
+		if len(got.Chapters) != 1 || got.Chapters[0].Title != "Upstream" || calls.Load() != 8 {
+			t.Fatalf("shared lookup: %+v, calls=%d", got, calls.Load())
+		}
+	})
+}
+
+func TestChapterCacheTimesOutAndRetriesAfterOneMinute(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache := newChapterCache(t.Context(), nil)
+		cache.load = func(ctx context.Context, _ string, _ float64, _ string) (youtube.VideoTimeline, error) {
+			<-ctx.Done()
+			return youtube.VideoTimeline{}, ctx.Err()
+		}
+		start := time.Now()
+		got := cache.get(t.Context(), "video", 60, "0:00 Intro\n0:20 Middle\n0:40 End")
+		if time.Since(start) != 8*time.Second || len(got.Chapters) != 3 || got.Chapters[2].End != 60 {
+			t.Fatalf("timeout after %v: %+v", time.Since(start), got)
+		}
+		time.Sleep(59 * time.Second)
+		if len(cache.peek("video").Chapters) != 3 {
+			t.Fatal("failure was not cached")
+		}
+		time.Sleep(time.Second)
+		cache.load = func(context.Context, string, float64, string) (youtube.VideoTimeline, error) {
+			return youtube.VideoTimeline{Chapters: []youtube.Chapter{{Title: "Recovered"}}}, nil
+		}
+		if got := cache.get(t.Context(), "video", 60, ""); len(got.Chapters) != 1 || got.Chapters[0].Title != "Recovered" {
+			t.Fatalf("did not retry: %+v", got)
+		}
+		for i := range 256 {
+			cache.get(t.Context(), fmt.Sprint(i), 60, "")
+		}
+		if len(cache.entries) != 256 {
+			t.Fatalf("cache size: %d", len(cache.entries))
+		}
+	})
 }
 
 type chapterTestDB struct {
@@ -174,38 +142,24 @@ func TestChapterCacheMissingClientUsesStoredDescription(t *testing.T) {
 }
 
 func TestChapterCachePreservesStoryboardsWithoutChapters(t *testing.T) {
-	for _, description := range []string{"", "0:00 Intro\n0:20 Middle\n0:40 End"} {
-		t.Run(description, func(t *testing.T) {
-			cache := newChapterCache(t.Context(), nil)
-			now := time.Now()
-			cache.now = func() time.Time { return now }
-			storyboard := &youtube.Storyboard{Duration: 60, Interval: 10, Count: 6, Width: 160, Height: 90, Columns: 3, Rows: 2, Sheets: []string{"https://i.ytimg.com/sb/abcdefghijk/storyboard3_L0/M0.jpg"}}
-			var calls int
-			cache.load = func(context.Context, string, float64, string) (youtube.VideoTimeline, error) {
-				calls++
-				return youtube.VideoTimeline{Storyboard: storyboard}, nil
-			}
-			wantChapters := 0
-			if description != "" {
-				wantChapters = 3
-			}
-			for range 2 {
-				timeline := cache.get(context.Background(), "abcdefghijk", 60, description)
-				if timeline.Storyboard != storyboard || len(timeline.Chapters) != wantChapters {
-					t.Fatalf("storyboard or description fallback lost: %+v", timeline)
-				}
-			}
-			// Storyboard-only metadata is useful and should receive the success TTL.
-			now = now.Add(2 * time.Hour)
-			if cached := cache.peek("abcdefghijk"); cached.Storyboard != storyboard {
-				t.Fatalf("storyboard expired before success TTL: %+v", cached)
-			}
-			cache.get(context.Background(), "abcdefghijk", 60, description)
-			if calls != 1 {
-				t.Fatalf("storyboard fetched more than once: %d", calls)
-			}
-		})
-	}
+	synctest.Test(t, func(t *testing.T) {
+		cache := newChapterCache(t.Context(), nil)
+		var calls int
+		cache.load = func(context.Context, string, float64, string) (youtube.VideoTimeline, error) {
+			calls++
+			return youtube.VideoTimeline{Storyboard: &youtube.Storyboard{Count: 6}}, nil
+		}
+		cache.get(t.Context(), "video", 60, "")
+		time.Sleep(6*time.Hour - time.Second)
+		if cache.peek("video").Storyboard == nil {
+			t.Fatal("storyboard-only metadata expired early")
+		}
+		time.Sleep(time.Second)
+		got := cache.get(t.Context(), "video", 60, "0:00 Intro\n0:20 Middle\n0:40 End")
+		if calls != 2 || got.Storyboard == nil || len(got.Chapters) != 3 {
+			t.Fatalf("refresh lost storyboard or description: %+v, calls=%d", got, calls)
+		}
+	})
 }
 
 func TestChapterRouteReturnsCachedStoryboardWithoutChapters(t *testing.T) {
@@ -240,14 +194,24 @@ func (client *chapterTestThumbnailClient) GetChapterThumbnail(_ context.Context,
 	return []byte("image bytes"), "image/jpeg", client.err
 }
 
-func TestStoryboardThumbnailAuthenticatedGetAndHead(t *testing.T) {
+func TestThumbnailUsesOnlyCachedURLs(t *testing.T) {
 	const sheetURL = "https://i.ytimg.com/sb/abcdefghijk/storyboard3_L0/M1.jpg?sigh=signature"
+	const large = "https://i.ytimg.com/large.jpg"
 	cache := newChapterCache(t.Context(), nil)
-	cache.entries["abcdefghijk"] = chapterCacheEntry{timeline: youtube.VideoTimeline{Storyboard: &youtube.Storyboard{Sheets: []string{"https://i.ytimg.com/unused.jpg", sheetURL}}}, expires: time.Now().Add(time.Hour)}
+	cache.entries["abcdefghijk"] = chapterCacheEntry{expires: time.Now().Add(time.Hour), timeline: youtube.VideoTimeline{
+		Storyboard: &youtube.Storyboard{Sheets: []string{"https://i.ytimg.com/unused.jpg", sheetURL}},
+		Chapters: []youtube.Chapter{{Thumbnails: []youtube.ChapterThumbnail{
+			{Width: 80, URL: "https://i.ytimg.com/small.jpg"}, {Width: 480, URL: large}, {Width: 160, URL: "https://i.ytimg.com/medium.jpg"},
+		}}},
+	}}
 	client := &chapterTestThumbnailClient{}
 	app := mediaTestApp(t, &Media{cache: cache, thumbnailClient: client}, "owner")
-	for _, method := range []string{http.MethodGet, http.MethodHead} {
-		req := httptest.NewRequest(method, "/api/videos/abcdefghijk/storyboards/1/thumbnail?url=https://example.com/ignored.jpg", nil)
+	for _, tc := range []struct{ method, path, url string }{
+		{"GET", "storyboards/1", sheetURL}, {"HEAD", "storyboards/1", sheetURL}, {"GET", "chapters/0", large},
+	} {
+		client.urls = nil
+		method := tc.method
+		req := httptest.NewRequest(method, "/api/videos/abcdefghijk/"+tc.path+"/thumbnail?url=https://example.com/ignored.jpg", nil)
 		res := mediaRequest(app, req)
 		body, err := io.ReadAll(res.Body)
 		res.Body.Close()
@@ -257,9 +221,9 @@ func TestStoryboardThumbnailAuthenticatedGetAndHead(t *testing.T) {
 		if method == http.MethodGet && string(body) != "image bytes" || method == http.MethodHead && len(body) != 0 {
 			t.Fatalf("bad %s image body: %q", method, body)
 		}
-	}
-	if len(client.urls) != 2 || client.urls[0] != sheetURL || client.urls[1] != sheetURL {
-		t.Fatalf("thumbnail must use the cached sheet URL: %v", client.urls)
+		if len(client.urls) != 1 || client.urls[0] != tc.url {
+			t.Fatalf("%s: fetched %v, want %s", tc.path, client.urls, tc.url)
+		}
 	}
 }
 

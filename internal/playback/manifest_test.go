@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -246,46 +247,39 @@ func TestPlaylistSpoolBoundAndCleanup(t *testing.T) {
 		t.Fatal("health check failed")
 	}
 	id := resolvedSession(t, s)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	var bodies []io.ReadCloser
-	for range maxPlaylists {
-		r, err := s.OpenMedia(ctx, "user", id, "0.m3u8", "GET", "")
-		if err != nil {
-			t.Fatal(err)
+	s.client.CloseIdleConnections()
+	s.client.Transport = playlistTransport("#EXTM3U\n#EXTINF:5,\n/videoplayback\n")
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var bodies []io.ReadCloser
+		for range maxPlaylists {
+			r, err := s.OpenMedia(ctx, "user", id, "0.m3u8", "GET", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			bodies = append(bodies, r.Body)
 		}
-		bodies = append(bodies, r.Body)
-	}
-	if _, err := s.OpenMedia(ctx, "user", id, "0.m3u8", "GET", ""); !errors.Is(err, ErrBusy) {
-		t.Fatalf("missing spool bound: %v", err)
-	}
-	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
-		t.Fatal("spools not unlinked")
-	}
-	cancel()
-	deadline := time.Now().Add(time.Second)
-	for {
-		s.mu.Lock()
-		active := s.playlistCount
-		s.mu.Unlock()
-		if active == 0 {
-			break
+		if _, err := s.OpenMedia(ctx, "user", id, "0.m3u8", "GET", ""); !errors.Is(err, ErrBusy) {
+			t.Fatalf("missing spool bound: %v", err)
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("cancellation leaked spools")
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+			t.Fatal("spools not unlinked")
 		}
-		time.Sleep(time.Millisecond)
-	}
-	for _, body := range bodies {
-		if _, err := body.Read(make([]byte, 1)); err == nil {
-			t.Fatal("spool still open")
+		cancel()
+		synctest.Wait()
+		for _, body := range bodies {
+			if _, err := body.Read(make([]byte, 1)); err == nil {
+				t.Fatal("spool still open")
+			}
 		}
-		body.Close()
-	}
+		if s.playlistCount != 0 {
+			t.Fatal("cancellation leaked playlist slots")
+		}
+	})
 	// Even a failure near the end of a large rewrite must return an error,
 	// not a successful response with a partial playlist.
 	invalid := "#EXTM3U\n" + strings.Repeat("#EXTINF:5,\n/videoplayback\n", 2000) + "#EXT-X-SKIP:SKIPPED-SEGMENTS=1\n"
-	s.client.CloseIdleConnections()
 	s.client.Transport = playlistTransport(invalid)
 	if resp, err := s.OpenMedia(t.Context(), "user", id, "0.m3u8", "GET", ""); resp != nil || !errors.Is(err, ErrInvalidManifest) {
 		t.Fatal("accepted partial playlist")
