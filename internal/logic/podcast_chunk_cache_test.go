@@ -51,17 +51,14 @@ func TestPodcastTranscriptionChunkCacheRecovery(t *testing.T) {
 		_, _ = w.Write(audio)
 	}))
 	defer host.Close()
-	db := podcastLogicFixture(t)
+	library := podcastLogicFixture(t)
+	db := library.DB
 	input, err := loadPodcastInput(ctx, db, "episode")
 	if err != nil {
 		t.Fatal(err)
 	}
 	input.video.MediaURL = null.StringFrom(host.URL)
 	input.validation.InputJSON = []byte("{}")
-	previousTransport, previousClient := http.DefaultTransport, openrouter.DefaultClient
-	t.Cleanup(func() {
-		http.DefaultTransport, openrouter.DefaultClient = previousTransport, previousClient
-	})
 	type reply struct {
 		language, body string
 		status         int
@@ -76,10 +73,7 @@ func TestPodcastTranscriptionChunkCacheRecovery(t *testing.T) {
 	}
 	var calls int
 	var uploads []string
-	http.DefaultTransport = podcastChunkCacheTransport(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Scheme+"://"+r.URL.Host == host.URL {
-			return previousTransport.RoundTrip(r)
-		}
+	transport := podcastChunkCacheTransport(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Host != "openrouter.ai" || r.URL.Path != "/api/v1/audio/transcriptions" {
 			t.Errorf("unexpected network destination: %s", r.URL)
 			return &http.Response{StatusCode: 400, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{}"))}, nil
@@ -111,7 +105,8 @@ func TestPodcastTranscriptionChunkCacheRecovery(t *testing.T) {
 		}
 		return &http.Response{StatusCode: reply.status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(reply.body))}, nil
 	})
-	openrouter.DefaultClient = openrouter.New("unused-local-test-key", "unrelated-sponsor-model")
+	ai := openrouter.NewWithHTTPClient("unused-local-test-key", "unrelated-sponsor-model", &http.Client{Transport: transport})
+	library.Podcasts = NewPodcasts(nil, ai, nil)
 	cacheKey := func(index int) string {
 		return podcastSHA256(fmt.Appendf(nil, "%s:%s:chunk-v1:%d", input.transcriptKey, podcastSHA256(audio), index))
 	}
@@ -147,7 +142,7 @@ func TestPodcastTranscriptionChunkCacheRecovery(t *testing.T) {
 				audioMu.Unlock()
 			}
 			var ready []int
-			content, err := generatePodcastTranscriptChunks(ctx, db, input, func(chunk podcastTranscriptChunk) error {
+			content, err := library.Podcasts.generatePodcastTranscriptChunks(ctx, db, input, func(chunk podcastTranscriptChunk) error {
 				ready = append(ready, chunk.Index)
 				return checkCached(chunk.Index, true) // Publication happens only after the raw chunk is durable.
 			})

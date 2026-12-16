@@ -34,14 +34,14 @@ const (
 	youtubeSyncListRetryAttempts   = 4
 )
 
-var DefaultYouTubeSync *YouTubeSyncService
-
 type YouTubeSyncService struct {
 	syncMu sync.Mutex
 	db     database.Client
 
 	crypto      *youtubeSyncCrypto
 	oauthConfig *oauth2.Config
+	httpClient  *http.Client
+	recorder    *metrics.Recorder
 
 	maxExpensiveCallsPerSync int
 	maxUsersPerTick          int
@@ -72,9 +72,8 @@ func (s *persistingRefreshTokenSource) Token() (*oauth2.Token, error) {
 	return token, nil
 }
 
-// NewYouTubeSyncService returns nil when YouTube OAuth is not configured;
-// playlist sync and watch-history sync are disabled in that case.
-func NewYouTubeSyncService(db database.Client) (*YouTubeSyncService, error) {
+// NewYouTubeSyncService returns nil when YouTube OAuth is not configured.
+func NewYouTubeSyncService(db database.Client, pool *netproxy.ProxyPool, recorder *metrics.Recorder) (*YouTubeSyncService, error) {
 	clientID := os.Getenv("YOUTUBE_OAUTH_CLIENT_ID")
 	clientSecret := os.Getenv("YOUTUBE_OAUTH_CLIENT_SECRET")
 	redirectURL := os.Getenv("YOUTUBE_OAUTH_REDIRECT_URL")
@@ -91,11 +90,11 @@ func NewYouTubeSyncService(db database.Client) (*YouTubeSyncService, error) {
 		return nil, errors.New("YOUTUBE_SYNC_ENCRYPTION_SECRET must be set to enable playlist sync")
 	}
 
-	service := &YouTubeSyncService{
-		db: db,
-		crypto: newYouTubeSyncCrypto(
-			secret,
-		),
+	return &YouTubeSyncService{
+		db:         db,
+		crypto:     newYouTubeSyncCrypto(secret),
+		httpClient: pool.NewYouTubeHTTPClient(0),
+		recorder:   recorder,
 		oauthConfig: &oauth2.Config{
 			ClientID:     clientID,
 			ClientSecret: clientSecret,
@@ -105,15 +104,7 @@ func NewYouTubeSyncService(db database.Client) (*YouTubeSyncService, error) {
 		},
 		maxExpensiveCallsPerSync: 4,
 		maxUsersPerTick:          100,
-	}
-	if service.maxExpensiveCallsPerSync <= 0 {
-		return nil, errors.New("PLAYLIST_SYNC_MAX_EXPENSIVE_CALLS must be greater than 0")
-	}
-	if service.maxUsersPerTick <= 0 {
-		return nil, errors.New("PLAYLIST_SYNC_MAX_USERS_PER_TICK must be greater than 0")
-	}
-
-	return service, nil
+	}, nil
 }
 
 func (s *YouTubeSyncService) OAuthAuthURL(state string) string {
@@ -125,14 +116,10 @@ func (s *YouTubeSyncService) OAuthAuthURL(state string) string {
 }
 
 func (s *YouTubeSyncService) CompleteOAuth(ctx context.Context, userID, code string) error {
-	proxyHTTPClient, err := netproxy.NewYouTubeHTTPClient(0)
-	if err != nil {
-		return errors.Wrap(err, "failed to initialize youtube sync http client")
-	}
-	oauthCtx := context.WithValue(ctx, oauth2.HTTPClient, proxyHTTPClient)
+	oauthCtx := context.WithValue(ctx, oauth2.HTTPClient, s.httpClient)
 
 	token, err := s.oauthConfig.Exchange(oauthCtx, code)
-	metrics.ObserveYouTubeOAuthCall("playlist_sync_oauth_exchange", err)
+	s.recorder.ObserveYouTubeOAuthCall("playlist_sync_oauth_exchange", err)
 	if err != nil {
 		return errors.Wrap(err, "oauth exchange failed")
 	}
@@ -157,7 +144,7 @@ func (s *YouTubeSyncService) CompleteOAuth(ctx context.Context, userID, code str
 	}
 
 	err = s.db.UpsertYouTubeSyncCredentials(ctx, userID, encrypted, s.crypto.secretHash)
-	metrics.ObserveYouTubeOAuthCall("playlist_sync_save_credentials", err)
+	s.recorder.ObserveYouTubeOAuthCall("playlist_sync_save_credentials", err)
 	if err != nil {
 		return errors.Wrap(err, "failed to persist oauth credentials")
 	}
@@ -206,18 +193,17 @@ func (s *YouTubeSyncService) Status(ctx context.Context, userID string) (types.Y
 
 func (s *YouTubeSyncService) RunSyncTick(ctx context.Context) error {
 	accounts, err := s.db.ListEnabledYouTubeSyncAccounts(ctx, s.maxUsersPerTick)
-	metrics.ObserveBackgroundTask("youtube_sync_list_accounts", err)
+	s.recorder.ObserveBackgroundTask("youtube_sync_list_accounts", err)
 	if err != nil {
 		return err
 	}
-	if len(accounts) == 0 {
-		return nil
-	}
-
 	for _, account := range accounts {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		runCtx, cancel := context.WithTimeout(ctx, time.Minute)
 		err := s.syncUser(runCtx, account)
-		metrics.ObserveBackgroundTask("youtube_sync_user", err)
+		s.recorder.ObserveBackgroundTask("youtube_sync_user", err)
 		cancel()
 		if err != nil {
 			log.Warn().Err(err).Str("userID", account.UserID).Msg("youtube sync failed")
@@ -229,12 +215,12 @@ func (s *YouTubeSyncService) RunSyncTick(ctx context.Context) error {
 
 func (s *YouTubeSyncService) RunSyncForUser(ctx context.Context, userID string) error {
 	account, err := s.db.GetYouTubeSyncAccountByUserID(ctx, userID)
-	metrics.ObserveBackgroundTask("youtube_sync_load_user_account", err)
+	s.recorder.ObserveBackgroundTask("youtube_sync_load_user_account", err)
 	if err != nil {
 		return err
 	}
 	err = s.syncUser(ctx, account)
-	metrics.ObserveBackgroundTask("youtube_sync_user", err)
+	s.recorder.ObserveBackgroundTask("youtube_sync_user", err)
 	return err
 }
 
@@ -351,11 +337,7 @@ func (s *YouTubeSyncService) youtubeServiceForAccount(ctx context.Context, accou
 		}
 	}()
 
-	proxyHTTPClient, err := netproxy.NewYouTubeHTTPClient(0)
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to initialize youtube sync http client")
-	}
-	oauthCtx := context.WithValue(ctx, oauth2.HTTPClient, proxyHTTPClient)
+	oauthCtx := context.WithValue(ctx, oauth2.HTTPClient, s.httpClient)
 
 	tokenSource := s.oauthConfig.TokenSource(oauthCtx, &oauth2.Token{RefreshToken: currentRefreshToken})
 	tokenSource = &persistingRefreshTokenSource{
@@ -379,7 +361,7 @@ func (s *YouTubeSyncService) youtubeServiceForAccount(ctx context.Context, accou
 
 	httpClient := oauth2.NewClient(oauthCtx, tokenSource)
 	service, err := ytv3.NewService(oauthCtx, option.WithHTTPClient(httpClient))
-	metrics.ObserveYouTubeAPICall("playlist_sync", "new_service", err)
+	s.recorder.ObserveYouTubeAPICall("playlist_sync", "new_service", err)
 	if err != nil {
 		return nil, err
 	}
@@ -576,12 +558,12 @@ func filterRemoteItems(remote []playlistRemoteItem, excludedItemIDs map[string]b
 	return filtered
 }
 
-func createYouTubeSyncPlaylist(ctx context.Context, service *ytv3.Service, title, description string) (string, error) {
+func (s *YouTubeSyncService) createYouTubeSyncPlaylist(ctx context.Context, service *ytv3.Service, title, description string) (string, error) {
 	playlist, err := service.Playlists.Insert([]string{"snippet", "status"}, &ytv3.Playlist{
 		Snippet: &ytv3.PlaylistSnippet{Title: title, Description: description},
 		Status:  &ytv3.PlaylistStatus{PrivacyStatus: "private"},
 	}).Context(ctx).Do()
-	metrics.ObserveYouTubeAPICall("playlist_sync", "create_playlist", err)
+	s.recorder.ObserveYouTubeAPICall("playlist_sync", "create_playlist", err)
 	if err != nil {
 		return "", err
 	}
@@ -591,7 +573,7 @@ func createYouTubeSyncPlaylist(ctx context.Context, service *ytv3.Service, title
 	return playlist.Id, nil
 }
 
-func listPlaylistItems(ctx context.Context, service *ytv3.Service, playlistID string, maxResults int64) ([]playlistRemoteItem, error) {
+func (s *YouTubeSyncService) listPlaylistItems(ctx context.Context, service *ytv3.Service, playlistID string, maxResults int64) ([]playlistRemoteItem, error) {
 	call := service.PlaylistItems.List([]string{"id", "snippet"}).PlaylistId(playlistID)
 	if maxResults > 0 {
 		call = call.MaxResults(maxResults)
@@ -599,7 +581,7 @@ func listPlaylistItems(ctx context.Context, service *ytv3.Service, playlistID st
 	var items []playlistRemoteItem
 	for {
 		result, err := call.Context(ctx).Do()
-		metrics.ObserveYouTubeAPICall("playlist_sync", "list_playlist_items", err)
+		s.recorder.ObserveYouTubeAPICall("playlist_sync", "list_playlist_items", err)
 		if err != nil {
 			return nil, err
 		}
@@ -620,12 +602,12 @@ func listPlaylistItems(ctx context.Context, service *ytv3.Service, playlistID st
 	}
 }
 
-func listPlaylistItemsWithRetry(ctx context.Context, service *ytv3.Service, playlistID string, maxResults int64) ([]playlistRemoteItem, error) {
+func (s *YouTubeSyncService) listPlaylistItemsWithRetry(ctx context.Context, service *ytv3.Service, playlistID string, maxResults int64) ([]playlistRemoteItem, error) {
 	var result []playlistRemoteItem
 	b := retry.WithMaxRetries(youtubeSyncListRetryAttempts, retry.NewConstant(250*time.Millisecond))
 
 	err := retry.Do(ctx, b, func(ctx context.Context) error {
-		items, err := listPlaylistItems(ctx, service, playlistID, maxResults)
+		items, err := s.listPlaylistItems(ctx, service, playlistID, maxResults)
 		if err != nil {
 			if isYouTubePlaylistNotFound(err) {
 				return retry.RetryableError(err)
@@ -639,7 +621,7 @@ func listPlaylistItemsWithRetry(ctx context.Context, service *ytv3.Service, play
 	return result, err
 }
 
-func insertVideoIntoPlaylist(ctx context.Context, service *ytv3.Service, playlistID, videoID string, position int64) error {
+func (s *YouTubeSyncService) insertVideoIntoPlaylist(ctx context.Context, service *ytv3.Service, playlistID, videoID string, position int64) error {
 	snippet := &ytv3.PlaylistItemSnippet{
 		PlaylistId: playlistID,
 		Position:   position,
@@ -655,13 +637,13 @@ func insertVideoIntoPlaylist(ctx context.Context, service *ytv3.Service, playlis
 	_, err := service.PlaylistItems.Insert([]string{"snippet"}, &ytv3.PlaylistItem{
 		Snippet: snippet,
 	}).Context(ctx).Do()
-	metrics.ObserveYouTubeAPICall("playlist_sync", "insert_playlist_item", err)
+	s.recorder.ObserveYouTubeAPICall("playlist_sync", "insert_playlist_item", err)
 	return err
 }
 
-func deletePlaylistItem(ctx context.Context, service *ytv3.Service, playlistItemID string) error {
+func (s *YouTubeSyncService) deletePlaylistItem(ctx context.Context, service *ytv3.Service, playlistItemID string) error {
 	err := service.PlaylistItems.Delete(playlistItemID).Context(ctx).Do()
-	metrics.ObserveYouTubeAPICall("playlist_sync", "delete_playlist_item", err)
+	s.recorder.ObserveYouTubeAPICall("playlist_sync", "delete_playlist_item", err)
 	return err
 }
 

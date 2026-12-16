@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/PuerkitoBio/goquery"
-	"github.com/cufee/feedlr-yt/internal/metrics"
 )
 
 // Chapter times are seconds, matching the media element's playback clock.
@@ -49,46 +48,23 @@ var chapterVideoID = regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`)
 var initialPlayerAssignment = regexp.MustCompile(`(?:var\s+ytInitialPlayerResponse|window\["ytInitialPlayerResponse"\]|ytInitialPlayerResponse)\s*=\s*`)
 var descriptionChapterLine = regexp.MustCompile(`^\s*(\d{1,3}:\d{2}(?::\d{2})?)\s+[-–—|]?\s*(\S.*)$`)
 
-func (c *client) GetVideoChapters(ctx context.Context, videoID string, duration float64) ([]Chapter, error) {
-	timeline, err := c.GetVideoTimeline(ctx, videoID, duration)
-	return timeline.Chapters, err
-}
-
 // GetVideoTimeline fetches the public watch page through the configured YouTube
 // transport. It never uses account credentials or consumes Data API quota.
-func (c *client) GetVideoTimeline(ctx context.Context, videoID string, duration float64) (timeline VideoTimeline, err error) {
-	defer func() { metrics.ObserveYouTubeAPICall("web", "get_video_chapters", err) }()
+func (c *Client) GetVideoTimeline(ctx context.Context, videoID string, duration float64) (timeline VideoTimeline, err error) {
+	defer func() { c.recorder.ObserveYouTubeAPICall("web", "get_video_chapters", err) }()
 	if !chapterVideoID.MatchString(videoID) {
 		return timeline, fmt.Errorf("invalid YouTube video ID")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.youtube.com/watch?v="+videoID+"&hl=en", nil)
+	page, err := c.publicPage(ctx, "watch", "https://www.youtube.com/watch?v="+videoID+"&hl=en", 8*time.Second)
 	if err != nil {
 		return timeline, err
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0")
-	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
-	res, err := c.httpClientWithTimeout(8 * time.Second).Do(req)
-	if err != nil {
-		return timeline, err
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		return timeline, fmt.Errorf("watch page returned HTTP %d", res.StatusCode)
-	}
-	const maxPageBytes = 8 << 20
-	body, err := io.ReadAll(io.LimitReader(res.Body, maxPageBytes+1))
-	if err != nil {
-		return timeline, err
-	}
-	if len(body) > maxPageBytes {
-		return timeline, fmt.Errorf("watch page exceeds size limit")
-	}
-	return parseTimelinePage(strings.NewReader(string(body)), videoID, duration)
+	return parseTimelinePage(page, videoID, duration)
 }
 
 // GetChapterThumbnail only accepts YouTube's image host, including redirects.
 // Callers obtain the URL from cached timeline metadata rather than request parameters.
-func (c *client) GetChapterThumbnail(ctx context.Context, imageURL string) ([]byte, string, error) {
+func (c *Client) GetChapterThumbnail(ctx context.Context, imageURL string) ([]byte, string, error) {
 	allowed := func(raw string) bool {
 		parsed, err := url.Parse(raw)
 		return err == nil && parsed.Scheme == "https" && parsed.Host == "i.ytimg.com" && parsed.User == nil
@@ -143,11 +119,6 @@ func (t chapterText) text() string {
 		s.WriteString(run.Text)
 	}
 	return s.String()
-}
-
-func parseChapterPage(page io.Reader, videoID string, duration float64) ([]Chapter, error) {
-	timeline, err := parseTimelinePage(page, videoID, duration)
-	return timeline.Chapters, err
 }
 
 func parseTimelinePage(page io.Reader, videoID string, duration float64) (VideoTimeline, error) {

@@ -13,13 +13,19 @@ import (
 	"github.com/cufee/feedlr-yt/internal/logic"
 	"github.com/cufee/feedlr-yt/internal/sessions"
 	"github.com/go-webauthn/webauthn/webauthn"
-	"github.com/gofiber/fiber/v3"
+	"github.com/segmentio/ksuid"
 )
 
 func sessionID(t *testing.T, res *http.Response) string {
 	t.Helper()
 	for _, cookie := range res.Cookies() {
 		if cookie.Name == "session_id" {
+			if _, err := ksuid.Parse(cookie.Value); err != nil {
+				t.Fatal("session cookie does not contain the raw session ID")
+			}
+			if !cookie.HttpOnly || cookie.SameSite != http.SameSiteLaxMode || cookie.Path != "/" || cookie.Expires.IsZero() {
+				t.Fatal("session cookie lost its HTTP-only, SameSite, path, or expiration attributes")
+			}
 			return cookie.Value
 		}
 	}
@@ -55,7 +61,7 @@ func TestNativePasskeyBeginsAndErrorsAreJSON(t *testing.T) {
 	}
 	f.check(t, v, "WebAuthnCreationOptions")
 	pending := sessionID(t, res)
-	sc, err := sessions.New(f.db)
+	sc, err := sessions.New(f.db, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,12 +91,11 @@ func TestNativePasskeyBeginsAndErrorsAreJSON(t *testing.T) {
 
 func TestPasskeysUnavailableReturnsJSONWithoutPanicking(t *testing.T) {
 	f := newFixture(t)
-	sc, err := sessions.New(f.db)
+	sc, err := sessions.New(f.db, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.app = fiber.New()
-	Register(f.app, f.db, sc, nil)
+	f.app = testApp(t, f.db, sc, nil)
 	for _, path := range []string{"/auth/login/begin", "/auth/login/finish", "/auth/register/begin", "/auth/register/finish", "/passkeys/add/begin", "/passkeys/add/finish"} {
 		res, v := f.request(t, "POST", path, `{}`, f.session, "")
 		if res.StatusCode != 503 {
@@ -136,7 +141,7 @@ func TestLoginChallengeIsOneUseAndPurposeBound(t *testing.T) {
 		}
 		f.check(t, v, "Error")
 	}
-	sc, err := sessions.New(f.db)
+	sc, err := sessions.New(f.db, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,13 +163,15 @@ func TestOAuthBeginAndCallbackBindingUseNativeJSON(t *testing.T) {
 	t.Setenv("YOUTUBE_OAUTH_CLIENT_SECRET", "test-secret")
 	t.Setenv("YOUTUBE_OAUTH_REDIRECT_URL", "http://example.com/auth/youtube/callback")
 	t.Setenv("YOUTUBE_SYNC_ENCRYPTION_SECRET", "test-only-encryption-secret")
-	service, err := logic.NewYouTubeSyncService(f.db)
+	service, err := logic.NewYouTubeSyncService(f.db, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	previous := logic.DefaultYouTubeSync
-	logic.DefaultYouTubeSync = service
-	t.Cleanup(func() { logic.DefaultYouTubeSync = previous })
+	sc, err := sessions.New(f.db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.app = apiApp(t, &API{db: f.db, sessions: sc, sync: service})
 	res, v := f.request(t, "POST", "/settings/youtube/connect", "", f.session, "")
 	if res.StatusCode != 200 {
 		t.Fatalf("OAuth begin %d %#v", res.StatusCode, v)
@@ -192,7 +199,7 @@ func TestOAuthBeginAndCallbackBindingUseNativeJSON(t *testing.T) {
 			if test.cookie != "" {
 				req.AddCookie(&http.Cookie{Name: "session_id", Value: test.cookie})
 			}
-			response, err := f.app.Test(req)
+			response, err := serve(f.app, req)
 			if err != nil {
 				t.Fatal(err)
 			}

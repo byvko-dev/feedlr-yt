@@ -2,15 +2,13 @@ package database
 
 import (
 	"context"
+	"errors"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/cufee/feedlr-yt/internal/database/models"
-	"github.com/doug-martin/goqu/v9"
-
-	"slices"
-
-	"github.com/aarondl/sqlboiler/v4/boil"
-	"github.com/aarondl/sqlboiler/v4/queries/qm"
+	"go.laravel.com/db"
 )
 
 type ChannelsClient interface {
@@ -67,126 +65,132 @@ func (channel) WithPodcastShow() ChannelQuery {
 	}
 }
 
+// Laravel scans rows into values. Keep one address per row for the client API
+// and for relationships that point back to the same objects.
+func getPointers[T any](ctx context.Context, query *db.Query) ([]*T, error) {
+	rows, err := query.Get[T](ctx)
+	if err != nil || len(rows) == 0 {
+		return nil, err
+	}
+	result := make([]*T, len(rows))
+	for i := range rows {
+		result[i] = &rows[i]
+	}
+	return result, nil
+}
+
 func (c *postgresClient) GetChannels(ctx context.Context, o ...ChannelQuery) ([]*models.Channel, error) {
 	opts := channelQuerySlice(o).opts()
-
-	var err error
-	var channels []*models.Channel
+	query := db.Table("channels")
 	if opts.id != nil {
-		channels, err = models.Channels(models.ChannelWhere.ID.IN(opts.id)).All(ctx, c.db)
-	} else {
-		channels, err = models.Channels().All(ctx, c.db)
+		query = query.WhereIn("id", opts.id)
 	}
+	channels, err := getPointers[models.Channel](c.context(ctx), query)
 	if err != nil {
 		return nil, err
 	}
-
-	if opts.withVideos {
-		var ids []any
-		for _, c := range channels {
-			ids = append(ids, c.ID)
-		}
-
-		if len(ids) > 0 {
-			sql := goqu.From(models.TableNames.Videos).
-				Select(goqu.Star()).
-				Order(
-					goqu.I(models.VideoColumns.PublishedAt).Desc(),
-					goqu.I(models.VideoColumns.CreatedAt).Desc(),
-					goqu.I(models.VideoColumns.ID).Desc(),
-				).
-				Where(
-					goqu.I(models.VideoColumns.ChannelID).In(ids...),
-					goqu.I(models.VideoColumns.Type).NotIn("private", "short"),
-				)
-			if opts.videosLimit > 0 {
-				sql = sql.Limit(uint(opts.videosLimit))
-			}
-
-			q, a, err := sql.ToSQL()
-			if err != nil {
-				return nil, err
-			}
-			err = models.Channel{}.L.LoadVideos(ctx, c.db, false, &channels, qm.SQL(q, a...))
-			if err != nil {
-				return nil, err
-			}
-		}
+	if err := c.loadChannelRelations(ctx, channels, opts); err != nil {
+		return nil, err
 	}
-	if opts.withSubscriptions {
-		err = models.Channel{}.L.LoadSubscriptions(ctx, c.db, false, &channels, nil)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if opts.withPodcastShow {
-		err = models.Channel{}.L.LoadPodcastShow(ctx, c.db, false, &channels, nil)
-		if err != nil {
-			return nil, err
-		}
-	}
-
 	return channels, nil
 }
 
+func (c *postgresClient) GetChannel(ctx context.Context, channelId string, o ...ChannelQuery) (*models.Channel, error) {
+	ch, err := oneRecord(db.Table("channels").Find[models.Channel](c.context(ctx), channelId))
+	if err != nil {
+		return nil, err
+	}
+	if err := c.loadChannelRelations(ctx, []*models.Channel{ch}, channelQuerySlice(o).opts()); err != nil {
+		return nil, err
+	}
+	return ch, nil
+}
+
+func (c *postgresClient) loadChannelRelations(ctx context.Context, channels []*models.Channel, opts channelQuery) error {
+	if len(channels) == 0 || !(opts.withVideos || opts.withSubscriptions || opts.withPodcastShow) {
+		return nil
+	}
+	ids := make([]string, len(channels))
+	byID := make(map[string]*models.Channel, len(channels))
+	for i, ch := range channels {
+		ids[i] = ch.ID
+		byID[ch.ID] = ch
+		ch.R = &models.ChannelRelations{}
+	}
+	if opts.withVideos {
+		// The limit applies across the entire result, not per channel.
+		videos, err := c.FindVideos(ctx, Video.Channel(ids...), Video.TypeNot("private", "short"), Video.Limit(opts.videosLimit))
+		if err != nil {
+			return err
+		}
+		for _, v := range videos {
+			ch := byID[v.ChannelID]
+			ch.R.Videos = append(ch.R.Videos, v)
+			v.R = &models.VideoRelations{Channel: ch}
+		}
+	}
+	if opts.withSubscriptions {
+		subs, err := db.Table("subscriptions").WhereIn("channel_id", ids).Get[models.Subscription](c.context(ctx))
+		if err != nil {
+			return err
+		}
+		for i := range subs {
+			sub := &subs[i]
+			ch := byID[sub.ChannelID]
+			ch.R.Subscriptions = append(ch.R.Subscriptions, sub)
+			sub.R = &models.SubscriptionRelations{Channel: ch}
+		}
+	}
+	if opts.withPodcastShow {
+		shows, err := db.Table("podcast_shows").WhereIn("channel_id", ids).Get[models.PodcastShow](c.context(ctx))
+		if err != nil {
+			return err
+		}
+		for i := range shows {
+			show := &shows[i]
+			ch := byID[show.ChannelID]
+			ch.R.PodcastShow = show
+			show.R = &models.PodcastShowRelations{Channel: ch}
+		}
+	}
+	return nil
+}
+
+// Load each distinct channel once for a batch of videos or subscriptions.
+func (c *postgresClient) loadRelatedChannels(ctx context.Context, byID map[string]*models.Channel, withPodcastShow bool) error {
+	if len(byID) == 0 {
+		return nil
+	}
+	opts := []ChannelQuery{Channel.ID(slices.Collect(maps.Keys(byID))...)}
+	if withPodcastShow {
+		opts = append(opts, Channel.WithPodcastShow())
+	}
+	channels, err := c.GetChannels(ctx, opts...)
+	if err != nil {
+		return err
+	}
+	for _, ch := range channels {
+		if ch.R == nil {
+			ch.R = &models.ChannelRelations{}
+		}
+		byID[ch.ID] = ch
+	}
+	return nil
+}
+
 func (c *postgresClient) GetChannelsForUpdate(ctx context.Context) ([]string, error) {
-	subscriptions, err := models.Subscriptions(qm.GroupBy(models.SubscriptionColumns.ChannelID), qm.Select(models.SubscriptionColumns.ChannelID)).All(ctx, c.db)
-	if err != nil {
+	ctx = c.context(ctx)
+	// Podcast channels are refreshed on their own schedule from their RSS feeds.
+	channelIDs, err := db.Table("subscriptions").Distinct().
+		WhereNotIn("channel_id", db.Table("podcast_shows").Select("channel_id")).
+		Pluck[string](ctx, "channel_id")
+	if err != nil || len(channelIDs) == 0 {
 		return nil, err
 	}
 
-	var channelIDs []string
-	for _, s := range subscriptions {
-		channelIDs = append(channelIDs, s.ChannelID)
-	}
-	if len(channelIDs) == 0 {
-		return nil, nil
-	}
-
-	// Podcast channels are refreshed on their own schedule from their RSS
-	// feeds; the YouTube upload-frequency heuristic below does not apply.
-	podcastShows, err := models.PodcastShows(qm.Select(models.PodcastShowColumns.ChannelID)).All(ctx, c.db)
-	if err != nil {
-		return nil, err
-	}
-	if len(podcastShows) > 0 {
-		podcastIDs := make(map[string]bool, len(podcastShows))
-		for _, show := range podcastShows {
-			podcastIDs[show.ChannelID] = true
-		}
-		channelIDs = slices.DeleteFunc(channelIDs, func(id string) bool {
-			return podcastIDs[id]
-		})
-		if len(channelIDs) == 0 {
-			return nil, nil
-		}
-	}
-
-	const maxVideosPerChannel uint = 5
-
-	// Define a window function to assign a row number partitioned by ChannelID and ordered by PublishedAt
-	rowNumber := goqu.L("ROW_NUMBER() OVER (PARTITION BY ? ORDER BY ? DESC)", goqu.I(models.VideoColumns.ChannelID), goqu.I(models.VideoColumns.PublishedAt))
-
-	// Subquery to get row numbers for each video
-	subQuery := goqu.From(models.TableNames.Videos).
-		Select(
-			models.VideoColumns.ChannelID,
-			models.VideoColumns.PublishedAt,
-			rowNumber.As("row_num"),
-		).
-		Where(goqu.I(models.VideoColumns.ChannelID).In(toAny(channelIDs)...))
-
-	// Main query to filter out only the last 5 videos per ChannelID
-	query, args, err := goqu.From(subQuery.As("sub")).
-		Select(models.VideoColumns.ChannelID, models.VideoColumns.PublishedAt).
-		Where(goqu.I("row_num").Lte(maxVideosPerChannel)).
-		Order(goqu.I(models.VideoColumns.PublishedAt).Desc()).
-		ToSQL()
-	if err != nil {
-		return nil, err
-	}
-
-	videos, err := models.Videos(qm.SQL(query, args...)).All(ctx, c.db)
+	videos, err := db.Table("videos").Select("channel_id", "published_at").
+		WhereIn("channel_id", channelIDs).OrderByDesc("published_at").
+		Limit(5).LimitPer("channel_id").Get[models.Video](ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -220,60 +224,24 @@ func (c *postgresClient) GetChannelsForUpdate(ctx context.Context) ([]string, er
 	return toUpdate, nil
 }
 
-func (c *postgresClient) GetChannel(ctx context.Context, channelId string, o ...ChannelQuery) (*models.Channel, error) {
-	opts := channelQuerySlice(o).opts()
-
-	channel, err := models.FindChannel(ctx, c.db, channelId)
-	if err != nil {
-		return nil, err
-	}
-
-	if opts.withVideos {
-		sql := goqu.From(models.TableNames.Videos).
-			Select(goqu.Star()).
-			Order(
-				goqu.I(models.VideoColumns.PublishedAt).Desc(),
-				goqu.I(models.VideoColumns.CreatedAt).Desc(),
-				goqu.I(models.VideoColumns.ID).Desc(),
-			)
-		sql = sql.Where(
-			goqu.I(models.VideoColumns.ChannelID).Eq(channel.ID),
-			goqu.I(models.VideoColumns.Type).NotIn("private", "short"),
-		)
-		if opts.videosLimit > 0 {
-			sql = sql.Limit(uint(opts.videosLimit))
-		}
-
-		q, a, err := sql.ToSQL()
-		if err != nil {
-			return nil, err
-		}
-		err = models.Channel{}.L.LoadVideos(ctx, c.db, true, channel, qm.SQL(q, a...))
-		if err != nil {
-			return nil, err
-		}
-	}
-	if opts.withSubscriptions {
-		err = models.Channel{}.L.LoadSubscriptions(ctx, c.db, true, channel, nil)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if opts.withPodcastShow {
-		err = models.Channel{}.L.LoadPodcastShow(ctx, c.db, true, channel, nil)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	return channel, nil
-}
-
 func (c *postgresClient) UpsertChannel(ctx context.Context, data *models.Channel) error {
-	return data.Upsert(ctx, c.db, true, []string{models.ChannelColumns.ID}, boil.Infer(), boil.Infer())
+	if data == nil {
+		return errors.New("no channel provided for upsert")
+	}
+	data.ID = ensureID(data.ID)
+	data.UpdatedAt = time.Now().UTC()
+	if data.CreatedAt.IsZero() {
+		data.CreatedAt = data.UpdatedAt
+	}
+	_, err := db.Table("channels").Upsert(c.context(ctx), []db.Values{{
+		"id": data.ID, "created_at": data.CreatedAt, "updated_at": data.UpdatedAt,
+		"title": data.Title, "description": data.Description, "thumbnail": data.Thumbnail,
+		"feed_updated_at": data.FeedUpdatedAt, "uploads_playlist_id": data.UploadsPlaylistID,
+	}}, []string{"id"}, nil)
+	return err
 }
 
 func (c *postgresClient) SetChannelFeedUpdatedAt(ctx context.Context, channelID string, updatedAt time.Time) error {
-	_, err := models.Channels(models.ChannelWhere.ID.EQ(channelID)).UpdateAll(ctx, c.db, models.M{models.ChannelColumns.FeedUpdatedAt: updatedAt})
+	_, err := db.Table("channels").WhereEq("id", channelID).Update(c.context(ctx), db.Values{"feed_updated_at": updatedAt})
 	return err
 }

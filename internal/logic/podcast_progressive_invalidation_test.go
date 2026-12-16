@@ -13,21 +13,21 @@ import (
 	"github.com/cufee/feedlr-yt/internal/database"
 )
 
-func progressiveInvalidationInputs(t *testing.T, db database.Client) map[string]json.RawMessage {
+func progressiveInvalidationInputs(t *testing.T, library *Library) map[string]json.RawMessage {
 	t.Helper()
 	ctx := context.Background()
-	input, err := loadPodcastInput(ctx, db, "episode")
+	input, err := loadPodcastInput(ctx, library.DB, "episode")
 	if err != nil {
 		t.Fatal(err)
 	}
-	job, err := db.GetPodcastProcessingJob(ctx, "episode", input.jobKey, podcastModel(), podcastSegmentsPromptVersion)
+	job, err := library.DB.GetPodcastProcessingJob(ctx, "episode", input.jobKey, library.Podcasts.model, podcastSegmentsPromptVersion)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if job.AnalysisID == "" {
 		return nil // A reclaimed job is linked to its aggregate by the worker.
 	}
-	data, err := db.GetPodcastSegmentAnalysisInputs(ctx, job.AnalysisID)
+	data, err := library.DB.GetPodcastSegmentAnalysisInputs(ctx, job.AnalysisID)
 	var inputs map[string]json.RawMessage
 	if err != nil || json.Unmarshal(data, &inputs) != nil {
 		t.Fatalf("aggregate inputs: %s, %v", data, err)
@@ -35,11 +35,11 @@ func progressiveInvalidationInputs(t *testing.T, db database.Client) map[string]
 	return inputs
 }
 
-func awaitProgressiveInvalidationAttempt(t *testing.T, db database.Client, attempt int) map[string]json.RawMessage {
+func awaitProgressiveInvalidationAttempt(t *testing.T, library *Library, attempt int) map[string]json.RawMessage {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		inputs := progressiveInvalidationInputs(t, db)
+		inputs := progressiveInvalidationInputs(t, library)
 		var source struct{ Attempt int }
 		if json.Unmarshal(inputs["source_inputs"], &source) == nil && source.Attempt == attempt {
 			return inputs
@@ -51,10 +51,9 @@ func awaitProgressiveInvalidationAttempt(t *testing.T, db database.Client, attem
 }
 
 func TestProgressiveFullAudioChangeInvalidatesPartialProofs(t *testing.T) {
-	t.Setenv("PODCAST_TRANSCRIPTION_ENABLED", "true")
 	for _, changed := range []bool{true, false} {
 		t.Run(fmt.Sprintf("changed=%t", changed), func(t *testing.T) {
-			db := podcastLogicFixture(t)
+			library := podcastLogicFixture(t)
 			first, firstContent := progressiveFixtureChunks(t, 3)
 			retry, retryContent := progressiveFixtureChunks(t, 3)
 			hash := "fixture"
@@ -75,7 +74,7 @@ func TestProgressiveFullAudioChangeInvalidatesPartialProofs(t *testing.T) {
 			var releaseOnce sync.Once
 			unblock := func() { releaseOnce.Do(func() { close(release) }) }
 			var attempts, scans, extracted atomic.Int32
-			p := podcastProcessor{db: db, extractSponsors: func(context.Context, string) string {
+			p := podcastProcessor{Library: library, extractSponsors: func(context.Context, string) string {
 				extracted.Add(1)
 				return `["Acme"]`
 			}, generateChunks: func(ctx context.Context, _ database.Client, _ podcastInput, ready func(podcastTranscriptChunk) error) (database.PodcastTranscriptContent, error) {
@@ -109,14 +108,14 @@ func TestProgressiveFullAudioChangeInvalidatesPartialProofs(t *testing.T) {
 				}
 				return []podcastScanPiece{piece}, nil
 			}}
-			p.run(progressiveClaim(t, db))
-			status := awaitProgressiveStatus(t, db, func(s PodcastSegmentStatus) bool { return s.Status == "failed" })
-			before := progressiveInvalidationInputs(t, db)
+			p.run(progressiveClaim(t, library))
+			status := awaitProgressiveStatus(t, library, func(s PodcastSegmentStatus) bool { return s.Status == "failed" })
+			before := progressiveInvalidationInputs(t, library)
 			var priorProofs map[string]json.RawMessage
 			if len(status.Segments) != 1 || status.Error != "transcription_failed" || scans.Load() != 1 || json.Unmarshal(before["generation_contexts"], &priorProofs) != nil || len(priorProofs) != 1 {
 				t.Fatalf("first attempt did not retain a proven interval: %+v, inputs=%s", status, before)
 			}
-			job := progressiveClaim(t, db)
+			job := progressiveClaim(t, library)
 			go func() { p.run(job); close(done) }()
 			t.Cleanup(func() {
 				unblock()
@@ -126,8 +125,8 @@ func TestProgressiveFullAudioChangeInvalidatesPartialProofs(t *testing.T) {
 					t.Error("retry worker did not finish")
 				}
 			})
-			blocked := awaitProgressiveInvalidationAttempt(t, db, 2)
-			status, err := GetPodcastSegmentStatus(context.Background(), db, "episode")
+			blocked := awaitProgressiveInvalidationAttempt(t, library, 2)
+			status, err := library.GetPodcastSegmentStatus(context.Background(), "episode")
 			wantSegments := 1
 			if changed {
 				wantSegments = 0
@@ -148,7 +147,7 @@ func TestProgressiveFullAudioChangeInvalidatesPartialProofs(t *testing.T) {
 			case <-time.After(3 * time.Second):
 				t.Fatal("retry did not finish")
 			}
-			status = awaitProgressiveStatus(t, db, func(s PodcastSegmentStatus) bool { return s.Status == "ready" })
+			status = awaitProgressiveStatus(t, library, func(s PodcastSegmentStatus) bool { return s.Status == "ready" })
 			wantScans := int32(3)
 			if changed {
 				wantScans++
@@ -161,7 +160,7 @@ func TestProgressiveFullAudioChangeInvalidatesPartialProofs(t *testing.T) {
 					t.Fatalf("old rendition interval survived retry: %+v", segment)
 				}
 			}
-			final := progressiveInvalidationInputs(t, db)
+			final := progressiveInvalidationInputs(t, library)
 			var fullHash string
 			var complete struct {
 				AudioHash string `json:"audio_sha256"`
@@ -174,8 +173,7 @@ func TestProgressiveFullAudioChangeInvalidatesPartialProofs(t *testing.T) {
 }
 
 func TestProgressiveSilentPartialRetryExtractsHintsWhenSpeechArrives(t *testing.T) {
-	t.Setenv("PODCAST_TRANSCRIPTION_ENABLED", "true")
-	db := podcastLogicFixture(t)
+	library := podcastLogicFixture(t)
 	chunks, content := progressiveFixtureChunks(t, 2)
 	chunks[0].Cues = []transcriptCue{}
 	chunks[1].Cues[0].Index = 0
@@ -184,7 +182,7 @@ func TestProgressiveSilentPartialRetryExtractsHintsWhenSpeechArrives(t *testing.
 	release, done := make(chan struct{}), make(chan struct{})
 	var releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
-	p := podcastProcessor{db: db, extractSponsors: func(context.Context, string) string {
+	p := podcastProcessor{Library: library, extractSponsors: func(context.Context, string) string {
 		extracted.Add(1)
 		return `["Acme"]`
 	}, generateChunks: func(ctx context.Context, _ database.Client, _ podcastInput, ready func(podcastTranscriptChunk) error) (database.PodcastTranscriptContent, error) {
@@ -217,15 +215,15 @@ func TestProgressiveSilentPartialRetryExtractsHintsWhenSpeechArrives(t *testing.
 		}
 		return []podcastScanPiece{piece}, nil
 	}}
-	p.run(progressiveClaim(t, db))
-	status := awaitProgressiveStatus(t, db, func(s PodcastSegmentStatus) bool { return s.Status == "failed" })
+	p.run(progressiveClaim(t, library))
+	status := awaitProgressiveStatus(t, library, func(s PodcastSegmentStatus) bool { return s.Status == "failed" })
 	if len(status.Segments) != 0 || extracted.Load() != 0 || scans.Load() != 0 {
 		t.Fatalf("partial silence called speech processing: %+v, notes=%d scans=%d", status, extracted.Load(), scans.Load())
 	}
-	if _, exists := progressiveInvalidationInputs(t, db)["explicit_sponsors"]; exists {
+	if _, exists := progressiveInvalidationInputs(t, library)["explicit_sponsors"]; exists {
 		t.Fatal("failed preparation persisted synthetic empty sponsor hints")
 	}
-	job := progressiveClaim(t, db)
+	job := progressiveClaim(t, library)
 	go func() { p.run(job); close(done) }()
 	t.Cleanup(func() {
 		unblock()
@@ -235,7 +233,7 @@ func TestProgressiveSilentPartialRetryExtractsHintsWhenSpeechArrives(t *testing.
 			t.Error("speech retry worker did not finish")
 		}
 	})
-	awaitProgressiveInvalidationAttempt(t, db, 2)
+	awaitProgressiveInvalidationAttempt(t, library, 2)
 	if extracted.Load() != 0 || scans.Load() != 0 {
 		t.Fatal("retry extracted sponsor hints before its first speech chunk")
 	}
@@ -245,8 +243,8 @@ func TestProgressiveSilentPartialRetryExtractsHintsWhenSpeechArrives(t *testing.
 	case <-time.After(3 * time.Second):
 		t.Fatal("speech retry did not finish")
 	}
-	status = awaitProgressiveStatus(t, db, func(s PodcastSegmentStatus) bool { return s.Status == "ready" })
-	if len(status.Segments) != 1 || extracted.Load() != 1 || scans.Load() != 1 || string(progressiveInvalidationInputs(t, db)["explicit_sponsors"]) != `["Acme"]` {
+	status = awaitProgressiveStatus(t, library, func(s PodcastSegmentStatus) bool { return s.Status == "ready" })
+	if len(status.Segments) != 1 || extracted.Load() != 1 || scans.Load() != 1 || string(progressiveInvalidationInputs(t, library)["explicit_sponsors"]) != `["Acme"]` {
 		t.Fatalf("recovered speech did not extract and persist hints once: %+v, notes=%d scans=%d", status, extracted.Load(), scans.Load())
 	}
 }

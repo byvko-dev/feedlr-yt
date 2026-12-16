@@ -1,15 +1,15 @@
 package database
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
+	"time"
 
 	"github.com/aarondl/null/v9"
-	"github.com/aarondl/sqlboiler/v4/boil"
-	"github.com/aarondl/sqlboiler/v4/queries/qm"
 	"github.com/cufee/feedlr-yt/internal/database/models"
-	"github.com/huandu/go-sqlbuilder"
 	"github.com/pkg/errors"
+	"go.laravel.com/db"
 )
 
 type PlaylistsClient interface {
@@ -20,6 +20,7 @@ type PlaylistsClient interface {
 	UpdatePlaylist(ctx context.Context, playlist *models.Playlist) error
 	DeletePlaylist(ctx context.Context, playlistID string) error
 	AddPlaylistItem(ctx context.Context, playlistID, videoID string) error
+	AppendImportedPlaylistItems(ctx context.Context, playlistID string, videoIDs []string, complete bool) (int, error)
 	AddPlaylistItemAtPosition(ctx context.Context, playlistID, videoID string, position int) error
 	RemovePlaylistItem(ctx context.Context, playlistID, videoID string) error
 	GetPlaylistItems(ctx context.Context, playlistID string, o ...PlaylistItemQuery) ([]*models.PlaylistItem, error)
@@ -88,49 +89,48 @@ func (playlistItem) OrderByPosition() PlaylistItemQuery {
 }
 
 func (c *postgresClient) GetPlaylistBySlug(ctx context.Context, userID, slug string) (*models.Playlist, error) {
-	playlist, err := models.Playlists(
-		qm.Where(models.PlaylistColumns.UserID+"=?", userID),
-		qm.Where(models.PlaylistColumns.Slug+"=?", slug),
-	).One(ctx, c.db)
-	if err != nil {
-		return nil, err
-	}
-
-	return playlist, nil
+	return oneRecord(db.Table("playlists").WhereEq("user_id", userID).WhereEq("slug", slug).First[models.Playlist](c.context(ctx)))
 }
 
 func (c *postgresClient) GetPlaylistByID(ctx context.Context, playlistID string) (*models.Playlist, error) {
-	return models.FindPlaylist(ctx, c.db, playlistID)
+	return oneRecord(db.Table("playlists").Find[models.Playlist](c.context(ctx), playlistID))
 }
 
 func (c *postgresClient) GetUserPlaylists(ctx context.Context, userID string) ([]*models.Playlist, error) {
-	return models.Playlists(
-		qm.Where(models.PlaylistColumns.UserID+"=?", userID),
-		qm.Where(models.PlaylistColumns.System+"=?", false),
-		qm.OrderBy(models.PlaylistColumns.UpdatedAt+" DESC"),
-	).All(ctx, c.db)
+	return getPointers[models.Playlist](c.context(ctx), db.Table("playlists").
+		WhereEq("user_id", userID).WhereEq("system", false).OrderByDesc("updated_at"))
 }
 
 func (c *postgresClient) CreatePlaylist(ctx context.Context, playlist *models.Playlist) error {
-	return playlist.Insert(ctx, c.db, boil.Infer())
+	if playlist == nil {
+		return errors.New("no playlist provided for insertion")
+	}
+	playlist.ID = ensureID(playlist.ID)
+	now := time.Now().UTC()
+	playlist.CreatedAt = cmp.Or(playlist.CreatedAt, now)
+	playlist.UpdatedAt = cmp.Or(playlist.UpdatedAt, now)
+	return db.Table("playlists").Insert(c.context(ctx), db.Values{
+		"id": playlist.ID, "created_at": playlist.CreatedAt, "updated_at": playlist.UpdatedAt,
+		"user_id": playlist.UserID, "slug": playlist.Slug, "name": playlist.Name,
+		"system": playlist.System, "ttl_days": playlist.TTLDays, "max_size": playlist.MaxSize,
+		"description": playlist.Description, "youtube_playlist_id": playlist.YoutubePlaylistID,
+	})
 }
 
 func (c *postgresClient) UpdatePlaylist(ctx context.Context, playlist *models.Playlist) error {
-	_, err := playlist.Update(ctx, c.db, boil.Whitelist(
-		models.PlaylistColumns.Name,
-		models.PlaylistColumns.Description,
-		models.PlaylistColumns.YoutubePlaylistID,
-		models.PlaylistColumns.UpdatedAt,
-	))
+	playlist.UpdatedAt = time.Now().UTC()
+	_, err := db.Table("playlists").WhereEq("id", playlist.ID).Update(c.context(ctx), db.Values{
+		"name": playlist.Name, "description": playlist.Description,
+		"youtube_playlist_id": playlist.YoutubePlaylistID, "updated_at": playlist.UpdatedAt,
+	})
 	return err
 }
 
 func (c *postgresClient) DeletePlaylist(ctx context.Context, playlistID string) error {
-	playlist, err := models.FindPlaylist(ctx, c.db, playlistID)
-	if err != nil {
-		return errors.Wrap(err, "failed to find playlist")
+	deleted, err := db.Table("playlists").WhereEq("id", playlistID).Delete(c.context(ctx))
+	if err == nil && deleted == 0 {
+		return errors.Wrap(sql.ErrNoRows, "failed to find playlist")
 	}
-	_, err = playlist.Delete(ctx, c.db)
 	return err
 }
 
@@ -138,49 +138,25 @@ func (c *postgresClient) DeletePlaylist(ctx context.Context, playlistID string) 
 // as one change, serialized with other changes to the same playlist.
 func (c *postgresClient) AddPlaylistItem(ctx context.Context, playlistID, videoID string) error {
 	return c.immediate(ctx, "playlist:"+playlistID, func(conn *stateConn) error {
-		playlist, err := models.FindPlaylist(ctx, conn, playlistID)
+		maxSize, err := db.Table("playlists").On(conn).WhereEq("id", playlistID).Value[sql.NullInt64](ctx, "max_size")
 		if err != nil {
 			return errors.Wrap(err, "failed to find playlist")
 		}
 
-		if playlist.MaxSize.Valid && playlist.MaxSize.Int64 > 0 {
-			count, err := models.PlaylistItems(
-				qm.Where(models.PlaylistItemColumns.PlaylistID+"=?", playlistID),
-			).Count(ctx, conn)
+		if maxSize.Valid && maxSize.Int64 > 0 {
+			// Keep only the newest items that will fit alongside the new video.
+			items := db.Table("playlist_items").On(conn).WhereEq("playlist_id", playlistID)
+			oldest := items.Select("id").OrderByDesc("created_at").OrderByDesc("id").Offset(int(maxSize.Int64 - 1))
+			_, err := items.WhereIn("id", oldest).Delete(ctx)
 			if err != nil {
-				return errors.Wrap(err, "failed to count playlist items")
-			}
-
-			if count >= playlist.MaxSize.Int64 {
-				toRemove := count - playlist.MaxSize.Int64 + 1
-				oldestItems, err := models.PlaylistItems(
-					qm.Where(models.PlaylistItemColumns.PlaylistID+"=?", playlistID),
-					qm.OrderBy(models.PlaylistItemColumns.CreatedAt+" ASC"),
-					qm.Limit(int(toRemove)),
-				).All(ctx, conn)
-				if err != nil {
-					return errors.Wrap(err, "failed to find oldest items")
-				}
-				for _, item := range oldestItems {
-					_, err := item.Delete(ctx, conn)
-					if err != nil {
-						return errors.Wrap(err, "failed to delete oldest item")
-					}
-				}
+				return errors.Wrap(err, "failed to delete oldest items")
 			}
 		}
 
-		var maxPos sql.NullInt64
-		if err := conn.QueryRowContext(ctx, "SELECT MAX(position) FROM playlist_items WHERE playlist_id = $1", playlistID).Scan(&maxPos); err != nil {
-			return errors.Wrap(err, "failed to get max position")
-		}
-
-		item := &models.PlaylistItem{
-			PlaylistID: playlistID,
-			VideoID:    videoID,
-			Position:   maxPos.Int64 + 1,
-		}
-		return item.Insert(ctx, conn, boil.Infer())
+		_, err = conn.ExecContext(ctx, `INSERT INTO playlist_items (id, created_at, updated_at, playlist_id, video_id, position)
+			SELECT $1, $2, $2, $3, $4, COALESCE(MAX(position), 0) + 1 FROM playlist_items WHERE playlist_id=$3`,
+			ensureID(""), time.Now().UTC(), playlistID, videoID)
+		return err
 	})
 }
 
@@ -189,117 +165,122 @@ func lockPlaylist(ctx context.Context, conn *stateConn, playlistID string) error
 	return err
 }
 
+// AppendImportedPlaylistItems takes distinct IDs in remote order. Filter out
+// concurrent additions before numbering rows, and keep partial imports retryable.
+func (c *postgresClient) AppendImportedPlaylistItems(ctx context.Context, playlistID string, videoIDs []string, complete bool) (int, error) {
+	itemIDs := make([]string, len(videoIDs))
+	for i := range itemIDs {
+		itemIDs[i] = ensureID("")
+	}
+	var added int64
+	err := c.immediate(ctx, "playlist:"+playlistID, func(conn *stateConn) error {
+		if len(videoIDs) > 0 {
+			result, err := conn.ExecContext(ctx, `INSERT INTO playlist_items (id, created_at, updated_at, playlist_id, video_id, position)
+				SELECT incoming.id, now(), now(), $1, incoming.video_id,
+					(SELECT COALESCE(MAX(position), -1) FROM playlist_items WHERE playlist_id = $1)
+					+ row_number() OVER (ORDER BY incoming.ord)
+				FROM unnest($2::text[], $3::text[]) WITH ORDINALITY AS incoming(id, video_id, ord)
+				WHERE NOT EXISTS (SELECT 1 FROM playlist_items WHERE playlist_id = $1 AND video_id = incoming.video_id)
+				ON CONFLICT (playlist_id, video_id) DO NOTHING`, playlistID, itemIDs, videoIDs)
+			if err != nil {
+				return err
+			}
+			added, err = result.RowsAffected()
+			if err != nil {
+				return err
+			}
+		}
+		if !complete {
+			return nil
+		}
+		_, err := db.Table("playlists").On(conn).WhereEq("id", playlistID).Update(ctx, db.Values{"updated_at": db.Raw("clock_timestamp()")})
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	return int(added), nil
+}
+
 func (c *postgresClient) AddPlaylistItemAtPosition(ctx context.Context, playlistID, videoID string, position int) error {
 	// Ignore duplicates for idempotent imports
-	_, err := c.db.ExecContext(ctx,
-		"INSERT INTO playlist_items (id, created_at, updated_at, playlist_id, video_id, position) VALUES ($1, now(), now(), $2, $3, $4) ON CONFLICT DO NOTHING",
-		ensureID(""), playlistID, videoID, position,
-	)
+	_, err := db.Table("playlist_items").InsertOrIgnore(c.context(ctx), db.Values{
+		"id": ensureID(""), "created_at": db.Raw("now()"), "updated_at": db.Raw("now()"),
+		"playlist_id": playlistID, "video_id": videoID, "position": position,
+	})
 	return err
 }
 
 func (c *postgresClient) RemovePlaylistItem(ctx context.Context, playlistID, videoID string) error {
-	_, err := models.PlaylistItems(
-		qm.Where(models.PlaylistItemColumns.PlaylistID+"=?", playlistID),
-		qm.Where(models.PlaylistItemColumns.VideoID+"=?", videoID),
-	).DeleteAll(ctx, c.db)
+	_, err := db.Table("playlist_items").WhereEq("playlist_id", playlistID).WhereEq("video_id", videoID).Delete(c.context(ctx))
 	return err
 }
 
 func (c *postgresClient) GetPlaylistItems(ctx context.Context, playlistID string, o ...PlaylistItemQuery) ([]*models.PlaylistItem, error) {
 	opts := playlistItemQuerySlice(o).opts()
-
-	sb := sqlbuilder.
-		Select("*").
-		From(models.TableNames.PlaylistItems)
-	sb = sb.Where(sb.EQ(models.PlaylistItemColumns.PlaylistID, playlistID))
-
+	query := db.Table("playlist_items").WhereEq("playlist_id", playlistID)
 	if opts.orderByPosition {
-		sb = sb.OrderByAsc(models.PlaylistItemColumns.Position).OrderByAsc(models.PlaylistItemColumns.ID)
+		query = query.OrderBy("position").OrderBy("id")
 	} else {
-		sb = sb.OrderByDesc(models.PlaylistItemColumns.CreatedAt).OrderByDesc(models.PlaylistItemColumns.ID)
+		query = query.OrderByDesc("created_at").OrderByDesc("id")
 	}
 
 	if opts.limit > 0 {
-		sb = sb.Limit(opts.limit)
+		query = query.Limit(opts.limit)
 	}
 	if opts.offset > 0 {
-		sb = sb.Offset(opts.offset)
+		query = query.Offset(opts.offset)
 	}
 
-	q, args := sb.Build()
-	items, err := models.PlaylistItems(qm.SQL(q, args...)).All(ctx, c.db)
+	items, err := getPointers[models.PlaylistItem](c.context(ctx), query)
+	if err != nil || !opts.withVideo || len(items) == 0 {
+		return items, err
+	}
+
+	ids := make([]string, len(items))
+	byVideo := make(map[string]*models.PlaylistItem, len(items))
+	for i, item := range items {
+		ids[i] = item.VideoID
+		byVideo[item.VideoID] = item
+		item.R = &models.PlaylistItemRelations{}
+	}
+	videoOpts := []VideoQuery{Video.ID(ids...)}
+	if opts.withChannel {
+		videoOpts = append(videoOpts, Video.WithChannel())
+	}
+	videos, err := c.FindVideos(ctx, videoOpts...)
 	if err != nil {
-		return nil, err
+		return nil, errors.Wrap(err, "failed to load videos")
 	}
-
-	if opts.withVideo {
-		itemsSlice := []*models.PlaylistItem(items)
-		err := models.PlaylistItem{}.L.LoadVideo(ctx, c.db, false, &itemsSlice, nil)
-		if err != nil {
-			return nil, errors.Wrap(err, "failed to load videos")
-		}
-
-		if opts.withChannel {
-			var videos []*models.Video
-			for _, item := range items {
-				if item.R != nil && item.R.Video != nil {
-					videos = append(videos, item.R.Video)
-				}
-			}
-			if len(videos) > 0 {
-				err := models.Video{}.L.LoadChannel(ctx, c.db, false, &videos, nil)
-				if err != nil {
-					return nil, errors.Wrap(err, "failed to load channels")
-				}
-			}
-		}
+	for _, video := range videos {
+		byVideo[video.ID].R.Video = video
 	}
 
 	return items, nil
 }
 
 func (c *postgresClient) GetPlaylistItemCount(ctx context.Context, playlistID string) (int64, error) {
-	return models.PlaylistItems(
-		qm.Where(models.PlaylistItemColumns.PlaylistID+"=?", playlistID),
-	).Count(ctx, c.db)
+	count, err := db.Table("playlist_items").WhereEq("playlist_id", playlistID).Count(c.context(ctx))
+	return int64(count), err
 }
 
 func (c *postgresClient) GetPlaylistFirstVideoID(ctx context.Context, playlistID string) (string, error) {
-	item, err := models.PlaylistItems(
-		qm.Where(models.PlaylistItemColumns.PlaylistID+"=?", playlistID),
-		qm.OrderBy(models.PlaylistItemColumns.Position+" ASC"),
-		qm.Limit(1),
-	).One(ctx, c.db)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return "", nil
-		}
-		return "", err
+	id, err := db.Table("playlist_items").WhereEq("playlist_id", playlistID).
+		OrderBy("position").OrderBy("id").Value[string](c.context(ctx), "video_id")
+	if db.IsNotFound(err) {
+		return "", nil
 	}
-	return item.VideoID, nil
+	return id, err
 }
 
 func (c *postgresClient) GetPlaylistItemByVideoID(ctx context.Context, playlistID, videoID string) (*models.PlaylistItem, error) {
-	return models.PlaylistItems(
-		qm.Where(models.PlaylistItemColumns.PlaylistID+"=?", playlistID),
-		qm.Where(models.PlaylistItemColumns.VideoID+"=?", videoID),
-	).One(ctx, c.db)
+	return oneRecord(db.Table("playlist_items").WhereEq("playlist_id", playlistID).
+		WhereEq("video_id", videoID).First[models.PlaylistItem](c.context(ctx)))
 }
 
 func (c *postgresClient) GetMaxPlaylistItemPosition(ctx context.Context, playlistID string) (int, error) {
-	var maxPos sql.NullInt64
-	err := c.db.QueryRowContext(ctx,
-		"SELECT MAX(position) FROM playlist_items WHERE playlist_id = $1",
-		playlistID,
-	).Scan(&maxPos)
-	if err != nil {
-		return 0, err
-	}
-	if !maxPos.Valid {
-		return 0, nil
-	}
-	return int(maxPos.Int64), nil
+	position, err := db.Table("playlist_items").WhereEq("playlist_id", playlistID).Max[sql.NullInt64](c.context(ctx), "position")
+	return int(position.Int64), err
 }
 
 func (c *postgresClient) SwapPlaylistItemPositions(ctx context.Context, playlistID, videoID, direction string) error {
@@ -307,64 +288,52 @@ func (c *postgresClient) SwapPlaylistItemPositions(ctx context.Context, playlist
 		return errors.New("invalid move direction")
 	}
 	return c.immediate(ctx, "playlist:"+playlistID, func(conn *stateConn) error {
-		var itemID string
-		var position int64
-		if err := conn.QueryRowContext(ctx, "SELECT id,position FROM playlist_items WHERE playlist_id=$1 AND video_id=$2", playlistID, videoID).Scan(&itemID, &position); err != nil {
+		items := db.Table("playlist_items").On(conn).WhereEq("playlist_id", playlistID)
+		positions := items.Select("id", "position")
+		item, err := oneRecord(positions.WhereEq("video_id", videoID).First[models.PlaylistItem](ctx))
+		if err != nil {
 			return err
 		}
-		query := "SELECT id,position FROM playlist_items WHERE playlist_id=$1 AND position<$2 ORDER BY position DESC,id DESC LIMIT 1"
+		query := positions.WhereLt("position", item.Position).OrderByDesc("position").OrderByDesc("id")
 		if direction == "down" {
-			query = "SELECT id,position FROM playlist_items WHERE playlist_id=$1 AND position>$2 ORDER BY position ASC,id ASC LIMIT 1"
+			query = positions.WhereGt("position", item.Position).OrderBy("position").OrderBy("id")
 		}
-		var neighborID string
-		var neighborPosition int64
-		if err := conn.QueryRowContext(ctx, query, playlistID, position).Scan(&neighborID, &neighborPosition); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
+		neighbor, err := query.First[models.PlaylistItem](ctx)
+		if db.IsNotFound(err) {
+			return nil
+		}
+		if err != nil {
 			return err
 		}
-		if _, err := conn.ExecContext(ctx, "UPDATE playlist_items SET position=$1,updated_at=now() WHERE id=$2", neighborPosition, itemID); err != nil {
+		_, err = items.WhereIn("id", []string{item.ID, neighbor.ID}).Update(ctx, db.Values{
+			"position":   db.Raw("CASE WHEN id = ? THEN ?::bigint ELSE ?::bigint END", item.ID, neighbor.Position, item.Position),
+			"updated_at": db.Raw("now()"),
+		})
+		if err != nil {
 			return err
 		}
-		if _, err := conn.ExecContext(ctx, "UPDATE playlist_items SET position=$1,updated_at=now() WHERE id=$2", position, neighborID); err != nil {
-			return err
-		}
-		_, err := conn.ExecContext(ctx, "UPDATE playlists SET updated_at=now() WHERE id=$1", playlistID)
+		_, err = db.Table("playlists").On(conn).WhereEq("id", playlistID).Update(ctx, db.Values{"updated_at": db.Raw("now()")})
 		return err
 	})
 }
 
 func (c *postgresClient) IsVideoInPlaylist(ctx context.Context, playlistID, videoID string) (bool, error) {
-	exists, err := models.PlaylistItems(
-		qm.Where(models.PlaylistItemColumns.PlaylistID+"=?", playlistID),
-		qm.Where(models.PlaylistItemColumns.VideoID+"=?", videoID),
-	).Exists(ctx, c.db)
-	return exists, err
+	return db.Table("playlist_items").WhereEq("playlist_id", playlistID).WhereEq("video_id", videoID).Exists(c.context(ctx))
 }
 
 func (c *postgresClient) CleanupExpiredPlaylistItems(ctx context.Context) (int64, error) {
-	playlists, err := models.Playlists(
-		qm.Where(models.PlaylistColumns.TTLDays+" IS NOT NULL"),
-	).All(ctx, c.db)
+	playlists, err := db.Table("playlists").Select("id", "ttl_days").WhereNotNull("ttl_days").Get[models.Playlist](c.context(ctx))
 	if err != nil {
 		return 0, errors.Wrap(err, "failed to get playlists with TTL")
 	}
 
 	var totalDeleted int64
 	for _, playlist := range playlists {
-		if !playlist.TTLDays.Valid {
-			continue
-		}
-
-		result, err := c.db.ExecContext(ctx,
-			"DELETE FROM playlist_items WHERE playlist_id = $1 AND created_at < now() - make_interval(days => $2::int)",
-			playlist.ID, playlist.TTLDays.Int64,
-		)
+		deleted, err := db.Table("playlist_items").WhereEq("playlist_id", playlist.ID).
+			WhereRaw("created_at < now() - make_interval(days => ?::int)", playlist.TTLDays.Int64).Delete(c.context(ctx))
 		if err != nil {
 			return totalDeleted, errors.Wrap(err, "failed to delete expired items")
 		}
-		deleted, _ := result.RowsAffected()
 		totalDeleted += deleted
 	}
 

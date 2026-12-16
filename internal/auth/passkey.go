@@ -85,11 +85,12 @@ func (u *User) UpdateCredential(credential webauthn.Credential) error {
 }
 
 type userStore struct {
-	db database.UsersClient
+	db       database.UsersClient
+	recorder *metrics.Recorder
 }
 
-func NewStore(db database.UsersClient) *userStore {
-	return &userStore{db: db}
+func NewStore(db database.UsersClient, recorder *metrics.Recorder) *userStore {
+	return &userStore{db: db, recorder: recorder}
 }
 
 func (s *userStore) GetUser(ctx context.Context, userID string) (User, error) {
@@ -150,7 +151,7 @@ func (s *userStore) NewUser(ctx context.Context, userID string, username string)
 func (s *userStore) CreateUser(ctx context.Context, user *User) error {
 	record, err := s.db.CreateUser(ctx, user.ID, user.Username)
 	if err != nil {
-		metrics.IncUserEvent("user_create", "error")
+		s.recorder.IncUserEvent("user_create", "error")
 		return err
 	}
 	user.User = record
@@ -168,27 +169,27 @@ func (s *userStore) CreateUser(ctx context.Context, user *User) error {
 
 		data, err := json.Marshal(c.Credential)
 		if err != nil {
-			metrics.IncUserEvent("user_create", "error")
+			s.recorder.IncUserEvent("user_create", "error")
 			return errors.Wrap(err, "failed to encode credential")
 		}
 		c.Passkey.Data = data
 
 		err = s.db.SaveUserPasskey(ctx, c.Passkey)
 		if err != nil {
-			metrics.IncUserEvent("user_create", "error")
+			s.recorder.IncUserEvent("user_create", "error")
 			return errors.Wrap(err, "failed to encode credential")
 		}
 		c.updated = false
 	}
 
-	metrics.IncUserEvent("user_create", "success")
+	s.recorder.IncUserEvent("user_create", "success")
 	return nil
 }
 
 func (s *userStore) SaveUser(ctx context.Context, user *User) error {
 	err := s.db.UpdateUser(ctx, user.User)
 	if err != nil {
-		metrics.IncUserEvent("user_update", "error")
+		s.recorder.IncUserEvent("user_update", "error")
 		return err
 	}
 
@@ -205,20 +206,20 @@ func (s *userStore) SaveUser(ctx context.Context, user *User) error {
 
 		data, err := json.Marshal(c.Credential)
 		if err != nil {
-			metrics.IncUserEvent("user_update", "error")
+			s.recorder.IncUserEvent("user_update", "error")
 			return errors.Wrap(err, "failed to encode credential")
 		}
 		c.Passkey.Data = data
 
 		err = s.db.SaveUserPasskey(ctx, c.Passkey)
 		if err != nil {
-			metrics.IncUserEvent("user_update", "error")
+			s.recorder.IncUserEvent("user_update", "error")
 			return errors.Wrap(err, "failed to encode credential")
 		}
 
 		c.updated = false
 	}
 
-	metrics.IncUserEvent("user_update", "success")
+	s.recorder.IncUserEvent("user_update", "success")
 	return nil
 }

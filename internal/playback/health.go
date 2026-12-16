@@ -11,8 +11,6 @@ import (
 	"time"
 )
 
-var healthVideos = [2]string{"jNQXAC9IVRw", "aqz-KE-bpKQ"}
-
 type healthState struct {
 	lastRequested time.Time
 	validUntil    time.Time
@@ -74,6 +72,7 @@ func (s *Service) healthy(ctx context.Context) bool {
 	return ok
 }
 func (s *Service) checkHealth(done chan struct{}, recovering, interior bool) {
+	const primary, secondary = "jNQXAC9IVRw", "aqz-KE-bpKQ"
 	// Each video gets its own budget so the second can distinguish a
 	// restricted probe video from a failure of extraction as a whole.
 	check := func(id string) bool {
@@ -81,10 +80,10 @@ func (s *Service) checkHealth(done chan struct{}, recovering, interior bool) {
 		defer cancel()
 		return s.probe(ctx, id, interior) == nil
 	}
-	first := check(healthVideos[0])
+	first := check(primary)
 	ok := first
 	if recovering || !first {
-		second := check(healthVideos[1])
+		second := check(secondary)
 		if recovering {
 			ok = first && second
 		} else {

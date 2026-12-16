@@ -23,6 +23,14 @@ Core functionality is complete and working reliably. Implemented in this reposit
 - Cached podcast sponsor scanning with optional OpenRouter transcript generation
 - Background cron jobs for cache and sync tasks
 
+## Go application
+
+Feedlr uses [Laravel Go](https://github.com/laravel/go), the application starter
+for `go.laravel.com` v0.4.0. `main.go` builds the database pool, provider clients,
+metrics and library once per application. The HTTP routes and scheduled jobs
+share those instances. Laravel's request guard reads Feedlr's existing
+`session_id` cookies so the web app and native clients can keep their sessions.
+
 ## Setup Examples
 
 ### 1. Local development (recommended)
@@ -30,7 +38,7 @@ Core functionality is complete and working reliably. Implemented in this reposit
 `task dev` runs:
 
 - Go with `-tags dev` (mock auth middleware)
-- Tailwind in watch mode
+- Vite with React hot updates
 
 Copy `.env.example` to `.env` and fill in the API credentials. Feedlr stores
 its data in Postgres; `docker compose up -d db` starts one that matches the
@@ -45,8 +53,9 @@ Run locally:
 
 ```bash
 docker compose up -d db
-npm install
-task migrate-apply
+npm ci
+npm --prefix web ci
+task migrate
 task dev
 ```
 
@@ -56,15 +65,15 @@ Notes:
 
 - YouTube playlist sync starts only when `YOUTUBE_OAUTH_CLIENT_ID`, `YOUTUBE_OAUTH_CLIENT_SECRET`, `YOUTUBE_OAUTH_REDIRECT_URL`, and `YOUTUBE_SYNC_ENCRYPTION_SECRET` are all set.
 - PodcastIndex credentials enable catalog search. Users can subscribe to a direct RSS feed URL without them.
-- The YouTube auth client may ask for device authentication on first run. Check the server logs.
+- Leave `YOUTUBE_API_KEY` empty to use podcasts and cached data. With a key, check the server logs for device authorization on first run.
+- Set `COOKIE_DOMAIN` to the public host, including any nonstandard port. It determines the passkey origin and the default `APP_URL`. `DB_MAX_CONNECTIONS` defaults to 10. Playlist sync needs at least two connections.
 
 ### 2. Production-style local run
 
 ```bash
-npm install
-go generate ./...
+task core
 npm run build
-go run .
+APP_ENV=production go run .
 ```
 
 Use this mode when you want the non-dev runtime behavior (passkeys + production middleware path).
@@ -72,18 +81,29 @@ Use this mode when you want the non-dev runtime behavior (passkeys + production 
 ## Common Commands
 
 ```bash
-# Development (Go + Tailwind watch)
+# Development (Go + Vite)
 task dev
 
-# Test suite
+# Tests use temporary databases on FEEDLR_TEST_DATABASE_URL.
 task test
+task check
 
-# Generate templ/sqlboiler artifacts
-task generate
+# Inspect registered routes and scheduled jobs after building assets
+go run . route:list
+go run . schedule:list
 
-# Apply DB migrations
-task migrate-apply
+# Apply pending migrations
+task migrate
 ```
+
+The production server runs Laravel's scheduler alongside HTTP. A separate
+`schedule:work` process isn't required. Only serving replicas own TV connections.
+
+Laravel applies the same SQL as the deployed Atlas init container. `migrate`
+recognizes existing Atlas tables. Keep using Atlas on deployments managed by
+Atlas. To move a Laravel-created database to Atlas, baseline its applied
+versions in Atlas first. Register new SQL files in `migrations.All` and run
+`task migrate-hash` so both runners stay in sync.
 
 ## Running several replicas
 

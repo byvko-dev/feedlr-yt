@@ -2,13 +2,13 @@ package database
 
 import (
 	"context"
+	"database/sql"
+	"time"
 
-	"github.com/aarondl/sqlboiler/v4/boil"
-	"github.com/aarondl/sqlboiler/v4/queries/qm"
+	"github.com/aarondl/null/v9"
 	"github.com/cufee/feedlr-yt/internal/database/models"
-	"github.com/doug-martin/goqu/v9"
-	"github.com/huandu/go-sqlbuilder"
 	"github.com/pkg/errors"
+	"go.laravel.com/db"
 )
 
 type VideosClient interface {
@@ -23,10 +23,10 @@ type VideoQuery func(o *videoQuery)
 type videoQuery struct {
 	withChannel bool
 	limit       int
-	id          []any
-	channels    []any
-	typesIn     []any
-	typesNotIn  []any
+	id          []string
+	channels    []string
+	typesIn     []string
+	typesNotIn  []string
 	columns     []string
 }
 
@@ -51,22 +51,22 @@ func (video) WithChannel() VideoQuery {
 }
 func (video) Channel(id ...string) VideoQuery {
 	return func(o *videoQuery) {
-		o.channels = append(o.channels, toAny(id)...)
+		o.channels = append(o.channels, id...)
 	}
 }
 func (video) TypeEq(types ...string) VideoQuery {
 	return func(o *videoQuery) {
-		o.typesIn = append(o.typesIn, toAny(types)...)
+		o.typesIn = append(o.typesIn, types...)
 	}
 }
 func (video) TypeNot(types ...string) VideoQuery {
 	return func(o *videoQuery) {
-		o.typesNotIn = append(o.typesNotIn, toAny(types)...)
+		o.typesNotIn = append(o.typesNotIn, types...)
 	}
 }
 func (video) ID(id ...string) VideoQuery {
 	return func(o *videoQuery) {
-		o.id = append(o.id, toAny(id)...)
+		o.id = append(o.id, id...)
 	}
 }
 func (video) Limit(limit int) VideoQuery {
@@ -82,78 +82,88 @@ func (video) Select(columns ...string) VideoQuery {
 
 func (c *postgresClient) GetVideoByID(ctx context.Context, id string, o ...VideoQuery) (*models.Video, error) {
 	opts := videoQuerySlice(o).opts()
-
-	video, err := models.FindVideo(ctx, c.db, id)
+	v, err := oneRecord(db.Table("videos").Find[models.Video](c.context(ctx), id))
 	if err != nil {
 		return nil, err
 	}
-
 	if opts.withChannel {
-		err := video.L.LoadChannel(ctx, c.db, true, video, nil)
-		if err != nil {
-			return nil, errors.Wrap(err, "failed to load video channel")
+		if err := c.loadVideoChannels(ctx, []*models.Video{v}); err != nil {
+			return nil, err
 		}
 	}
-
-	return video, nil
+	return v, nil
 }
 
 func (c *postgresClient) FindVideos(ctx context.Context, o ...VideoQuery) ([]*models.Video, error) {
 	opts := videoQuerySlice(o).opts()
-
-	columns := []any{goqu.Star()}
-	if opts.columns != nil {
-		columns = toAny(opts.columns)
-	}
-
-	sql := goqu.From(models.TableNames.Videos).
-		Select(columns...).
-		Order(
-			goqu.I(models.VideoColumns.PublishedAt).Desc(),
-			goqu.I(models.VideoColumns.CreatedAt).Desc(),
-			goqu.I(models.VideoColumns.ID).Desc(),
-		)
+	query := db.Table("videos").Select(opts.columns...).
+		OrderByDesc("published_at").OrderByDesc("created_at").OrderByDesc("id")
 	if opts.limit > 0 {
-		sql = sql.Limit(uint(opts.limit))
+		query = query.Limit(opts.limit)
 	}
-
 	if opts.channels != nil {
-		sql = sql.Where(goqu.I(models.VideoColumns.ChannelID).In(opts.channels...))
+		query = query.WhereIn("channel_id", opts.channels)
 	}
 	if opts.typesIn != nil {
-		sql = sql.Where(goqu.I(models.VideoColumns.Type).In(opts.typesIn...))
+		query = query.WhereIn("type", opts.typesIn)
 	}
 	if opts.typesNotIn != nil {
-		sql = sql.Where(goqu.I(models.VideoColumns.Type).NotIn(opts.typesNotIn...))
+		query = query.WhereNotIn("type", opts.typesNotIn)
 	}
 	if opts.id != nil {
-		sql = sql.Where(goqu.I(models.VideoColumns.ID).In(opts.id...))
+		query = query.WhereIn("id", opts.id)
 	}
-
-	var err error
-	var videos []*models.Video
-	q, a, err := sql.ToSQL()
+	videos, err := getPointers[models.Video](c.context(ctx), query)
 	if err != nil {
 		return nil, err
 	}
-	videos, err = models.Videos(qm.SQL(q, a...)).All(ctx, c.db)
-	if err != nil {
-		return nil, err
-	}
-
 	if opts.withChannel {
-		err := models.Video{}.L.LoadChannel(ctx, c.db, false, &videos, nil)
-		if err != nil {
-			return nil, errors.Wrap(err, "failed to load video channel")
+		if err := c.loadVideoChannels(ctx, videos); err != nil {
+			return nil, err
 		}
 	}
-
 	return videos, nil
 }
 
-func (c *postgresClient) UpsertVideos(ctx context.Context, videos ...*models.Video) error {
+func (c *postgresClient) loadVideoChannels(ctx context.Context, videos []*models.Video) error {
+	channels := make(map[string]*models.Channel)
 	for _, v := range videos {
-		err := v.Upsert(ctx, c.db, true, []string{models.VideoColumns.ID}, boil.Blacklist(models.VideoColumns.CreatedAt), boil.Infer())
+		channels[v.ChannelID] = nil
+	}
+	if err := c.loadRelatedChannels(ctx, channels, false); err != nil {
+		return errors.Wrap(err, "failed to load video channel")
+	}
+	for _, v := range videos {
+		ch := channels[v.ChannelID]
+		v.R = &models.VideoRelations{Channel: ch}
+		if ch != nil {
+			ch.R.Videos = append(ch.R.Videos, v)
+		}
+	}
+	return nil
+}
+
+func (c *postgresClient) UpsertVideos(ctx context.Context, videos ...*models.Video) error {
+	ctx = c.context(ctx)
+	for _, v := range videos {
+		if v == nil {
+			return errors.New("no video provided for upsert")
+		}
+		v.ID = ensureID(v.ID)
+		v.UpdatedAt = time.Now().UTC()
+		if v.CreatedAt.IsZero() {
+			v.CreatedAt = v.UpdatedAt
+		}
+		// A refresh must keep the original creation time, including on the caller's model.
+		err := db.SelectOneInto(ctx, v, `
+			INSERT INTO videos (id, created_at, updated_at, title, description, duration, published_at, private, type, media_url, channel_id)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT (id) DO UPDATE SET
+				updated_at = excluded.updated_at, title = excluded.title, description = excluded.description,
+				duration = excluded.duration, published_at = excluded.published_at, private = excluded.private,
+				type = excluded.type, media_url = excluded.media_url, channel_id = excluded.channel_id
+			RETURNING created_at`, v.ID, v.CreatedAt, v.UpdatedAt, v.Title, v.Description, v.Duration,
+			v.PublishedAt, v.Private, v.Type, v.MediaURL, v.ChannelID)
 		if err != nil {
 			return err
 		}
@@ -162,11 +172,10 @@ func (c *postgresClient) UpsertVideos(ctx context.Context, videos ...*models.Vid
 }
 
 func (c *postgresClient) TouchVideoUpdatedAt(ctx context.Context, id string) error {
-	video, err := models.FindVideo(ctx, c.db, id)
-	if err != nil {
-		return err
+	updated, err := db.Table("videos").WhereEq("id", id).Update(c.context(ctx), db.Values{"updated_at": time.Now().UTC()})
+	if err == nil && updated == 0 {
+		return sql.ErrNoRows
 	}
-	_, err = video.Update(ctx, c.db, boil.Whitelist(models.VideoColumns.UpdatedAt))
 	return err
 }
 
@@ -177,86 +186,64 @@ type ViewsClient interface {
 	UpsertView(ctx context.Context, view *models.View) error
 }
 
+func userViewsQuery(userID string, limit int) *db.Query {
+	query := db.Table("views").Select("views.*").WhereEq("views.user_id", userID).
+		OrderByDesc("views.updated_at").OrderByDesc("views.id")
+	if limit > 0 {
+		query = query.Limit(limit)
+	}
+	return query
+}
+
 func (c *postgresClient) GetUserViews(ctx context.Context, userID string, videoID ...string) ([]*models.View, error) {
-	sql := sqlbuilder.
-		Select("*").
-		From(models.TableNames.Views)
-
-	where := []string{sql.EQ(models.ViewColumns.UserID, userID)}
+	query := userViewsQuery(userID, 0)
 	if videoID != nil {
-		sql = sql.Where(sql.In(models.ViewColumns.VideoID, toAny(videoID)...))
+		query = query.WhereIn("video_id", videoID)
 	}
-	sql = sql.Where(sql.And(where...))
-	sql = sql.OrderByDesc(models.ViewColumns.UpdatedAt).OrderByDesc(models.ViewColumns.ID)
-
-	q, a := sql.Build()
-	views, err := models.Views(qm.SQL(q, a...)).All(ctx, c.db)
-	if err != nil {
-		return nil, err
-	}
-
-	return views, nil
+	return getPointers[models.View](c.context(ctx), query)
 }
 
 func (c *postgresClient) GetRecentUserViews(ctx context.Context, userID string, limit int) ([]*models.View, error) {
-	sql := sqlbuilder.
-		Select("*").
-		From(models.TableNames.Views)
-
-	sql = sql.Where(sql.EQ(models.ViewColumns.UserID, userID))
-	sql = sql.OrderByDesc(models.ViewColumns.UpdatedAt).OrderByDesc(models.ViewColumns.ID)
-	if limit > 0 {
-		sql = sql.Limit(limit)
-	}
-
-	q, a := sql.Build()
-	views, err := models.Views(qm.SQL(q, a...)).All(ctx, c.db)
-	if err != nil {
-		return nil, err
-	}
-
-	return views, nil
+	return getPointers[models.View](c.context(ctx), userViewsQuery(userID, limit))
 }
 
 // GetRecentUserViewsForVideoType filters views through their videos before
 // applying the limit, so each source-specific recent feed is complete.
 func (c *postgresClient) GetRecentUserViewsForVideoType(ctx context.Context, userID, videoType string, exclude bool, limit int) ([]*models.View, error) {
-	viewsTable := goqu.T(models.TableNames.Views)
-	videosTable := goqu.T(models.TableNames.Videos)
-	videoTypeCondition := videosTable.Col(models.VideoColumns.Type).Eq(videoType)
+	query := userViewsQuery(userID, limit).Join("videos", "views.video_id", "=", "videos.id")
 	if exclude {
-		videoTypeCondition = videosTable.Col(models.VideoColumns.Type).Neq(videoType)
+		query = query.WhereNe("videos.type", videoType)
+	} else {
+		query = query.WhereEq("videos.type", videoType)
 	}
-
-	query := goqu.
-		From(viewsTable).
-		Select(viewsTable.Col("*")).
-		InnerJoin(videosTable, goqu.On(viewsTable.Col(models.ViewColumns.VideoID).Eq(videosTable.Col(models.VideoColumns.ID)))).
-		Where(
-			viewsTable.Col(models.ViewColumns.UserID).Eq(userID),
-			videoTypeCondition,
-		).
-		Order(viewsTable.Col(models.ViewColumns.UpdatedAt).Desc(), viewsTable.Col(models.ViewColumns.ID).Desc())
-	if limit > 0 {
-		query = query.Limit(uint(limit))
-	}
-
-	q, a, err := query.ToSQL()
-	if err != nil {
-		return nil, err
-	}
-	views, err := models.Views(qm.SQL(q, a...)).All(ctx, c.db)
-	if err != nil {
-		return nil, err
-	}
-	return views, nil
+	return getPointers[models.View](c.context(ctx), query)
 }
 
 // UpsertView is one statement, so concurrent first views of a video from
 // different replicas update the same row instead of failing on its unique index.
 func (c *postgresClient) UpsertView(ctx context.Context, view *models.View) error {
-	return view.Upsert(ctx, c.db, true,
-		[]string{models.ViewColumns.VideoID, models.ViewColumns.UserID},
-		boil.Whitelist(models.ViewColumns.Progress, models.ViewColumns.UpdatedAt, models.ViewColumns.Hidden),
-		boil.Infer())
+	if view == nil {
+		return errors.New("no view provided for upsert")
+	}
+	view.ID = ensureID(view.ID)
+	view.UpdatedAt = time.Now().UTC()
+	if view.CreatedAt.IsZero() {
+		view.CreatedAt = view.UpdatedAt
+	}
+	// An omitted hidden flag defaults to false; an explicit NULL stays NULL.
+	hidden := view.Hidden
+	if hidden == (null.Bool{}) {
+		hidden = null.BoolFrom(false)
+	}
+	err := db.SelectOneInto(c.context(ctx), view, `
+		INSERT INTO views (id, created_at, updated_at, user_id, video_id, progress, hidden)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (video_id, user_id) DO UPDATE SET
+			progress = excluded.progress, updated_at = excluded.updated_at, hidden = excluded.hidden
+		RETURNING id, created_at`, view.ID, view.CreatedAt, view.UpdatedAt, view.UserID,
+		view.VideoID, view.Progress, hidden)
+	if err == nil {
+		view.Hidden = hidden
+	}
+	return err
 }

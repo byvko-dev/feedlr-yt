@@ -1,7 +1,6 @@
 package youtube
 
 import (
-	"context"
 	"encoding/json"
 	"io"
 	"math"
@@ -14,6 +13,10 @@ import (
 
 const storyboardTemplate = "https://i.ytimg.com/sb/abcdefghijk/storyboard3_L$L/$N.jpg?keep=value&sigh=old"
 
+func chapterStoryboardThumbnails(chapters []Chapter, spec string, duration float64) []Chapter {
+	return storyboardChapterThumbnails(chapters, parseStoryboard(spec, duration))
+}
+
 func TestVideoTimelineIncludesEveryStoryboardSheetWithoutChapters(t *testing.T) {
 	player := map[string]any{
 		"videoDetails": map[string]any{"videoId": "abcdefghijk", "lengthSeconds": "123", "shortDescription": "No chapter timestamps"},
@@ -25,14 +28,14 @@ func TestVideoTimelineIncludesEveryStoryboardSheetWithoutChapters(t *testing.T) 
 	}
 	page := `<script>var ytInitialPlayerResponse = ` + string(encoded) + `;</script>`
 	calls := 0
-	c := &client{http: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+	c := &Client{http: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		calls++
 		if r.URL.Host != "www.youtube.com" || r.Header.Get("Authorization") != "" {
 			t.Fatalf("timeline must use the public watch page: %s", r.URL)
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(page)), Header: make(http.Header)}, nil
 	})}}
-	timeline, err := c.GetVideoTimeline(context.Background(), "abcdefghijk", 99)
+	timeline, err := c.GetVideoTimeline(t.Context(), "abcdefghijk", 99)
 	if err != nil || calls != 1 || len(timeline.Chapters) != 0 || timeline.Storyboard == nil {
 		t.Fatalf("storyboard-only timeline missing: %+v, %v, calls %d", timeline, err, calls)
 	}

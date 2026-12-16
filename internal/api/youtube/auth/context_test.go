@@ -21,8 +21,8 @@ func TestNewWebPlayerRequestContext(t *testing.T) {
 	}
 
 	is := is.New(t)
-	client := Client{http: http.DefaultClient}
-	context, err := client.newWebPlayerRequestContext(context.Background())
+	client := Client{http: &http.Client{Timeout: 15 * time.Second}}
+	context, err := client.newWebPlayerRequestContext(t.Context())
 	is.NoErr(err)
 
 	prepared, err := context.ForVideo("token", "video-1")
@@ -30,7 +30,7 @@ func TestNewWebPlayerRequestContext(t *testing.T) {
 
 	data, err := io.ReadAll(prepared)
 	is.NoErr(err)
-	println(string(data))
+	is.True(len(data) > 0)
 }
 
 func TestUserAgentsAreValid(t *testing.T) {
@@ -68,7 +68,7 @@ func TestWebPlayerContextFetchHonorsCancellation(t *testing.T) {
 	// Redirect only this test client's transport, without changing the shared
 	// YouTube URL or making any external requests.
 	client := Client{http: &http.Client{Transport: contextTestTransport{server.Client().Transport, server.URL}}}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {

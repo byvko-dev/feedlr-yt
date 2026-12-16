@@ -28,12 +28,6 @@ type Storyboard struct {
 	Sheets   []string `json:"sheets"`
 }
 
-// chapterStoryboardThumbnails maps chapter starts to individual frames in a
-// YouTube storyboard sheet. A missing or malformed spec preserves thumbnails.
-func chapterStoryboardThumbnails(chapters []Chapter, spec string, duration float64) []Chapter {
-	return storyboardChapterThumbnails(chapters, parseStoryboard(spec, duration))
-}
-
 func storyboardChapterThumbnails(chapters []Chapter, storyboard *Storyboard) []Chapter {
 	if storyboard == nil {
 		return chapters

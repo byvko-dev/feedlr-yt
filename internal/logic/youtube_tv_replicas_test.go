@@ -17,6 +17,7 @@ import (
 // tvReplicas returns two services sharing one database, as two replicas would.
 func tvReplicas(t *testing.T, loungeURL string, client *http.Client) (a, b *YouTubeTVSyncService, db database.Client) {
 	t.Helper()
+	t.Setenv("YOUTUBE_SYNC_ENCRYPTION_SECRET", "secret")
 	url := dbtest.URL(t)
 	services := make([]*YouTubeTVSyncService, 2)
 	clients := make([]database.Client, 2)
@@ -27,13 +28,11 @@ func tvReplicas(t *testing.T, loungeURL string, client *http.Client) (a, b *YouT
 		}
 		t.Cleanup(func() { db.Close() })
 		clients[i] = db
-		services[i] = &YouTubeTVSyncService{
-			db: db, replicas: db, replicaID: id,
-			crypto:  newYouTubeSyncCrypto("secret"),
-			lounge:  lounge.NewClientWithBaseURL(client, loungeURL),
-			metrics: &tvSyncMetrics{}, workers: map[string]*tvSyncWorker{},
-			reconnectMin: time.Hour, reconnectMax: time.Hour, noEventTimeout: time.Minute,
+		services[i], err = NewYouTubeTVSyncService(db, nil, nil, id, nil, nil)
+		if err != nil {
+			t.Fatal(err)
 		}
+		services[i].lounge = lounge.NewClientWithBaseURL(client, loungeURL, nil)
 		t.Cleanup(services[i].Shutdown)
 	}
 	ctx := context.Background()
@@ -53,8 +52,48 @@ func hasWorker(s *YouTubeTVSyncService, userID string) bool {
 	return ok
 }
 
+type pendingTVLease struct {
+	database.ReplicaClient
+	claiming chan struct{}
+	released chan struct{}
+}
+
+func (l *pendingTVLease) ClaimYouTubeTVSyncLease(ctx context.Context, _, _ string, _ time.Duration) (bool, error) {
+	close(l.claiming)
+	<-ctx.Done()
+	return true, nil // The claim committed just before cancellation.
+}
+
+func (l *pendingTVLease) ReleaseYouTubeTVSyncLease(context.Context, string, string) error {
+	close(l.released)
+	return nil
+}
+
+func TestTVShutdownReleasesInFlightClaim(t *testing.T) {
+	lease := &pendingTVLease{claiming: make(chan struct{}), released: make(chan struct{})}
+	s := &YouTubeTVSyncService{
+		db:       &mockTVSyncStore{account: &database.YouTubeTVSyncAccount{UserID: "viewer", SyncEnabled: true}},
+		replicas: lease, workers: map[string]*tvSyncWorker{},
+	}
+	s.kickConnectionTick()
+	select {
+	case <-lease.claiming:
+	case <-time.After(time.Second):
+		t.Fatal("kick never attempted a claim")
+	}
+	s.Shutdown()
+	select {
+	case <-lease.released:
+	default:
+		t.Fatal("shutdown returned before releasing the lease")
+	}
+	if hasWorker(s, "viewer") {
+		t.Fatal("worker outlived shutdown")
+	}
+}
+
 func TestTVSyncAccountRunsOnOneReplicaAndMovesOnShutdownOrDisable(t *testing.T) {
-	a, b, _ := tvReplicas(t, "http://127.0.0.1:1", http.DefaultClient)
+	a, b, _ := tvReplicas(t, "http://127.0.0.1:1", &http.Client{})
 	ctx := context.Background()
 
 	// Connecting fails (the token cannot be decrypted), so the worker keeps the
@@ -70,6 +109,9 @@ func TestTVSyncAccountRunsOnOneReplicaAndMovesOnShutdownOrDisable(t *testing.T) 
 	}
 
 	a.Shutdown()
+	if err := a.RunConnectionTick(ctx); err != nil || hasWorker(a, "viewer") {
+		t.Fatalf("stopped replica restarted a worker: %v", err)
+	}
 	if err := b.RunConnectionTick(ctx); err != nil {
 		t.Fatal(err)
 	}

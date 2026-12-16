@@ -92,6 +92,7 @@ func TestPodcastMergePreservesOverlappingSegments(t *testing.T) {
 }
 
 func TestPodcastDownloadBoundsAndRetry(t *testing.T) {
+	podcasts := NewPodcasts(nil, nil, nil)
 	for _, mode := range []string{"known oversized", "stream oversized", "empty", "retry", "terminal"} {
 		t.Run(mode, func(t *testing.T) {
 			calls := 0
@@ -118,7 +119,7 @@ func TestPodcastDownloadBoundsAndRetry(t *testing.T) {
 			}))
 			defer host.Close()
 			path := filepath.Join(t.TempDir(), "audio")
-			hash, err := downloadPodcastAudio(context.Background(), host.URL, path, 100)
+			hash, err := podcasts.downloadPodcastAudio(context.Background(), host.URL, path, 100)
 			if mode == "retry" {
 				if err != nil || len(hash) != 64 || calls != 3 {
 					t.Fatalf("retry: %s %v calls=%d", hash, err, calls)
@@ -132,7 +133,7 @@ func TestPodcastDownloadBoundsAndRetry(t *testing.T) {
 	defer host.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
-	if _, err := downloadPodcastAudio(ctx, host.URL, filepath.Join(t.TempDir(), "audio"), 100); err != context.DeadlineExceeded {
+	if _, err := podcasts.downloadPodcastAudio(ctx, host.URL, filepath.Join(t.TempDir(), "audio"), 100); err != context.DeadlineExceeded {
 		t.Fatalf("retry cancellation: %v", err)
 	}
 }
@@ -159,9 +160,10 @@ func TestPodcastFFmpegChunkEncodingAndOffsets(t *testing.T) {
 	if len(chunks) != 2 {
 		t.Fatalf("chunks: %+v", chunks)
 	}
+	podcasts := NewPodcasts(nil, nil, nil)
 	for i, chunk := range chunks {
 		chunk.Path = filepath.Join(dir, string(rune('a'+i))+".flac")
-		if err = convertPodcastChunk(ctx, input, chunk); err != nil {
+		if err = podcasts.convertPodcastChunk(ctx, input, chunk); err != nil {
 			t.Fatal(err)
 		}
 		output, err := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-show_entries", "stream=sample_rate,channels,bits_per_raw_sample:format=duration", "-of", "json", chunk.Path).Output()

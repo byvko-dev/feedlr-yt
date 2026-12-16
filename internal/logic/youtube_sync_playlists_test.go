@@ -314,7 +314,8 @@ func TestListPlaylistItemsDiscardsPartialPagesOnError(t *testing.T) {
 		api.playlists["large"] = append(api.playlists["large"], &ytv3.PlaylistItem{Id: strconv.Itoa(i)})
 	}
 	api.failPage = true
-	items, err := listPlaylistItems(context.Background(), service, "large", 50)
+	s := &YouTubeSyncService{}
+	items, err := s.listPlaylistItems(context.Background(), service, "large", 50)
 	if err == nil || len(items) != 0 {
 		t.Fatal("must not reconcile against incomplete remote contents")
 	}

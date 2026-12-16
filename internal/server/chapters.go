@@ -3,13 +3,14 @@ package server
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/cufee/feedlr-yt/internal/api/youtube"
-	"github.com/gofiber/fiber/v3"
+	"github.com/cufee/feedlr-yt/internal/playback"
+	"go.laravel.com/web"
 )
 
 type chapterCacheEntry struct {
@@ -25,6 +26,7 @@ type chapterFlight struct {
 // The cache bounds both stored metadata and simultaneous upstream requests.
 // A short failure TTL lets temporary blocks recover without retry storms.
 type chapterCache struct {
+	ctx     context.Context
 	mu      sync.Mutex
 	entries map[string]chapterCacheEntry
 	flights map[string]*chapterFlight
@@ -32,14 +34,15 @@ type chapterCache struct {
 	load    func(context.Context, string, float64, string) (youtube.VideoTimeline, error)
 }
 
-func newChapterCache() *chapterCache {
+func newChapterCache(ctx context.Context, yt *youtube.Client) *chapterCache {
 	return &chapterCache{
+		ctx:     ctx,
 		entries: make(map[string]chapterCacheEntry), flights: make(map[string]*chapterFlight), now: time.Now,
 		load: func(ctx context.Context, id string, duration float64, description string) (youtube.VideoTimeline, error) {
-			if youtube.DefaultClient == nil {
+			if yt == nil {
 				return youtube.VideoTimeline{}, errors.New("YouTube client unavailable")
 			}
-			return youtube.DefaultClient.GetVideoTimeline(ctx, id, duration)
+			return yt.GetVideoTimeline(ctx, id, duration)
 		},
 	}
 }
@@ -70,7 +73,7 @@ func (cache *chapterCache) get(ctx context.Context, id string, duration float64,
 }
 
 func (cache *chapterCache) fetch(id string, duration float64, description string, flight *chapterFlight) {
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(cache.ctx, 8*time.Second)
 	defer cancel()
 	timeline, err := cache.load(ctx, id, duration, description)
 	if len(timeline.Chapters) == 0 {
@@ -114,42 +117,36 @@ type chapterThumbnailClient interface {
 	GetChapterThumbnail(context.Context, string) ([]byte, string, error)
 }
 
-type chapterRoutes struct {
-	db              playbackDatabase
-	cache           *chapterCache
-	thumbnailClient chapterThumbnailClient
-}
-
-func (r chapterRoutes) chapters(c fiber.Ctx) error {
-	id := strings.Clone(c.Params("id"))
-	if !playbackVideoID.MatchString(id) {
-		return c.SendStatus(fiber.StatusBadRequest)
+func (m *Media) chapters(r *web.Request) *web.Response {
+	id := r.PathValue("id")
+	if !playback.ValidVideoID(id) {
+		return mediaStatus(http.StatusBadRequest)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 9*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 9*time.Second)
 	defer cancel()
-	video, err := r.db.GetVideoByID(ctx, id)
+	video, err := m.db.GetVideoByID(ctx, id)
 	if err != nil || video == nil {
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "video_unavailable"})
+		return web.JSON(map[string]string{"error": "video_unavailable"}).WithStatus(http.StatusServiceUnavailable)
 	}
 	if youtube.VideoType(video.Type) == youtube.VideoTypePodcastEpisode {
-		return c.SendStatus(fiber.StatusBadRequest)
+		return mediaStatus(http.StatusBadRequest)
 	}
-	timeline := r.cache.get(ctx, id, float64(video.Duration), video.Description)
+	timeline := m.cache.get(ctx, id, float64(video.Duration), video.Description)
 	if timeline.Chapters == nil {
 		timeline.Chapters = []youtube.Chapter{}
 	}
-	return c.JSON(timeline)
+	return web.JSON(timeline)
 }
 
-func (r chapterRoutes) thumbnail(c fiber.Ctx) error {
-	id := strings.Clone(c.Params("id"))
-	index, err := strconv.Atoi(c.Params("index"))
-	if !playbackVideoID.MatchString(id) || err != nil || index < 0 {
-		return c.SendStatus(fiber.StatusBadRequest)
+func (m *Media) thumbnail(r *web.Request) *web.Response {
+	id := r.PathValue("id")
+	index, err := strconv.Atoi(r.PathValue("index"))
+	if !playback.ValidVideoID(id) || err != nil || index < 0 {
+		return mediaStatus(http.StatusBadRequest)
 	}
-	chapters := r.cache.peek(id).Chapters
+	chapters := m.cache.peek(id).Chapters
 	if index >= len(chapters) {
-		return c.SendStatus(fiber.StatusNotFound)
+		return mediaStatus(http.StatusNotFound)
 	}
 	var image youtube.ChapterThumbnail
 	for _, candidate := range chapters[index].Thumbnails {
@@ -158,40 +155,35 @@ func (r chapterRoutes) thumbnail(c fiber.Ctx) error {
 		}
 	}
 	if image.URL == "" {
-		return c.SendStatus(fiber.StatusNotFound)
+		return mediaStatus(http.StatusNotFound)
 	}
-	return r.sendThumbnail(c, image.URL)
+	return m.sendThumbnail(r, image.URL)
 }
 
-func (r chapterRoutes) storyboardThumbnail(c fiber.Ctx) error {
-	id := strings.Clone(c.Params("id"))
-	index, err := strconv.Atoi(c.Params("index"))
-	if !playbackVideoID.MatchString(id) || err != nil || index < 0 {
-		return c.SendStatus(fiber.StatusBadRequest)
+func (m *Media) storyboardThumbnail(r *web.Request) *web.Response {
+	id := r.PathValue("id")
+	index, err := strconv.Atoi(r.PathValue("index"))
+	if !playback.ValidVideoID(id) || err != nil || index < 0 {
+		return mediaStatus(http.StatusBadRequest)
 	}
-	storyboard := r.cache.peek(id).Storyboard
+	storyboard := m.cache.peek(id).Storyboard
 	if storyboard == nil || index >= len(storyboard.Sheets) || storyboard.Sheets[index] == "" {
-		return c.SendStatus(fiber.StatusNotFound)
+		return mediaStatus(http.StatusNotFound)
 	}
-	return r.sendThumbnail(c, storyboard.Sheets[index])
+	return m.sendThumbnail(r, storyboard.Sheets[index])
 }
 
-func (r chapterRoutes) sendThumbnail(c fiber.Ctx, imageURL string) error {
-	client := r.thumbnailClient
-	if client == nil {
-		if youtube.DefaultClient == nil {
-			return c.SendStatus(fiber.StatusNotFound)
-		}
-		client = youtube.DefaultClient
+func (m *Media) sendThumbnail(r *web.Request, imageURL string) *web.Response {
+	if m.thumbnailClient == nil {
+		return mediaStatus(http.StatusNotFound)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	body, contentType, err := client.GetChapterThumbnail(ctx, imageURL)
+	body, contentType, err := m.thumbnailClient.GetChapterThumbnail(ctx, imageURL)
 	if err != nil {
-		return c.SendStatus(fiber.StatusBadGateway)
+		return mediaStatus(http.StatusBadGateway)
 	}
-	c.Set("Content-Type", contentType)
-	c.Set("X-Content-Type-Options", "nosniff")
-	c.Set("Cache-Control", "private, max-age=3600")
-	return c.Send(body)
+	return &web.Response{Status: http.StatusOK, Body: body, Header: http.Header{
+		"Content-Type": {contentType}, "X-Content-Type-Options": {"nosniff"}, "Cache-Control": {"private, max-age=3600"},
+	}}
 }

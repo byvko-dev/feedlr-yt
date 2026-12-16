@@ -3,42 +3,46 @@ package webapi
 import (
 	"context"
 	"crypto/subtle"
-	"strings"
+	"net/http"
 	"time"
 
-	"github.com/cufee/feedlr-yt/internal/logic"
-	"github.com/gofiber/fiber/v3"
-	"github.com/rs/zerolog/log"
+	"go.laravel.com/web"
 )
 
-func (a *API) youtubeCallback(c fiber.Ctx) error {
-	if logic.DefaultYouTubeSync == nil {
-		return fail(503, "youtube_sync_unavailable", "YouTube synchronization is not configured")
+func (a *API) youtubeCallback(r *web.Request) (*web.Response, error) {
+	service := a.sync
+	if service == nil {
+		return nil, fail(503, "youtube_sync_unavailable", "YouTube synchronization is not configured")
 	}
-	state := c.Cookies("youtube_sync_state")
-	c.Cookie(&fiber.Cookie{Name: "youtube_sync_state", Value: "", Path: "/", HTTPOnly: true, SameSite: "Lax", Expires: time.Unix(1, 0), MaxAge: -1})
-	expected := state + ":" + viewer(c)
-	if state == "" || subtle.ConstantTimeCompare([]byte(c.Query("state")), []byte(expected)) != 1 {
-		return fail(400, "invalid_oauth_state", "The YouTube connection request expired. Start again.")
+	// Consume the state cookie even when the provider or the state check fails.
+	expired := &http.Cookie{
+		Name: "youtube_sync_state", Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode,
+		Expires: time.Unix(1, 0), MaxAge: -1,
 	}
-	if c.Query("error") != "" {
-		return fail(400, "oauth_cancelled", "The YouTube connection was canceled")
+	reject := func(status int, code, message string) (*web.Response, error) {
+		return web.Fail(fail(status, code, message)).WithCookie(expired), nil
 	}
-	code := c.Query("code")
+	userID := viewer(r)
+	state := r.CookieValue("youtube_sync_state")
+	query := r.URL.Query()
+	expected := state + ":" + userID
+	if state == "" || subtle.ConstantTimeCompare([]byte(query.Get("state")), []byte(expected)) != 1 {
+		return reject(400, "invalid_oauth_state", "The YouTube connection request expired. Start again.")
+	}
+	if query.Get("error") != "" {
+		return reject(400, "oauth_cancelled", "The YouTube connection was canceled")
+	}
+	code := query.Get("code")
 	if code == "" {
-		return fail(400, "oauth_code_missing", "YouTube did not provide an authorization code")
+		return reject(400, "oauth_code_missing", "YouTube did not provide an authorization code")
 	}
-	service := logic.DefaultYouTubeSync
-	if err := service.CompleteOAuth(c.Context(), viewer(c), code); err != nil {
-		return fail(502, "oauth_failed", "YouTube could not be connected. Please try again.")
+	if err := service.CompleteOAuth(r, userID, code); err != nil {
+		return reject(502, "oauth_failed", "YouTube could not be connected. Please try again.")
 	}
-	userID := strings.Clone(viewer(c))
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	r.Background(func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		defer cancel()
-		if err := service.RunSyncForUser(ctx, userID); err != nil {
-			log.Warn().Err(err).Msg("initial YouTube synchronization failed")
-		}
-	}()
-	return c.Redirect().Status(303).To("/app/settings/youtube")
+		return service.RunSyncForUser(ctx, userID)
+	})
+	return web.Redirect("/app/settings/youtube").WithStatus(http.StatusSeeOther).WithCookie(expired), nil
 }

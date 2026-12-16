@@ -2,6 +2,8 @@ package logic
 
 import (
 	"errors"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -9,7 +11,32 @@ import (
 	"github.com/cufee/feedlr-yt/internal/api/sponsorblock"
 	"github.com/cufee/feedlr-yt/internal/api/youtube/lounge"
 	"github.com/cufee/feedlr-yt/internal/database"
+	"github.com/cufee/feedlr-yt/internal/metrics"
 )
+
+func TestTVSyncAndLoungeShareInjectedRecorder(t *testing.T) {
+	t.Setenv("YOUTUBE_SYNC_ENCRYPTION_SECRET", "secret")
+	recorder := metrics.New()
+	s, err := NewYouTubeTVSyncService(nil, nil, nil, "replica", nil, recorder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Shutdown)
+	if err := s.lounge.Subscribe(t.Context(), nil, nil); !errors.Is(err, lounge.ErrNotConnected) {
+		t.Fatalf("subscribe without session: %v", err)
+	}
+	s.recordDisconnect("viewer", tvSyncStateDisconnected, lounge.ErrNotConnected)
+	response := httptest.NewRecorder()
+	recorder.Handler().ServeHTTP(response, httptest.NewRequest("GET", "/metrics", nil))
+	for _, sample := range []string{
+		`feedlr_youtube_tv_calls_total{operation="subscribe",outcome="error"} 1`,
+		`feedlr_youtube_tv_sync_events_total{event="disconnect_disconnected",outcome="error"} 1`,
+	} {
+		if !strings.Contains(response.Body.String(), sample) {
+			t.Errorf("missing metric %s", sample)
+		}
+	}
+}
 
 func TestNormalizeSponsorSegments(t *testing.T) {
 	segments := []sponsorblock.Segment{

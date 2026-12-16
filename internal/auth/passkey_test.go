@@ -26,7 +26,7 @@ func TestLegacyPasskeyLoginUpdatesPersist(t *testing.T) {
 	if err := db.SaveUserPasskey(ctx, key); err != nil {
 		t.Fatal(err)
 	}
-	store := NewStore(db)
+	store := NewStore(db, nil)
 	user, err := store.GetUser(ctx, "test-user")
 	if err != nil {
 		t.Fatal(err)

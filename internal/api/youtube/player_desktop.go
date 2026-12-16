@@ -5,28 +5,25 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/cufee/feedlr-yt/internal/metrics"
 	"github.com/pkg/errors"
 	"github.com/rs/zerolog/log"
 )
 
 type DesktopPlayerResponse struct {
-	StreamingData      StreamingData             `json:"streamingData"`
-	PlayabilityStatus  DesktopPlayabilityStatus  `json:"playabilityStatus"`
-	PlayerVideoDetails DesktopPlayerVideoDetails `json:"videoDetails"`
-	Microformat        Microformat               `json:"microformat"`
+	StreamingData      StreamingData            `json:"streamingData"`
+	PlayabilityStatus  DesktopPlayabilityStatus `json:"playabilityStatus"`
+	PlayerVideoDetails PlayerVideoDetails       `json:"videoDetails"`
+	Microformat        Microformat              `json:"microformat"`
 }
 
 type DesktopPlayabilityStatus struct {
-	Status          string   `json:"status"`
-	Reason          string   `json:"reason"`
-	Messages        []string `json:"messages"`
-	PlayableInEmbed bool     `json:"playableInEmbed"`
+	Status   string   `json:"status"`
+	Reason   string   `json:"reason"`
+	Messages []string `json:"messages"`
 }
 
 func (s DesktopPlayabilityStatus) inferPrivate() bool {
@@ -58,31 +55,8 @@ func (s DesktopPlayabilityStatus) inferLoginRequiredError() bool {
 	return false
 }
 
-type DesktopPlayerVideoDetails struct {
-	VideoID           string    `json:"videoId"`
-	Title             string    `json:"title"`
-	LengthSeconds     string    `json:"lengthSeconds"`
-	ChannelID         string    `json:"channelId"`
-	IsOwnerViewing    bool      `json:"isOwnerViewing"`
-	ShortDescription  string    `json:"shortDescription"`
-	IsCrawlable       bool      `json:"isCrawlable"`
-	Thumbnail         Thumbnail `json:"thumbnail"`
-	AllowRatings      bool      `json:"allowRatings"`
-	ViewCount         string    `json:"viewCount"`
-	Author            string    `json:"author"`
-	IsPrivate         bool      `json:"isPrivate"`
-	IsUnpluggedCorpus bool      `json:"isUnpluggedCorpus"`
-	IsLive            bool      `json:"isLive"`
-	IsLiveContent     bool      `json:"isLiveContent"`
-	IsUpcoming        bool      `json:"isUpcoming"`
-}
-
-// isShortsURL checks if YouTube serves the /shorts/ URL for this video (200 = short, 303 redirect = not)
-func (c *client) isShortsURL(videoID string, userAgent string) bool {
-	return c.isShortsURLContext(context.Background(), videoID, userAgent)
-}
-
-func (c *client) isShortsURLContext(ctx context.Context, videoID string, userAgent string) bool {
+// YouTube serves Shorts directly and redirects regular videos to the watch page.
+func (c *Client) isShortsURLContext(ctx context.Context, videoID string, userAgent string) bool {
 	httpClient := c.httpClientWithTimeout(5 * time.Second)
 	httpClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		return http.ErrUseLastResponse
@@ -91,32 +65,18 @@ func (c *client) isShortsURLContext(ctx context.Context, videoID string, userAge
 	shortsURL := "https://www.youtube.com/shorts/" + videoID
 
 	status, err := probeShortsURLContext(ctx, httpClient, http.MethodHead, shortsURL, userAgent)
-	metrics.ObserveYouTubeAPICall("player", "shorts_head_probe", err)
+	c.recorder.ObserveYouTubeAPICall("player", "shorts_head_probe", err)
 	if err == nil && status == http.StatusOK {
 		return true
 	}
-	if err == nil && status == http.StatusSeeOther {
+	if ctx.Err() != nil || (err == nil && status == http.StatusSeeOther) {
 		return false
 	}
 
 	// Some proxies mishandle HEAD requests. Fall back to a lightweight GET probe.
 	status, err = probeShortsURLContext(ctx, httpClient, http.MethodGet, shortsURL, userAgent)
-	metrics.ObserveYouTubeAPICall("player", "shorts_get_probe", err)
+	c.recorder.ObserveYouTubeAPICall("player", "shorts_get_probe", err)
 	return err == nil && status == http.StatusOK
-}
-
-func (c *client) httpClientWithTimeout(timeout time.Duration) *http.Client {
-	if c.http == nil {
-		return &http.Client{Timeout: timeout}
-	}
-
-	cloned := *c.http
-	cloned.Timeout = timeout
-	return &cloned
-}
-
-func probeShortsURL(client *http.Client, method, shortsURL, userAgent string) (int, error) {
-	return probeShortsURLContext(context.Background(), client, method, shortsURL, userAgent)
 }
 
 func probeShortsURLContext(ctx context.Context, client *http.Client, method, shortsURL, userAgent string) (int, error) {
@@ -138,43 +98,30 @@ func probeShortsURLContext(ctx context.Context, client *http.Client, method, sho
 	return resp.StatusCode, nil
 }
 
-// isThumbnailPortrait checks if any thumbnail has portrait orientation (width < height)
-// which indicates a Shorts video (9:16 aspect ratio, e.g., 405x720)
-func isThumbnailPortrait(thumbnail Thumbnail) bool {
-	for _, t := range thumbnail.Thumbnails {
-		if t.Width > 0 && t.Height > 0 && t.Width < t.Height {
-			return true
-		}
-	}
-	return false
-}
+const playerURL = "https://www.youtube.com/youtubei/v1/player"
 
-func (c *client) getDesktopPlayerDetails(videoId string) (*VideoDetails, error) {
-	return c.getDesktopPlayerDetailsContext(context.Background(), videoId)
-}
-
-func (c *client) getDesktopPlayerDetailsContext(ctx context.Context, videoId string) (*VideoDetails, error) {
+func (c *Client) getDesktopPlayerDetailsContext(ctx context.Context, videoId string) (*VideoDetails, error) {
 	token, err := c.auth.Token(ctx)
-	metrics.ObserveYouTubeAPICall("player", "resolve_auth_token", err)
+	c.recorder.ObserveYouTubeAPICall("player", "resolve_auth_token", err)
 	if err != nil {
 		return nil, err
 	}
 
 	bodyContext, err := c.auth.GetContext(ctx)
-	metrics.ObserveYouTubeAPICall("player", "resolve_player_context", err)
+	c.recorder.ObserveYouTubeAPICall("player", "resolve_player_context", err)
 	if err != nil {
 		return nil, err
 	}
 
 	body, err := bodyContext.ForVideo(token, videoId)
-	metrics.ObserveYouTubeAPICall("player", "build_player_payload", err)
+	c.recorder.ObserveYouTubeAPICall("player", "build_player_payload", err)
 	if err != nil {
 		return nil, err
 	}
 
 	client := c.httpClientWithTimeout(10 * time.Second)
-	req, err := http.NewRequestWithContext(ctx, "POST", playerURL.String(), body)
-	metrics.ObserveYouTubeAPICall("player", "build_player_request", err)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, playerURL, body)
+	c.recorder.ObserveYouTubeAPICall("player", "build_player_request", err)
 	if err != nil {
 		return nil, err
 	}
@@ -182,31 +129,33 @@ func (c *client) getDesktopPlayerDetailsContext(ctx context.Context, videoId str
 	bodyContext.SetHeaders(req)
 
 	res, err := client.Do(req)
-	metrics.ObserveYouTubeAPICall("player", "player_request", err)
+	c.recorder.ObserveYouTubeAPICall("player", "player_request", err)
 	if err != nil {
 		return nil, err
 	}
 	defer res.Body.Close()
 
-	responseBody, err := io.ReadAll(res.Body)
-	metrics.ObserveYouTubeAPICall("player", "player_response_body", err)
+	responseBody, err := io.ReadAll(io.LimitReader(res.Body, 16<<20))
+	c.recorder.ObserveYouTubeAPICall("player", "player_response_body", err)
 	if err != nil {
 		return nil, err
 	}
 	if res.StatusCode != 200 {
-		metrics.ObserveYouTubeAPICall("player", "player_status", errors.New("non_200_status"))
-		log.Debug().Str("body", string(responseBody)).Int("status", res.StatusCode).Msg("invalid response")
-		return nil, errors.New("bad response status code")
+		c.recorder.ObserveYouTubeAPICall("player", "player_status", errors.New("non_200_status"))
+		return nil, errors.Errorf("player returned HTTP %d", res.StatusCode)
 	}
-	metrics.ObserveYouTubeAPICall("player", "player_status", nil)
+	c.recorder.ObserveYouTubeAPICall("player", "player_status", nil)
 
 	var details DesktopPlayerResponse
 	err = json.Unmarshal(responseBody, &details)
-	metrics.ObserveYouTubeAPICall("player", "parse_player_response", err)
+	c.recorder.ObserveYouTubeAPICall("player", "parse_player_response", err)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to parse response body")
 	}
+	return c.videoDetails(ctx, videoId, bodyContext.UserAgent, details)
+}
 
+func (c *Client) videoDetails(ctx context.Context, videoId, userAgent string, details DesktopPlayerResponse) (*VideoDetails, error) {
 	// Get duration from primary source, fallback to microformat
 	duration, _ := strconv.Atoi(details.PlayerVideoDetails.LengthSeconds)
 	if duration == 0 {
@@ -231,8 +180,8 @@ func (c *client) getDesktopPlayerDetailsContext(ctx context.Context, videoId str
 			Title:       details.PlayerVideoDetails.Title,
 			Duration:    duration,
 			Description: details.PlayerVideoDetails.ShortDescription,
-			Thumbnail:   c.BuildVideoThumbnailURL(videoId),
-			URL:         c.BuildVideoEmbedURL(videoId),
+			Thumbnail:   "https://i.ytimg.com/vi/" + videoId + "/hqdefault.jpg",
+			URL:         "https://www.youtube.com/embed/" + videoId,
 		},
 	}
 	if details.Microformat.PlayerMicroformatRenderer.PublishDate != "" {
@@ -273,35 +222,25 @@ func (c *client) getDesktopPlayerDetailsContext(ctx context.Context, videoId str
 
 	// Check if this video is a Short and get duration if needed
 	hasStreamingData := len(details.StreamingData.Formats) > 0 || len(details.StreamingData.AdaptiveFormats) > 0
-
-	for _, format := range details.StreamingData.Formats {
-		if fullDetails.Duration == 0 {
-			duration, _ := strconv.Atoi(format.ApproxDurationMs)
-			if !slices.Contains(invalidVideoDurations, duration) {
-				fullDetails.Duration = duration / 1000
+	for _, formats := range [][]playerFormat{details.StreamingData.Formats, details.StreamingData.AdaptiveFormats} {
+		for _, format := range formats {
+			if fullDetails.Duration == 0 {
+				// Ignore sub-second placeholders (e.g. 93ms) and use the first useful duration.
+				if ms, err := strconv.Atoi(format.ApproxDurationMs); err == nil && ms >= 1000 {
+					fullDetails.Duration = ms / 1000
+					fullDetails.Video.Duration = fullDetails.Duration
+				}
 			}
-		}
-		if format.Width < format.Height {
-			fullDetails.Type = VideoTypeShort
-			return &fullDetails, nil
-		}
-	}
-	for _, format := range details.StreamingData.AdaptiveFormats {
-		if fullDetails.Duration == 0 {
-			duration, _ := strconv.Atoi(format.ApproxDurationMs)
-			if !slices.Contains(invalidVideoDurations, duration) {
-				fullDetails.Duration = duration / 1000
+			if format.Width < format.Height {
+				fullDetails.Type = VideoTypeShort
+				return &fullDetails, nil
 			}
-		}
-		if format.Width < format.Height {
-			fullDetails.Type = VideoTypeShort
-			return &fullDetails, nil
 		}
 	}
 
 	// Fallback: check if /shorts/{id} URL resolves (200 = short, 303 = not short)
 	if fullDetails.Duration > 0 && fullDetails.Duration <= 180 {
-		if c.isShortsURLContext(ctx, videoId, bodyContext.UserAgent) {
+		if c.isShortsURLContext(ctx, videoId, userAgent) {
 			fullDetails.Type = VideoTypeShort
 			return &fullDetails, nil
 		}

@@ -4,6 +4,8 @@ import (
 	"context"
 	"net/url"
 	"strings"
+
+	"go.laravel.com/db"
 )
 
 // Catalog URLs can redirect to a canonical RSS feed. Keep the observed mapping
@@ -24,11 +26,14 @@ func feedAliasURL(raw string) string {
 	parsed.Fragment = ""
 	return parsed.String()
 }
-func (c *postgresClient) GetPodcastFeedAlias(ctx context.Context, feedURL string) (id string, err error) {
-	err = c.db.QueryRowContext(ctx, "SELECT channel_id FROM podcast_feed_aliases WHERE feed_url=$1", feedAliasURL(feedURL)).Scan(&id)
-	return
+
+func (c *postgresClient) GetPodcastFeedAlias(ctx context.Context, feedURL string) (string, error) {
+	return db.Table("podcast_feed_aliases").WhereEq("feed_url", feedAliasURL(feedURL)).Value[string](c.context(ctx), "channel_id")
 }
+
 func (c *postgresClient) SavePodcastFeedAlias(ctx context.Context, feedURL, channelID string) error {
-	_, err := c.db.ExecContext(ctx, "INSERT INTO podcast_feed_aliases(feed_url,channel_id) VALUES($1,$2) ON CONFLICT(feed_url) DO UPDATE SET channel_id=excluded.channel_id", feedAliasURL(feedURL), channelID)
+	_, err := db.Table("podcast_feed_aliases").Upsert(c.context(ctx), []db.Values{{
+		"feed_url": feedAliasURL(feedURL), "channel_id": channelID,
+	}}, []string{"feed_url"}, nil)
 	return err
 }

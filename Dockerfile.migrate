@@ -1,3 +1,3 @@
 FROM arigaio/atlas:latest
 
-COPY ./internal/database/migrations /migrations
+COPY ./internal/database/migrations/*.sql ./internal/database/migrations/atlas.sum /migrations/

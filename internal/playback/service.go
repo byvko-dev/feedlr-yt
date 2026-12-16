@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cufee/feedlr-yt/internal/api/youtube/core"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -31,6 +32,8 @@ var (
 	rangePattern       = regexp.MustCompile(`^bytes=(?:[0-9]+-[0-9]*|-[0-9]+)$`)
 	googleVideoHost    = regexp.MustCompile(`^[a-zA-Z0-9-]+\.googlevideo\.com$`)
 )
+
+func ValidVideoID(id string) bool { return videoIDPattern.MatchString(id) }
 
 type Config struct {
 	ForceIframe bool
@@ -72,6 +75,7 @@ type session struct {
 }
 type Service struct {
 	config        Config
+	core          *core.Client
 	coreBaseURL   string // loopback player fixture in tests
 	client        *http.Client
 	ctx           context.Context
@@ -94,6 +98,7 @@ type Service struct {
 
 func New(config Config) (*Service, error) {
 	s := &Service{config: config, now: time.Now, sessions: map[string]*session{}, extracted: map[string]*resolved{}, resolving: map[string]int{}, media: map[string]int{}, extractions: make(chan struct{}, 8)}
+	s.core = core.NewClient()
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	if config.HTTPClient != nil {
 		c := *config.HTTPClient
@@ -140,7 +145,7 @@ func (s *Service) resolve(ctx context.Context, userID, videoID string, audio *Au
 	if s.config.ForceIframe {
 		return s.fallback("disabled")
 	}
-	if !videoIDPattern.MatchString(videoID) {
+	if !ValidVideoID(videoID) {
 		return s.fallback("invalid_video")
 	}
 	ctx, cancel := context.WithTimeout(ctx, ResolveTimeout)
@@ -257,10 +262,10 @@ const liveCacheTTL = 30 * time.Second
 // Prefetch starts resolving a video for a signed-in viewer without creating a
 // session, so a following Resolve finds it cached or already in flight.
 func (s *Service) Prefetch(userID, videoID string) {
-	if userID == "" || s.config.ForceIframe || !videoIDPattern.MatchString(videoID) {
+	if userID == "" || s.config.ForceIframe || !ValidVideoID(videoID) {
 		return
 	}
-	go s.flight.DoChan(videoID, func() (any, error) { return s.extractShared(videoID) })
+	s.flight.DoChan(videoID, func() (any, error) { return s.extractShared(videoID) })
 }
 
 // extractShared returns the cached resolution or extracts one. Callers
@@ -362,8 +367,7 @@ func (s *Service) load(id string) {
 	}
 	s.mu.Lock()
 	if _, ok := s.sessions[id]; !ok && len(s.sessions) < 2048 {
-		// The route parameter may alias a reusable Fiber request buffer.
-		s.sessions[strings.Clone(id)] = &session{userID, manifest, targets, expiresAt, s.now()}
+		s.sessions[id] = &session{userID, manifest, targets, expiresAt, s.now()}
 	}
 	s.mu.Unlock()
 }

@@ -39,7 +39,7 @@ func newTVPlaybackHarness(t *testing.T, saved int, commandStatus int) *tvPlaybac
 		w.WriteHeader(commandStatus)
 	}))
 	t.Cleanup(server.Close)
-	h.service = &YouTubeTVSyncService{db: h.store, lounge: lounge.NewClientWithBaseURL(server.Client(), server.URL)}
+	h.service = &YouTubeTVSyncService{db: h.store, lounge: lounge.NewClientWithBaseURL(server.Client(), server.URL, nil)}
 	return h
 }
 
@@ -164,7 +164,7 @@ func TestTVPlaybackTokenRefreshReadErrorMustNotPanic(t *testing.T) {
 		w.WriteHeader(http.StatusUnauthorized)
 	}))
 	defer server.Close()
-	s := &YouTubeTVSyncService{db: store, crypto: crypto, lounge: lounge.NewClientWithBaseURL(server.Client(), server.URL)}
+	s := &YouTubeTVSyncService{db: store, crypto: crypto, lounge: lounge.NewClientWithBaseURL(server.Client(), server.URL, nil)}
 	defer func() {
 		if p := recover(); p != nil {
 			t.Errorf("token refresh database failure panics instead of returning error: %v", p)
@@ -208,7 +208,7 @@ func TestTVPlaybackInitialBindPlaybackIsNotLost(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer server.Close()
-	s := &YouTubeTVSyncService{db: store, crypto: crypto, lounge: lounge.NewClientWithBaseURL(server.Client(), server.URL), noEventTimeout: 50 * time.Millisecond, watchdogPollInterval: 5 * time.Millisecond, nowPlayingPollInterval: 5 * time.Millisecond}
+	s := &YouTubeTVSyncService{db: store, crypto: crypto, lounge: lounge.NewClientWithBaseURL(server.Client(), server.URL, nil), noEventTimeout: 50 * time.Millisecond, watchdogPollInterval: 5 * time.Millisecond, nowPlayingPollInterval: 5 * time.Millisecond}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	_ = s.connectAndRunOnce(ctx, account)
@@ -338,7 +338,8 @@ func TestTVPlaybackUnchangedPausedSnapshotDoesNotOverwriteWebProgress(t *testing
 	h := newTVPlaybackHarness(t, 1200, http.StatusOK)
 	h.event(t, "nowPlaying", map[string]any{"videoId": "video", "currentTime": 1200, "state": "1"})
 	h.event(t, "onStateChange", map[string]any{"currentTime": 1200, "state": "2"})
-	if _, err := UpdateViewProgress(context.Background(), h.store, "user", "video", 1500); err != nil {
+	webProgress := 1500
+	if _, err := h.store.PatchViewState(t.Context(), "user", "video", database.ViewStatePatch{Progress: &webProgress}); err != nil {
 		t.Fatal(err)
 	}
 	h.runtime.videoRuntime("video").lastProgressWrite = time.Now().Add(-time.Minute)

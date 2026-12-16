@@ -215,6 +215,11 @@ func (s *YouTubeTVSyncService) RunCommandLoop(ctx context.Context) {
 	if s.replicas == nil {
 		return
 	}
+	ctx, done := s.beginTask(ctx)
+	if done == nil {
+		return
+	}
+	defer done()
 	ticker := time.NewTicker(tvSyncCommandPoll)
 	defer ticker.Stop()
 	for {
@@ -238,7 +243,7 @@ func (s *YouTubeTVSyncService) RunCommandLoop(ctx context.Context) {
 			continue
 		}
 		for _, command := range commands {
-			go s.runCommand(ctx, command)
+			s.tasks.Go(func() { s.runCommand(ctx, command) })
 		}
 	}
 }

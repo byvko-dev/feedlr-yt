@@ -31,6 +31,7 @@ type segmentCompleter interface {
 
 type segmentDetector struct {
 	client       segmentCompleter
+	recorder     *metrics.Recorder
 	cues         []transcriptCue
 	title, notes string
 	calls        atomic.Int32
@@ -271,7 +272,7 @@ func (d *segmentDetector) review(ctx context.Context, windows []segmentWindow, p
 		if d.limiter != nil {
 			<-d.limiter
 		}
-		metrics.ObservePodcastProviderCost("sponsor_scanning", result.Usage.Cost)
+		d.recorder.ObservePodcastProviderCost("sponsor_scanning", result.Usage.Cost)
 		if callErr != nil {
 			return nil, callErr
 		}

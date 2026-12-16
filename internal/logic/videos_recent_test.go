@@ -9,6 +9,7 @@ import (
 )
 
 type recentVideosMockDB struct {
+	database.Client
 	recentViews             []*models.View
 	findVideosResult        []*models.Video
 	findVideosCalled        bool
@@ -31,26 +32,6 @@ func (m *recentVideosMockDB) FindVideos(_ context.Context, _ ...database.VideoQu
 	return m.findVideosResult, nil
 }
 
-func (*recentVideosMockDB) GetUserViews(context.Context, string, ...string) ([]*models.View, error) {
-	return nil, nil
-}
-
-func (*recentVideosMockDB) UpsertView(context.Context, *models.View) error {
-	return nil
-}
-
-func (*recentVideosMockDB) GetVideoByID(context.Context, string, ...database.VideoQuery) (*models.Video, error) {
-	return nil, nil
-}
-
-func (*recentVideosMockDB) UpsertVideos(context.Context, ...*models.Video) error {
-	return nil
-}
-
-func (*recentVideosMockDB) TouchVideoUpdatedAt(context.Context, string) error {
-	return nil
-}
-
 func TestGetRecentVideosProps_EmptyViewsReturnsEmptyFeed(t *testing.T) {
 	db := &recentVideosMockDB{
 		recentViews: []*models.View{},
@@ -59,7 +40,7 @@ func TestGetRecentVideosProps_EmptyViewsReturnsEmptyFeed(t *testing.T) {
 		},
 	}
 
-	feed, err := GetRecentVideosProps(context.Background(), db, "user-a", "all")
+	feed, err := (&Library{DB: db}).GetRecentVideosProps(context.Background(), "user-a", "all")
 	if err != nil {
 		t.Fatalf("GetRecentVideosProps returned error: %v", err)
 	}
@@ -74,7 +55,7 @@ func TestGetRecentVideosProps_EmptyViewsReturnsEmptyFeed(t *testing.T) {
 func TestGetRecentVideosProps_PodcastSourceUsesPodcastQuery(t *testing.T) {
 	db := &recentVideosMockDB{}
 
-	_, err := GetRecentVideosProps(context.Background(), db, "user-a", "podcasts")
+	_, err := (&Library{DB: db}).GetRecentVideosProps(context.Background(), "user-a", "podcasts")
 	if err != nil {
 		t.Fatalf("GetRecentVideosProps returned error: %v", err)
 	}
@@ -89,7 +70,7 @@ func TestGetRecentVideosProps_PodcastSourceUsesPodcastQuery(t *testing.T) {
 func TestGetRecentVideosProps_YouTubeSourceExcludesPodcastEpisodes(t *testing.T) {
 	db := &recentVideosMockDB{}
 
-	_, err := GetRecentVideosProps(context.Background(), db, "user-a", "youtube")
+	_, err := (&Library{DB: db}).GetRecentVideosProps(context.Background(), "user-a", "youtube")
 	if err != nil {
 		t.Fatalf("GetRecentVideosProps returned error: %v", err)
 	}

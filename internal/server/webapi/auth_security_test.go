@@ -16,7 +16,6 @@ import (
 	"github.com/cufee/feedlr-yt/internal/sessions"
 	"github.com/fxamacker/cbor/v2"
 	"github.com/go-webauthn/webauthn/webauthn"
-	"github.com/gofiber/fiber/v3"
 )
 
 type assertionKey struct {
@@ -265,7 +264,7 @@ func TestDiscoverableBeginSupersedesPriorChallengeAndServerExpiresIt(t *testing.
 	if first == second || next != cookie {
 		t.Fatal("begin did not reuse namespace with a fresh challenge")
 	}
-	sc, err := sessions.New(f.db)
+	sc, err := sessions.New(f.db, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -404,12 +403,11 @@ func TestCeremonyOriginBindingDoesNotAcceptAnotherConfiguredOrigin(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sc, err := sessions.New(f.db)
+	sc, err := sessions.New(f.db, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.app = fiber.New()
-	Register(f.app, f.db, sc, wa)
+	f.app = testApp(t, f.db, sc, wa)
 	response, value := f.request(t, "POST", "/auth/login/begin", `{}`, "", "http://example.com")
 	if response.StatusCode != 200 {
 		t.Fatalf("begin: %d %#v", response.StatusCode, value)

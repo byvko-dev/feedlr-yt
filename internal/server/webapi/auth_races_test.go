@@ -10,7 +10,6 @@ import (
 	"github.com/cufee/feedlr-yt/internal/database/models"
 	"github.com/cufee/feedlr-yt/internal/sessions"
 	"github.com/go-webauthn/webauthn/webauthn"
-	"github.com/gofiber/fiber/v3"
 )
 
 type authCommitStorage interface {
@@ -55,7 +54,7 @@ func (d *pausedAuthCommit) AddUserPasskeyForClaim(ctx context.Context, user stri
 func pauseAuthentication(t *testing.T, f *fixture) *pausedAuthCommit {
 	t.Helper()
 	db := &pausedAuthCommit{authCommitStorage: f.db.(authCommitStorage)}
-	sc, err := sessions.New(db)
+	sc, err := sessions.New(db, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,8 +62,7 @@ func pauseAuthentication(t *testing.T, f *fixture) *pausedAuthCommit {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.app = fiber.New()
-	Register(f.app, db, sc, wa)
+	f.app = testApp(t, db, sc, wa)
 	return db
 }
 

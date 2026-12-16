@@ -83,15 +83,17 @@ func (s *tvMetadataTestStore) GetUserViews(_ context.Context, user string, ids .
 	return views, nil
 }
 
-func (s *tvMetadataTestStore) UpsertView(_ context.Context, view *models.View) error {
+func (s *tvMetadataTestStore) PatchViewState(_ context.Context, userID, videoID string, patch database.ViewStatePatch) (database.ViewState, error) {
 	s.metadataMu.Lock()
 	defer s.metadataMu.Unlock()
-	if s.videos[view.VideoID] == nil {
-		return errors.New("FOREIGN KEY constraint failed")
+	if s.videos[videoID] == nil {
+		return database.ViewState{}, sql.ErrNoRows
 	}
-	copy := *view
-	s.views[view.UserID+":"+view.VideoID] = &copy
-	return nil
+	if patch.Hidden != nil || patch.Progress == nil {
+		return database.ViewState{}, errors.New("expected a progress-only patch")
+	}
+	s.views[userID+":"+videoID] = &models.View{UserID: userID, VideoID: videoID, Progress: int64(*patch.Progress)}
+	return database.ViewState{Progress: *patch.Progress}, nil
 }
 
 func testTVVideo(id string) *youtube.VideoDetails {
@@ -116,7 +118,7 @@ func waitForTVImports(t *testing.T, m *tvMetadataImporter) {
 func TestTVMetadataImportPreservesLatestProgressAndFinalEvent(t *testing.T) {
 	store := newTVMetadataTestStore()
 	s := &YouTubeTVSyncService{db: store}
-	m := newTVMetadataImporter(store, s.persistTVProgress)
+	m := newTVMetadataImporter(store, nil, s.persistTVProgress)
 	s.metadata = m
 	started, release := make(chan struct{}), make(chan struct{})
 	var videoCalls atomic.Int32
@@ -175,7 +177,7 @@ func TestTVMetadataImportPreservesLatestProgressAndFinalEvent(t *testing.T) {
 
 func TestTVMetadataChannelFailureFallsBackAndBacksOff(t *testing.T) {
 	store := newTVMetadataTestStore()
-	m := newTVMetadataImporter(store, nil)
+	m := newTVMetadataImporter(store, nil, nil)
 	var channelCalls int
 	m.fetchVideo = func(_ context.Context, id string) (*youtube.VideoDetails, error) { return testTVVideo(id), nil }
 	m.fetchChannel = func(context.Context, string) (*youtube.Channel, error) {
@@ -216,7 +218,7 @@ func TestTVMetadataChannelFailureFallsBackAndBacksOff(t *testing.T) {
 
 func TestTVMetadataVideoRetriesAndCooldown(t *testing.T) {
 	store := newTVMetadataTestStore()
-	m := newTVMetadataImporter(store, func(context.Context, string, string, int) error { t.Error("persisted failed import"); return nil })
+	m := newTVMetadataImporter(store, nil, func(context.Context, string, string, int) error { t.Error("persisted failed import"); return nil })
 	m.retryDelays = []time.Duration{0, 0}
 	var calls atomic.Int32
 	m.fetchVideo = func(context.Context, string) (*youtube.VideoDetails, error) {
@@ -238,7 +240,7 @@ func TestTVMetadataVideoRetriesAndCooldown(t *testing.T) {
 
 func TestTVMetadataReusesCachedVideoAndChannel(t *testing.T) {
 	store := newTVMetadataTestStore()
-	m := newTVMetadataImporter(store, nil)
+	m := newTVMetadataImporter(store, nil, nil)
 	channel := &models.Channel{ID: testTVVideo("video").ChannelID, Title: "Cached", Thumbnail: "avatar"}
 	if err := store.UpsertChannel(context.Background(), channel); err != nil {
 		t.Fatal(err)
@@ -264,7 +266,7 @@ func TestTVMetadataReusesCachedVideoAndChannel(t *testing.T) {
 
 func TestTVMetadataSharesChannelFetchAcrossVideos(t *testing.T) {
 	store := newTVMetadataTestStore()
-	m := newTVMetadataImporter(store, nil)
+	m := newTVMetadataImporter(store, nil, nil)
 	m.fetchVideo = func(_ context.Context, id string) (*youtube.VideoDetails, error) { return testTVVideo(id), nil }
 	var calls atomic.Int32
 	m.fetchChannel = func(_ context.Context, id string) (*youtube.Channel, error) {
@@ -289,7 +291,7 @@ func TestTVMetadataRetriesPendingProgressWrite(t *testing.T) {
 	store := newTVMetadataTestStore()
 	s := &YouTubeTVSyncService{db: store}
 	var attempts atomic.Int32
-	m := newTVMetadataImporter(store, func(ctx context.Context, userID, videoID string, second int) error {
+	m := newTVMetadataImporter(store, nil, func(ctx context.Context, userID, videoID string, second int) error {
 		if attempts.Add(1) == 1 {
 			return errors.New("database is locked")
 		}
@@ -303,5 +305,27 @@ func TestTVMetadataRetriesPendingProgressWrite(t *testing.T) {
 	views, _ := store.GetUserViews(context.Background(), "user", "video")
 	if attempts.Load() != 2 || len(views) != 1 || views[0].Progress != 42 {
 		t.Fatalf("pending progress was lost: attempts=%d views=%+v", attempts.Load(), views)
+	}
+}
+
+func TestTVMetadataShutdownCancelsAndJoinsImports(t *testing.T) {
+	store := newTVMetadataTestStore()
+	s := &YouTubeTVSyncService{db: store}
+	s.metadata = newTVMetadataImporter(store, nil, s.persistTVProgress)
+	started := make(chan struct{})
+	s.metadata.fetchVideo = func(ctx context.Context, id string) (*youtube.VideoDetails, error) {
+		close(started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	s.metadata.queue(t.Context(), "viewer", "video", 10, false)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("import did not start")
+	}
+	s.Shutdown()
+	if len(s.metadata.jobs) != 0 || s.metadata.queue(t.Context(), "viewer", "another-video", 10, false) {
+		t.Fatal("shutdown left imports running or accepted new work")
 	}
 }

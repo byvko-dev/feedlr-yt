@@ -28,7 +28,8 @@ func TestAPIPlaylistProgressUsesWatchTime(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t)
 			ctx := context.Background()
-			playlist, err := logic.CreateUserPlaylist(ctx, f.db, "viewer", "Watch time", "")
+			library := &logic.Library{DB: f.db}
+			playlist, err := library.CreateUserPlaylist(ctx, "viewer", "Watch time", "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -63,7 +64,8 @@ func TestAPIPlaylistProgressUsesWatchTime(t *testing.T) {
 func TestAPIPlaylistProgressHonorsManualCompletionAndReset(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
-	playlist, err := logic.CreateUserPlaylist(ctx, f.db, "viewer", "Watch time", "")
+	library := &logic.Library{DB: f.db}
+	playlist, err := library.CreateUserPlaylist(ctx, "viewer", "Watch time", "")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -94,7 +94,8 @@ func testCommandsSerializeDispatchWithoutBlockingEvents(t *testing.T, command fu
 			close(secondStarted)
 		}
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
-	})})
+	})}, nil)
+
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	done := make(chan error, 2)
@@ -248,7 +249,8 @@ func TestPlayVideoPayload(t *testing.T) {
 					t.Error("missing command session identifiers")
 				}
 				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
-			})})
+			})}, nil)
+
 			if err := client.PlayVideo(context.Background(), session, " video-1 ", position); err != nil {
 				t.Fatal(err)
 			}
@@ -263,7 +265,8 @@ func TestPlayVideoRejectsInvalidInput(t *testing.T) {
 	client := NewClient(&http.Client{Transport: loungeTestTransport(func(r *http.Request) (*http.Response, error) {
 		t.Fatal("invalid video command reached transport")
 		return nil, errors.New("unexpected request")
-	})})
+	})}, nil)
+
 	session := &Session{SID: "sid", GSessionID: "gsid", commandOffset: 1}
 	for _, tt := range []struct {
 		name     string
@@ -316,7 +319,8 @@ func TestPlayVideoPropagatesCommandErrors(t *testing.T) {
 					return nil, tt.err
 				}
 				return &http.Response{StatusCode: tt.status, Body: io.NopCloser(strings.NewReader(tt.body)), Header: make(http.Header)}, nil
-			})})
+			})}, nil)
+
 			session := &Session{SID: "sid", GSessionID: "gsid", commandOffset: 1}
 			if err := client.PlayVideo(context.Background(), session, "video", 0); !errors.Is(err, tt.want) {
 				t.Fatalf("command error = %v, want %v", err, tt.want)
@@ -360,7 +364,8 @@ func TestPlayVideoDoesNotSucceedAfterResponseBodyFailure(t *testing.T) {
 			}()
 			client := NewClient(&http.Client{Transport: loungeTestTransport(func(r *http.Request) (*http.Response, error) {
 				return &http.Response{StatusCode: http.StatusOK, Body: reader, Header: make(http.Header)}, nil
-			})})
+			})}, nil)
+
 			session := &Session{SID: "sid", GSessionID: "gsid", commandOffset: 1}
 			done := make(chan error, 1)
 			go func() { done <- client.PlayVideo(ctx, session, "video", 0) }()

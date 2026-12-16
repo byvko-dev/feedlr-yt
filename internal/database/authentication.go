@@ -11,9 +11,9 @@ import (
 	"time"
 
 	"github.com/aarondl/null/v9"
-	"github.com/aarondl/sqlboiler/v4/boil"
 	"github.com/cufee/feedlr-yt/internal/database/models"
 	"github.com/segmentio/ksuid"
+	"go.laravel.com/db"
 )
 
 var ErrCredentialAlreadyRegistered = errors.New("credential already registered")
@@ -37,15 +37,16 @@ func claimedSessionMeta(claim string) []byte {
 	return encoded
 }
 
-func requireSessionClaim(ctx context.Context, conn *stateConn, sourceID, claim string, userID *string) error {
-	var owned bool
-	query := "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=$1 AND deleted=false AND expires_at>$2 AND meta=$3 AND user_id IS NULL)"
-	args := []any{sourceID, time.Now(), claimedSessionMeta(claim)}
-	if userID != nil {
-		query = "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=$1 AND deleted=false AND expires_at>$2 AND meta=$3 AND user_id=$4)"
-		args = append(args, *userID)
+func requireSessionClaim(ctx context.Context, sourceID, claim string, userID *string) error {
+	query := liveSession(sourceID, time.Now()).WhereEq("meta", claimedSessionMeta(claim))
+	if userID == nil {
+		query = query.WhereNull("user_id")
+	} else {
+		query = query.WhereEq("user_id", *userID)
 	}
-	if err := conn.QueryRowContext(ctx, query, args...).Scan(&owned); err != nil {
+	// Hold the claim through enrollment, which does not rotate the signed-in session.
+	owned, err := query.LockForUpdate().Exists(ctx)
+	if err != nil {
 		return err
 	}
 	if !owned {
@@ -67,19 +68,13 @@ func credentialID(data []byte) ([]byte, error) {
 	return credential.ID, nil
 }
 
-func ensureUniqueCredential(ctx context.Context, conn *stateConn, data []byte) error {
+func ensureUniqueCredential(ctx context.Context, data []byte) error {
 	id, err := credentialID(data)
 	if err != nil {
 		return err
 	}
-	rows, err := conn.QueryContext(ctx, "SELECT data FROM passkeys")
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var stored []byte
-		if err := rows.Scan(&stored); err != nil {
+	for stored, err := range db.Table("passkeys").Select("data").Cursor[[]byte](ctx) {
+		if err != nil {
 			return err
 		}
 		other, err := credentialID(stored)
@@ -90,7 +85,7 @@ func ensureUniqueCredential(ctx context.Context, conn *stateConn, data []byte) e
 			return ErrCredentialAlreadyRegistered
 		}
 	}
-	return rows.Err()
+	return nil
 }
 
 // ConsumeSessionChallenge claims a ceremony once, including when finish
@@ -102,11 +97,9 @@ func (c *postgresClient) ConsumeSessionChallenge(ctx context.Context, id string,
 	}
 	claimed := false
 	err = c.immediate(ctx, "session:"+id, func(conn *stateConn) error {
-		result, err := conn.ExecContext(ctx, "UPDATE sessions SET meta=$1 WHERE id=$2 AND meta=$3 AND deleted=false AND expires_at>$4", claimedSessionMeta(SessionChallengeClaim(expected)), id, encoded, time.Now())
-		if err != nil {
-			return err
-		}
-		count, err := result.RowsAffected()
+		count, err := liveSession(id, time.Now()).On(conn).WhereEq("meta", encoded).Update(ctx, db.Values{
+			"meta": claimedSessionMeta(SessionChallengeClaim(expected)),
+		})
 		claimed = count == 1
 		return err
 	})
@@ -117,38 +110,41 @@ func (c *postgresClient) ConsumeSessionChallenge(ctx context.Context, id string,
 // reserve a username for an account that cannot authenticate.
 func (c *postgresClient) CreateUserWithPasskey(ctx context.Context, id, username string, credential []byte) error {
 	return c.immediate(ctx, authLock, func(conn *stateConn) error {
-		return createUserWithPasskey(ctx, conn, id, username, credential)
+		return createUserWithPasskey(conn.Context(ctx), id, username, credential)
 	})
 }
 
-func createUserWithPasskey(ctx context.Context, conn *stateConn, id, username string, credential []byte) error {
-	if err := ensureUniqueCredential(ctx, conn, credential); err != nil {
+func createUserWithPasskey(ctx context.Context, id, username string, credential []byte) error {
+	if err := ensureUniqueCredential(ctx, credential); err != nil {
 		return err
 	}
-	var taken bool
-	if err := conn.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM users WHERE lower(username)=lower($1))", username).Scan(&taken); err != nil {
+	taken, err := db.Table("users").WhereRaw("lower(username) = lower(?)", username).Exists(ctx)
+	if err != nil {
 		return err
 	}
 	if taken {
 		return ErrUsernameNotAvailable
 	}
-	if err := (&models.User{ID: id, Username: username}).Insert(ctx, conn, boil.Infer()); err != nil {
+	user, err := insertUser(ctx, id, username)
+	if err != nil {
 		return err
 	}
-	return (&models.Passkey{UserID: id, Data: credential}).Insert(ctx, conn, boil.Infer())
+	return insertPasskey(ctx, &models.Passkey{UserID: user.ID, Data: credential})
 }
 
 func (c *postgresClient) CreateUserWithPasskeySession(ctx context.Context, id, username string, data []byte, sourceID, claim string) (*models.Session, error) {
 	var session *models.Session
 	err := c.immediate(ctx, authLock, func(conn *stateConn) error {
-		if err := requireSessionClaim(ctx, conn, sourceID, claim, nil); err != nil {
+		ctx := conn.Context(ctx)
+		if err := requireSessionClaim(ctx, sourceID, claim, nil); err != nil {
 			return err
 		}
-		if err := createUserWithPasskey(ctx, conn, id, username, data); err != nil {
+		id := ensureID(id)
+		if err := createUserWithPasskey(ctx, id, username, data); err != nil {
 			return err
 		}
 		var err error
-		session, err = rotateConsumedSession(ctx, conn, sourceID, id, claim)
+		session, err = rotateConsumedSession(ctx, sourceID, id, claim)
 		return err
 	})
 	return session, err
@@ -158,48 +154,60 @@ func (c *postgresClient) CreateUserWithPasskeySession(ctx context.Context, id, u
 // same transaction as insertion. No identifying attestation is required.
 func (c *postgresClient) AddUserPasskey(ctx context.Context, userID string, data []byte) error {
 	return c.immediate(ctx, authLock, func(conn *stateConn) error {
-		if _, err := models.FindUser(ctx, conn, userID); err != nil {
-			return err
-		}
-		if err := ensureUniqueCredential(ctx, conn, data); err != nil {
-			return err
-		}
-		return (&models.Passkey{UserID: userID, Data: data}).Insert(ctx, conn, boil.Infer())
+		return addUserPasskey(conn.Context(ctx), userID, data)
 	})
 }
 
 func (c *postgresClient) AddUserPasskeyForClaim(ctx context.Context, userID string, data []byte, sourceID, claim string) error {
 	return c.immediate(ctx, authLock, func(conn *stateConn) error {
-		if err := requireSessionClaim(ctx, conn, sourceID, claim, &userID); err != nil {
+		ctx := conn.Context(ctx)
+		if err := requireSessionClaim(ctx, sourceID, claim, &userID); err != nil {
 			return err
 		}
-		if _, err := models.FindUser(ctx, conn, userID); err != nil {
-			return err
-		}
-		if err := ensureUniqueCredential(ctx, conn, data); err != nil {
-			return err
-		}
-		return (&models.Passkey{UserID: userID, Data: data}).Insert(ctx, conn, boil.Infer())
+		return addUserPasskey(ctx, userID, data)
 	})
+}
+
+func requireUser(ctx context.Context, userID string) error {
+	exists, err := db.Table("users").WhereEq("id", userID).Exists(ctx)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+func addUserPasskey(ctx context.Context, userID string, data []byte) error {
+	if err := requireUser(ctx, userID); err != nil {
+		return err
+	}
+	if err := ensureUniqueCredential(ctx, data); err != nil {
+		return err
+	}
+	return insertPasskey(ctx, &models.Passkey{UserID: userID, Data: data})
 }
 
 func (c *postgresClient) DeleteUserPasskeyKeepingOne(ctx context.Context, userID, id string) error {
 	return c.immediate(ctx, authLock, func(conn *stateConn) error {
-		var owned bool
-		if err := conn.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM passkeys WHERE id=$1 AND user_id=$2)", id, userID).Scan(&owned); err != nil {
+		keys := db.Table("passkeys").On(conn).WhereEq("user_id", userID)
+		key := keys.WhereEq("id", id)
+		owned, err := key.Exists(ctx)
+		if err != nil {
 			return err
 		}
 		if !owned {
 			return sql.ErrNoRows
 		}
-		var count int
-		if err := conn.QueryRowContext(ctx, "SELECT count(*) FROM passkeys WHERE user_id=$1", userID).Scan(&count); err != nil {
+		count, err := keys.Count(ctx)
+		if err != nil {
 			return err
 		}
 		if count <= 1 {
 			return ErrLastPasskey
 		}
-		_, err := conn.ExecContext(ctx, "DELETE FROM passkeys WHERE id=$1 AND user_id=$2", id, userID)
+		_, err = key.Delete(ctx)
 		return err
 	})
 }
@@ -214,49 +222,41 @@ type AuthenticationProof struct {
 func (c *postgresClient) AuthenticateSession(ctx context.Context, proof AuthenticationProof) (*models.Session, error) {
 	var session *models.Session
 	err := c.immediate(ctx, authLock, func(conn *stateConn) error {
-		if err := requireSessionClaim(ctx, conn, proof.SourceID, proof.Claim, nil); err != nil {
+		ctx := conn.Context(ctx)
+		if err := requireSessionClaim(ctx, proof.SourceID, proof.Claim, nil); err != nil {
 			return err
 		}
-		if _, err := models.FindUser(ctx, conn, proof.UserID); err != nil {
+		if err := requireUser(ctx, proof.UserID); err != nil {
 			return err
 		}
-		result, err := conn.ExecContext(ctx, "UPDATE passkeys SET data=$1,updated_at=$2 WHERE id=$3 AND user_id=$4 AND data=$5", proof.UpdatedCredential, time.Now(), proof.PasskeyID, proof.UserID, proof.ExpectedCredential)
-		if err != nil {
-			return err
-		}
-		count, err := result.RowsAffected()
+		count, err := db.Table("passkeys").WhereEq("id", proof.PasskeyID).WhereEq("user_id", proof.UserID).
+			WhereEq("data", proof.ExpectedCredential).Update(ctx, db.Values{"data": proof.UpdatedCredential, "updated_at": time.Now()})
 		if err != nil {
 			return err
 		}
 		if count != 1 {
 			return ErrCredentialChanged
 		}
-		session, err = rotateConsumedSession(ctx, conn, proof.SourceID, proof.UserID, proof.Claim)
+		session, err = rotateConsumedSession(ctx, proof.SourceID, proof.UserID, proof.Claim)
 		return err
 	})
 	return session, err
 }
 
-func rotateConsumedSession(ctx context.Context, conn *stateConn, sourceID, userID, claim string) (*models.Session, error) {
+func rotateConsumedSession(ctx context.Context, sourceID, userID, claim string) (*models.Session, error) {
 	id, err := ksuid.NewRandom()
 	if err != nil {
 		return nil, err
 	}
 	now := time.Now()
-	result, err := conn.ExecContext(ctx, "UPDATE sessions SET deleted=true WHERE id=$1 AND user_id IS NULL AND deleted=false AND expires_at>$2 AND meta=$3", sourceID, now, claimedSessionMeta(claim))
-	if err != nil {
-		return nil, err
-	}
-	count, err := result.RowsAffected()
+	count, err := liveSession(sourceID, now).WhereNull("user_id").WhereEq("meta", claimedSessionMeta(claim)).
+		Update(ctx, db.Values{"deleted": true})
 	if err != nil {
 		return nil, err
 	}
 	if count != 1 {
 		return nil, sql.ErrNoRows
 	}
-	session := &models.Session{ID: id.String(), UserID: null.StringFrom(userID), ExpiresAt: now.Add(7 * 24 * time.Hour), LastUsed: now, Meta: []byte(`{}`)}
-	if err := session.Insert(ctx, conn, boil.Infer()); err != nil {
-		return nil, err
-	}
-	return session, nil
+	session := &models.Session{ID: id.String(), UserID: null.StringFrom(userID), ExpiresAt: now.Add(7 * 24 * time.Hour), Meta: []byte(`{}`)}
+	return insertSession(ctx, session, now)
 }

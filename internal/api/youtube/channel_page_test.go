@@ -16,14 +16,14 @@ type channelPageTransport func(*http.Request) (*http.Response, error)
 func (f channelPageTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestGetChannelPageUsesPublicPage(t *testing.T) {
-	c := &client{http: &http.Client{Transport: channelPageTransport(func(r *http.Request) (*http.Response, error) {
+	c := &Client{http: &http.Client{Transport: channelPageTransport(func(r *http.Request) (*http.Response, error) {
 		if r.Method != http.MethodGet || r.URL.Host != "www.youtube.com" || r.URL.Path != "/channel/"+testPageChannelID || r.URL.Query().Get("key") != "" || r.Header.Get("Authorization") != "" {
 			t.Fatalf("unexpected channel request: %s %s", r.Method, r.URL)
 		}
 		body := `<script>var ytInitialData = {"metadata":{"channelMetadataRenderer":{"externalId":"` + testPageChannelID + `","title":"A & B","description":"Line one\nLine two","avatar":{"thumbnails":[{"url":"//example.com/avatar"}]}}}}; anotherFunction();</script>`
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
 	})}}
-	channel, err := c.GetChannelPage(context.Background(), testPageChannelID)
+	channel, err := c.GetChannelPage(t.Context(), testPageChannelID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,23 +94,23 @@ func TestParseChannelPageRejectsUnavailableAndMismatchedPages(t *testing.T) {
 func TestGetChannelPageErrors(t *testing.T) {
 	for _, status := range []int{http.StatusNotFound, http.StatusTooManyRequests} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
-			c := &client{http: &http.Client{Transport: channelPageTransport(func(r *http.Request) (*http.Response, error) {
+			c := &Client{http: &http.Client{Transport: channelPageTransport(func(r *http.Request) (*http.Response, error) {
 				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader("unavailable"))}, nil
 			})}}
-			if _, err := c.GetChannelPage(context.Background(), testPageChannelID); err == nil {
+			if _, err := c.GetChannelPage(t.Context(), testPageChannelID); err == nil {
 				t.Fatal("expected HTTP error")
 			}
 		})
 	}
-	c := &client{http: &http.Client{Transport: channelPageTransport(func(r *http.Request) (*http.Response, error) {
+	c := &Client{http: &http.Client{Transport: channelPageTransport(func(r *http.Request) (*http.Response, error) {
 		return nil, r.Context().Err()
 	})}}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if _, err := c.GetChannelPage(ctx, testPageChannelID); err == nil {
 		t.Fatal("expected cancellation")
 	}
-	if _, err := c.GetChannelPage(context.Background(), "../../bad"); err == nil {
+	if _, err := c.GetChannelPage(t.Context(), "../../bad"); err == nil {
 		t.Fatal("expected invalid ID error")
 	}
 }

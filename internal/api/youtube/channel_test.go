@@ -1,9 +1,6 @@
 package youtube
 
 import (
-	"context"
-	"encoding/json"
-	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,11 +8,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cufee/feedlr-yt/internal/api/youtube/auth"
+	"github.com/cufee/feedlr-yt/tests/mock"
 	"google.golang.org/api/option"
 	youtubeapi "google.golang.org/api/youtube/v3"
 )
 
-func TestGetChannelVideosDerivesUploadsPlaylistWithoutChannelLookup(t *testing.T) {
+func TestGetPlaylistVideosUsesUploadsIDWithoutChannelLookup(t *testing.T) {
 	var requestPath string
 	var playlistID string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -27,7 +26,7 @@ func TestGetChannelVideosDerivesUploadsPlaylistWithoutChannelLookup(t *testing.T
 	defer server.Close()
 
 	service, err := youtubeapi.NewService(
-		context.Background(),
+		t.Context(),
 		option.WithEndpoint(server.URL+"/"),
 		option.WithHTTPClient(server.Client()),
 		option.WithoutAuthentication(),
@@ -35,8 +34,12 @@ func TestGetChannelVideosDerivesUploadsPlaylistWithoutChannelLookup(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := &client{service: service}
-	if _, err := c.GetChannelVideos("UCYO_jab_esuFRV4b17AJtAw", time.Time{}, 3); err != nil {
+	c := &Client{service: service}
+	uploadsID, err := ChannelUploadsPlaylistID(testPageChannelID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.GetPlaylistVideosContext(t.Context(), uploadsID, time.Time{}, 3); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(requestPath, "channels") {
@@ -50,7 +53,8 @@ func TestGetChannelVideosDerivesUploadsPlaylistWithoutChannelLookup(t *testing.T
 	}
 }
 
-func TestGetChannelVideos(t *testing.T) {
+func liveClient(t *testing.T) *Client {
+	t.Helper()
 	if os.Getenv("FEEDLR_INTEGRATION_TESTS") == "" {
 		t.Skip("set FEEDLR_INTEGRATION_TESTS=1 to run integration tests against live services")
 	}
@@ -58,24 +62,23 @@ func TestGetChannelVideos(t *testing.T) {
 		t.Skip("YOUTUBE_API_KEY not set")
 	}
 
-	client, err := NewClient(os.Getenv("YOUTUBE_API_KEY"), nil)
+	httpClient := &http.Client{Timeout: 15 * time.Second}
+	session, err := auth.NewClientWithHTTPClient(&mock.AuthStore{}, httpClient, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	videos, err := client.GetChannelVideos("UCXuqSBlHAE6Xw-yeJA0Tunw", time.Time{}, 3)
+	t.Cleanup(func() { session.Close() })
+	done, err := session.Authenticate(t.Context(), true)
 	if err != nil {
-		t.Error(err)
+		t.Fatal(err)
 	}
-
-	if len(videos) != 3 {
-		t.Errorf("expected 3 videos, got %v", len(videos))
+	<-done
+	if session.AuthStatus() != auth.AuthStatusAuthenticated {
+		t.Fatal("device authentication failed")
 	}
-
-	e, err := json.MarshalIndent(videos, "", "  ")
+	client, err := NewClientWithHTTPClient(os.Getenv("YOUTUBE_API_KEY"), session, httpClient, nil)
 	if err != nil {
-		t.Error(err)
+		t.Fatal(err)
 	}
-
-	log.Print(string(e))
+	return client
 }

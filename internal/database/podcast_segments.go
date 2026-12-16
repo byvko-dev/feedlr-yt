@@ -6,10 +6,7 @@ import (
 	"time"
 
 	"github.com/aarondl/null/v9"
-	"github.com/aarondl/sqlboiler/v4/boil"
-	"github.com/aarondl/sqlboiler/v4/queries/qm"
-	"github.com/cufee/feedlr-yt/internal/database/models"
-	"github.com/lucsky/cuid"
+	"go.laravel.com/db"
 )
 
 const (
@@ -29,7 +26,7 @@ type PodcastSegment struct {
 type PodcastSegmentAnalysis struct {
 	ID, VideoID, TranscriptHash, TranscriptURL, Model, PromptVersion, Status, Error string
 	StartedAt, CompletedAt                                                          null.Time
-	Segments                                                                        []PodcastSegment
+	Segments                                                                        []PodcastSegment `db:"-"`
 }
 
 type PodcastSegmentsClient interface {
@@ -43,93 +40,107 @@ type PodcastSegmentsClient interface {
 }
 
 func (c *postgresClient) UpsertPodcastTranscript(ctx context.Context, s PodcastTranscript) error {
-	v := &models.PodcastEpisodeTranscript{VideoID: s.VideoID, URL: s.URL, MimeType: s.MIMEType, Language: null.StringFrom(s.Language), Rel: null.StringFrom(s.Rel), UpdatedAt: time.Now()}
-	return v.Upsert(ctx, c.db, true, []string{models.PodcastEpisodeTranscriptColumns.VideoID}, boil.Blacklist(models.PodcastEpisodeTranscriptColumns.VideoID), boil.Infer())
-}
-func (c *postgresClient) GetPodcastTranscript(ctx context.Context, videoID string) (PodcastTranscript, error) {
-	v, err := models.FindPodcastEpisodeTranscript(ctx, c.db, videoID)
-	if err != nil {
-		return PodcastTranscript{}, err
-	}
-	return PodcastTranscript{VideoID: v.VideoID, URL: v.URL, MIMEType: v.MimeType, Language: v.Language.String, Rel: v.Rel.String}, nil
-}
-func (c *postgresClient) DeletePodcastTranscript(ctx context.Context, videoID string) error {
-	_, err := models.PodcastEpisodeTranscripts(models.PodcastEpisodeTranscriptWhere.VideoID.EQ(videoID)).DeleteAll(ctx, c.db)
+	_, err := db.Table("podcast_episode_transcripts").Upsert(c.context(ctx), []db.Values{{
+		"video_id": s.VideoID, "url": s.URL, "mime_type": s.MIMEType,
+		"language": s.Language, "rel": s.Rel, "updated_at": time.Now(),
+	}}, []string{"video_id"}, nil)
 	return err
 }
-func mapAnalysis(v *models.PodcastSegmentAnalysis, rows models.PodcastEpisodeSegmentSlice) PodcastSegmentAnalysis {
-	a := PodcastSegmentAnalysis{ID: v.ID, VideoID: v.VideoID, TranscriptHash: v.TranscriptHash, TranscriptURL: v.TranscriptURL, Model: v.Model, PromptVersion: v.PromptVersion, Status: v.Status, Error: v.Error.String, StartedAt: v.StartedAt, CompletedAt: v.CompletedAt}
-	for _, r := range rows {
-		a.Segments = append(a.Segments, PodcastSegment{Category: r.Category, StartMS: int(r.StartMS), EndMS: int(r.EndMS), StartCue: int(r.StartCue), EndCue: int(r.EndCue), StartText: r.StartText, EndText: r.EndText, Reason: r.Reason, Brand: r.Brand.String})
-	}
-	return a
+
+func (c *postgresClient) GetPodcastTranscript(ctx context.Context, videoID string) (PodcastTranscript, error) {
+	return db.Table("podcast_episode_transcripts").WhereEq("video_id", videoID).
+		Select("video_id", "url", "mime_type").
+		SelectRaw("COALESCE(language, '') AS language, COALESCE(rel, '') AS rel").
+		First[PodcastTranscript](c.context(ctx))
 }
-func (c *postgresClient) analysis(ctx context.Context, mods ...qm.QueryMod) (PodcastSegmentAnalysis, error) {
-	v, err := models.PodcastSegmentAnalyses(mods...).One(ctx, c.db)
+
+func (c *postgresClient) DeletePodcastTranscript(ctx context.Context, videoID string) error {
+	_, err := db.Table("podcast_episode_transcripts").WhereEq("video_id", videoID).Delete(c.context(ctx))
+	return err
+}
+
+func (c *postgresClient) analysis(ctx context.Context, query *db.Query) (PodcastSegmentAnalysis, error) {
+	ctx = c.context(ctx)
+	a, err := query.Select("id", "video_id", "transcript_hash", "transcript_url", "model", "prompt_version", "status", "started_at", "completed_at").
+		SelectRaw("COALESCE(error, '') AS error").First[PodcastSegmentAnalysis](ctx)
 	if err != nil {
 		return PodcastSegmentAnalysis{}, err
 	}
-	rows, err := models.PodcastEpisodeSegments(qm.Where(models.PodcastEpisodeSegmentColumns.AnalysisID+"=?", v.ID), qm.OrderBy(models.PodcastEpisodeSegmentColumns.Position)).All(ctx, c.db)
+	err = db.Table("podcast_episode_segments").WhereEq("analysis_id", a.ID).OrderBy("position").
+		Select("category", "start_ms", "end_ms", "start_cue", "end_cue", "start_text", "end_text", "reason").
+		SelectRaw("COALESCE(brand, '') AS brand").GetInto(ctx, &a.Segments)
 	if err != nil {
 		return PodcastSegmentAnalysis{}, err
 	}
-	return mapAnalysis(v, rows), nil
+	return a, nil
 }
+
 func (c *postgresClient) GetPodcastSegmentAnalysis(ctx context.Context, videoID, hash, model, prompt string) (PodcastSegmentAnalysis, error) {
-	return c.analysis(ctx, models.PodcastSegmentAnalysisWhere.VideoID.EQ(videoID), models.PodcastSegmentAnalysisWhere.TranscriptHash.EQ(hash), models.PodcastSegmentAnalysisWhere.Model.EQ(model), models.PodcastSegmentAnalysisWhere.PromptVersion.EQ(prompt))
+	return c.analysis(ctx, db.Table("podcast_segment_analyses").WhereEq("video_id", videoID).
+		WhereEq("transcript_hash", hash).WhereEq("model", model).WhereEq("prompt_version", prompt))
 }
+
 func (c *postgresClient) GetLatestPodcastSegmentAnalysis(ctx context.Context, videoID string) (PodcastSegmentAnalysis, error) {
-	return c.analysis(ctx, models.PodcastSegmentAnalysisWhere.VideoID.EQ(videoID),
-		qm.Where(`EXISTS (SELECT 1 FROM podcast_processing_jobs WHERE analysis_id = podcast_segment_analyses.id AND video_id = podcast_segment_analyses.video_id)`),
-		qm.OrderBy(models.PodcastSegmentAnalysisColumns.CreatedAt+" DESC"))
+	linkedJob := db.Table("podcast_processing_jobs").
+		WhereColumn("analysis_id", "=", "podcast_segment_analyses.id").
+		WhereColumn("podcast_processing_jobs.video_id", "=", "podcast_segment_analyses.video_id")
+	return c.analysis(ctx, db.Table("podcast_segment_analyses").WhereEq("video_id", videoID).
+		WhereExists(linkedJob).OrderByDesc("created_at"))
 }
 
 func (c *postgresClient) AcquirePodcastSegmentAnalysis(ctx context.Context, videoID, hash, url, model, prompt string) (PodcastSegmentAnalysis, bool, error) {
 	now := time.Now()
-	v := &models.PodcastSegmentAnalysis{ID: cuid.New(), VideoID: videoID, TranscriptHash: hash, TranscriptURL: url, Model: model, PromptVersion: prompt, Status: PodcastSegmentPending, CreatedAt: now, UpdatedAt: now}
-	if err := v.Insert(ctx, c.db, boil.Infer()); err != nil {
-		a, e := c.GetPodcastSegmentAnalysis(ctx, videoID, hash, model, prompt)
-		return a, false, e
-	}
-	v.Status = PodcastSegmentRunning
-	v.StartedAt = null.TimeFrom(now)
-	_, err := v.Update(ctx, c.db, boil.Whitelist(models.PodcastSegmentAnalysisColumns.Status, models.PodcastSegmentAnalysisColumns.StartedAt, models.PodcastSegmentAnalysisColumns.UpdatedAt))
+	id := ensureID("")
+	// Claim a new analysis atomically without resetting another worker's progress.
+	inserted, err := db.Table("podcast_segment_analyses").Upsert(c.context(ctx), []db.Values{{
+		"id": id, "video_id": videoID, "transcript_hash": hash, "transcript_url": url,
+		"model": model, "prompt_version": prompt, "status": PodcastSegmentRunning,
+		"started_at": now, "created_at": now, "updated_at": now,
+	}}, []string{"video_id", "transcript_hash", "model", "prompt_version"}, []string{})
 	if err != nil {
 		return PodcastSegmentAnalysis{}, false, err
 	}
-	return mapAnalysis(v, nil), true, nil
+	if inserted == 0 {
+		a, err := c.GetPodcastSegmentAnalysis(ctx, videoID, hash, model, prompt)
+		return a, false, err
+	}
+	return PodcastSegmentAnalysis{
+		ID: id, VideoID: videoID, TranscriptHash: hash, TranscriptURL: url, Model: model,
+		PromptVersion: prompt, Status: PodcastSegmentRunning, StartedAt: null.TimeFrom(now),
+	}, true, nil
 }
+
 func (c *postgresClient) CompletePodcastSegmentAnalysis(ctx context.Context, id, status, failure string, segments []PodcastSegment) error {
 	tx, err := c.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	rollback := func(e error) error { _ = tx.Rollback(); return e }
-	v, err := models.FindPodcastSegmentAnalysis(ctx, tx, id)
+	defer tx.Rollback()
+	var videoID string
+	err = tx.QueryRowContext(ctx, `UPDATE podcast_segment_analyses
+		SET status = $1, error = $2, completed_at = $3, updated_at = $3
+		WHERE id = $4 RETURNING video_id`, status, failure, time.Now(), id).Scan(&videoID)
 	if err != nil {
-		return rollback(err)
+		return err
 	}
-	now := time.Now()
-	v.Status = status
-	v.Error = null.StringFrom(failure)
-	v.CompletedAt = null.TimeFrom(now)
-	v.UpdatedAt = now
-	if _, err = v.Update(ctx, tx, boil.Whitelist(models.PodcastSegmentAnalysisColumns.Status, models.PodcastSegmentAnalysisColumns.Error, models.PodcastSegmentAnalysisColumns.CompletedAt, models.PodcastSegmentAnalysisColumns.UpdatedAt)); err != nil {
-		return rollback(err)
-	}
-	if err = replacePodcastSegments(ctx, tx, id, v.VideoID, segments); err != nil {
-		return rollback(err)
+	if err := replacePodcastSegments(ctx, tx, id, videoID, segments); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
 
 func replacePodcastSegments(ctx context.Context, tx *sql.Tx, analysisID, videoID string, segments []PodcastSegment) error {
-	if _, err := models.PodcastEpisodeSegments(models.PodcastEpisodeSegmentWhere.AnalysisID.EQ(null.StringFrom(analysisID))).DeleteAll(ctx, tx); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM podcast_episode_segments WHERE analysis_id = $1`, analysisID); err != nil {
 		return err
 	}
 	for i, s := range segments {
-		row := &models.PodcastEpisodeSegment{ID: cuid.New(), VideoID: videoID, AnalysisID: null.StringFrom(analysisID), Source: PodcastSegmentSourceLLM, Position: int64(i), Category: s.Category, StartMS: int64(s.StartMS), EndMS: int64(s.EndMS), StartCue: int64(s.StartCue), EndCue: int64(s.EndCue), StartText: s.StartText, EndText: s.EndText, Reason: s.Reason, Brand: null.StringFrom(s.Brand)}
-		if err := row.Insert(ctx, tx, boil.Infer()); err != nil {
+		_, err := tx.ExecContext(ctx, `INSERT INTO podcast_episode_segments
+			(id, video_id, analysis_id, source, position, category, start_ms, end_ms,
+			 start_cue, end_cue, start_text, end_text, reason, brand)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+			ensureID(""), videoID, analysisID, PodcastSegmentSourceLLM, i, s.Category, s.StartMS, s.EndMS,
+			s.StartCue, s.EndCue, s.StartText, s.EndText, s.Reason, s.Brand)
+		if err != nil {
 			return err
 		}
 	}

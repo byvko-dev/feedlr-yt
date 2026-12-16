@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/lucsky/cuid"
+	"go.laravel.com/db"
 )
 
 // PodcastTranscriptContent is the complete, reusable transcript for a particular
@@ -53,11 +53,8 @@ type PodcastProcessingClient interface {
 }
 
 func (c *postgresClient) GetPodcastTranscriptContent(ctx context.Context, videoID, sourceKey string) (PodcastTranscriptContent, error) {
-	var v PodcastTranscriptContent
-	err := c.db.QueryRowContext(ctx, `SELECT video_id, source_key, source, source_url, content_hash, model, duration_ms, cues_json, usage_json, input_json
-		FROM podcast_transcript_contents WHERE video_id = $1 AND source_key = $2`, videoID, sourceKey).
-		Scan(&v.VideoID, &v.SourceKey, &v.Source, &v.SourceURL, &v.ContentHash, &v.Model, &v.DurationMS, &v.CuesJSON, &v.UsageJSON, &v.InputJSON)
-	return v, err
+	return db.Table("podcast_transcript_contents").WhereEq("video_id", videoID).WhereEq("source_key", sourceKey).
+		First[PodcastTranscriptContent](c.context(ctx))
 }
 
 func (c *postgresClient) SavePodcastTranscriptContent(ctx context.Context, v PodcastTranscriptContent) error {
@@ -69,23 +66,17 @@ func (c *postgresClient) SavePodcastTranscriptContent(ctx context.Context, v Pod
 	if len(inputs) == 0 {
 		inputs = []byte("{}")
 	}
-	_, err := c.db.ExecContext(ctx, `INSERT INTO podcast_transcript_contents
-		(video_id, source_key, source, source_url, content_hash, model, duration_ms, cues_json, usage_json, input_json, updated_at_ms)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-		ON CONFLICT(video_id, source_key) DO UPDATE SET
-		 source = excluded.source, source_url = excluded.source_url, content_hash = excluded.content_hash,
-		 model = excluded.model, duration_ms = excluded.duration_ms, cues_json = excluded.cues_json,
-		 usage_json = excluded.usage_json, input_json = excluded.input_json, updated_at_ms = excluded.updated_at_ms`,
-		v.VideoID, v.SourceKey, v.Source, v.SourceURL, v.ContentHash, v.Model, v.DurationMS, v.CuesJSON, usage, inputs, time.Now().UnixMilli())
+	_, err := db.Table("podcast_transcript_contents").Upsert(c.context(ctx), []db.Values{{
+		"video_id": v.VideoID, "source_key": v.SourceKey, "source": v.Source, "source_url": v.SourceURL,
+		"content_hash": v.ContentHash, "model": v.Model, "duration_ms": v.DurationMS, "cues_json": v.CuesJSON,
+		"usage_json": usage, "input_json": inputs, "updated_at_ms": time.Now().UnixMilli(),
+	}}, []string{"video_id", "source_key"}, nil)
 	return err
 }
 
 func (c *postgresClient) GetPodcastSourceValidation(ctx context.Context, videoID, metadataKey string) (PodcastSourceValidation, error) {
-	var v PodcastSourceValidation
-	err := c.db.QueryRowContext(ctx, `SELECT video_id, metadata_key, fingerprint, input_json, validated_at
-		FROM podcast_source_validations WHERE video_id = $1 AND metadata_key = $2`, videoID, metadataKey).
-		Scan(&v.VideoID, &v.MetadataKey, &v.Fingerprint, &v.InputJSON, &v.ValidatedAt)
-	return v, err
+	return db.Table("podcast_source_validations").WhereEq("video_id", videoID).WhereEq("metadata_key", metadataKey).
+		First[PodcastSourceValidation](c.context(ctx))
 }
 
 func (c *postgresClient) SavePodcastSourceValidation(ctx context.Context, v PodcastSourceValidation) error {
@@ -106,8 +97,8 @@ func (c *postgresClient) SetPodcastSegmentAnalysisInputs(ctx context.Context, id
 	if len(inputs) == 0 {
 		inputs = []byte("{}")
 	}
-	changed, err := podcastProcessingChanged(c.db.ExecContext(ctx, `UPDATE podcast_segment_analyses SET input_json = $1 WHERE id = $2`, inputs, id))
-	if err == nil && !changed {
+	changed, err := db.Table("podcast_segment_analyses").WhereEq("id", id).Update(c.context(ctx), db.Values{"input_json": inputs})
+	if err == nil && changed == 0 {
 		return sql.ErrNoRows
 	}
 	return err
@@ -139,9 +130,7 @@ func (c *postgresClient) SetPodcastProcessingAnalysisInputs(ctx context.Context,
 }
 
 func (c *postgresClient) GetPodcastSegmentAnalysisInputs(ctx context.Context, id string) ([]byte, error) {
-	var inputs []byte
-	err := c.db.QueryRowContext(ctx, `SELECT input_json FROM podcast_segment_analyses WHERE id = $1`, id).Scan(&inputs)
-	return inputs, err
+	return db.Table("podcast_segment_analyses").WhereEq("id", id).Value[[]byte](c.context(ctx), "input_json")
 }
 
 const podcastProcessingJobColumns = `id, video_id, source_key, model, prompt_version, status, phase, error, transcript_hash, analysis_id, duration_ms, token`
@@ -168,13 +157,12 @@ func (c *postgresClient) EnqueuePodcastProcessingJob(ctx context.Context, videoI
 		 token = CASE WHEN podcast_processing_jobs.status IN ('failed', 'unavailable') THEN '' ELSE podcast_processing_jobs.token END,
 		 lease_until_ms = CASE WHEN podcast_processing_jobs.status IN ('failed', 'unavailable') THEN 0 ELSE podcast_processing_jobs.lease_until_ms END,
 		 updated_at_ms = CASE WHEN podcast_processing_jobs.status IN ('failed', 'unavailable') THEN excluded.updated_at_ms ELSE podcast_processing_jobs.updated_at_ms END
-		RETURNING `+podcastProcessingJobColumns, cuid.New(), videoID, sourceKey, model, prompt, now, now))
+		RETURNING `+podcastProcessingJobColumns, ensureID(""), videoID, sourceKey, model, prompt, now, now))
 }
 
 func (c *postgresClient) GetPodcastProcessingJob(ctx context.Context, videoID, sourceKey, model, prompt string) (PodcastProcessingJob, error) {
-	return scanPodcastProcessingJob(c.db.QueryRowContext(ctx, `SELECT `+podcastProcessingJobColumns+`
-		FROM podcast_processing_jobs WHERE video_id = $1 AND source_key = $2 AND model = $3 AND prompt_version = $4`,
-		videoID, sourceKey, model, prompt))
+	return db.Table("podcast_processing_jobs").WhereEq("video_id", videoID).WhereEq("source_key", sourceKey).
+		WhereEq("model", model).WhereEq("prompt_version", prompt).First[PodcastProcessingJob](c.context(ctx))
 }
 
 func podcastLeaseDeadline(token string, lease time.Duration) (int64, int64, error) {
@@ -221,21 +209,25 @@ func (c *postgresClient) ClaimPodcastProcessingJob(ctx context.Context, token st
 	return v, true, nil
 }
 
+func (c *postgresClient) updateOwnedPodcastJob(ctx context.Context, id, token string, now int64, values db.Values) (bool, error) {
+	values["updated_at_ms"] = now
+	changed, err := db.Table("podcast_processing_jobs").WhereEq("id", id).WhereEq("status", PodcastSegmentRunning).
+		WhereEq("token", token).Where("lease_until_ms", ">", now).Update(c.context(ctx), values)
+	return changed > 0, err
+}
+
 func (c *postgresClient) RenewPodcastProcessingJob(ctx context.Context, id, token string, lease time.Duration) (bool, error) {
 	now, until, err := podcastLeaseDeadline(token, lease)
 	if err != nil {
 		return false, err
 	}
-	return podcastProcessingChanged(c.db.ExecContext(ctx, `UPDATE podcast_processing_jobs SET lease_until_ms = $1, updated_at_ms = $2
-		WHERE id = $3 AND status = 'running' AND token = $4 AND lease_until_ms > $5`, until, now, id, token, now))
+	return c.updateOwnedPodcastJob(ctx, id, token, now, db.Values{"lease_until_ms": until})
 }
 
 func (c *postgresClient) UpdatePodcastProcessingJob(ctx context.Context, id, token, phase, hash, analysisID string, durationMS int) (bool, error) {
-	now := time.Now().UnixMilli()
-	return podcastProcessingChanged(c.db.ExecContext(ctx, `UPDATE podcast_processing_jobs
-		SET phase = $1, transcript_hash = $2, analysis_id = $3, duration_ms = $4, updated_at_ms = $5
-		WHERE id = $6 AND status = 'running' AND token = $7 AND lease_until_ms > $8`,
-		phase, hash, analysisID, durationMS, now, id, token, now))
+	return c.updateOwnedPodcastJob(ctx, id, token, time.Now().UnixMilli(), db.Values{
+		"phase": phase, "transcript_hash": hash, "analysis_id": analysisID, "duration_ms": durationMS,
+	})
 }
 
 // PublishPodcastSegmentAnalysis replaces the job's aggregate with the complete
@@ -301,10 +293,9 @@ func (c *postgresClient) FinishPodcastProcessingJob(ctx context.Context, id, tok
 	if status != PodcastSegmentReady && status != PodcastSegmentFailed && status != PodcastSegmentUnavailable {
 		return false, fmt.Errorf("invalid terminal podcast processing status %q", status)
 	}
-	now := time.Now().UnixMilli()
-	return podcastProcessingChanged(c.db.ExecContext(ctx, `UPDATE podcast_processing_jobs
-		SET status = $1, phase = $2, error = $3, token = '', lease_until_ms = 0, updated_at_ms = $4
-		WHERE id = $5 AND status = 'running' AND token = $6 AND lease_until_ms > $7`, status, status, failure, now, id, token, now))
+	return c.updateOwnedPodcastJob(ctx, id, token, time.Now().UnixMilli(), db.Values{
+		"status": status, "phase": status, "error": failure, "token": "", "lease_until_ms": 0,
+	})
 }
 
 func podcastProcessingChanged(result sql.Result, err error) (bool, error) {
@@ -345,6 +336,6 @@ func (c *postgresClient) AcquirePodcastTranscriptionSlot(ctx context.Context, to
 }
 
 func (c *postgresClient) ReleasePodcastTranscriptionSlot(ctx context.Context, token string) error {
-	_, err := c.db.ExecContext(ctx, `DELETE FROM podcast_transcription_slots WHERE token = $1`, token)
+	_, err := db.Table("podcast_transcription_slots").WhereEq("token", token).Delete(c.context(ctx))
 	return err
 }

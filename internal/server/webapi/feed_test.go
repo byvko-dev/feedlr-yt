@@ -177,3 +177,30 @@ func TestAPIFeedKeepsOlderUnwatchedItemsAcrossRefreshAndPlayback(t *testing.T) {
 		}
 	}
 }
+
+func TestAPIFeedMutationValidation(t *testing.T) {
+	f := newFixture(t)
+	for _, tc := range []struct {
+		method, path, body, field, message string
+	}{
+		{"PUT", "/watch-later/pe_first", `{"present":null}`, "present", "Choose whether this item should be saved"},
+		{"PATCH", "/media/pe_first/state", `{"volume":101,"progressSeconds":-1}`, "progressSeconds", "Use a nonnegative position in seconds"},
+		{"PATCH", "/media/pe_first/state", `{"volume":101}`, "volume", "Use a volume from 0 to 100"},
+		{"PATCH", "/subscriptions/show", `{"filter":"unknown"}`, "filter", "Choose all, videos or streams"},
+	} {
+		res, value := f.request(t, tc.method, tc.path, tc.body, f.session, "")
+		if res.StatusCode != http.StatusUnprocessableEntity {
+			t.Fatalf("%s: %d %#v", tc.body, res.StatusCode, value)
+		}
+		f.check(t, value, "Error")
+		problem := value.(map[string]any)["error"].(map[string]any)
+		fields, _ := problem["fields"].(map[string]any)
+		if problem["code"] != "validation" || len(fields) != 1 || fields[tc.field] != tc.message {
+			t.Errorf("%s: expected only %s: %q, got %#v", tc.body, tc.field, tc.message, problem)
+		}
+	}
+	res, value := f.request(t, "PUT", "/watch-later/pe_first", `{"present":false}`, f.session, "")
+	if res.StatusCode != http.StatusOK || value.(map[string]any)["present"] != false {
+		t.Fatalf("explicit false should remove the item: %d %#v", res.StatusCode, value)
+	}
+}

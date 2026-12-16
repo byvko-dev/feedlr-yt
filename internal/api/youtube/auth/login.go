@@ -4,197 +4,25 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
-	"sync"
+	"strings"
 	"time"
 
 	"github.com/PuerkitoBio/goquery"
-	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/database/models"
-	"github.com/cufee/feedlr-yt/internal/metrics"
-	"github.com/cufee/feedlr-yt/internal/netproxy"
 	"github.com/google/uuid"
-	"github.com/pkg/errors"
-	"github.com/rs/zerolog/log"
 )
-
-func NewClient(store database.ConfigurationClient) (*Client, error) {
-	httpClient, err := netproxy.NewYouTubeHTTPClient(0)
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to initialize youtube proxy transport")
-	}
-
-	return &Client{
-		http:   httpClient,
-		authMx: &sync.Mutex{},
-		store:  store,
-	}, nil
-}
-
-func (c *Client) Close() error {
-	if c.taskTicker != nil {
-		c.taskTicker.Stop()
-	}
-	return nil
-}
-
-func (c *Client) Token(ctx context.Context) (string, error) {
-	if c.authStatus != AuthStatusAuthenticated || c.authData.Token.Access == "" {
-		err := errors.New("not authenticated")
-		metrics.ObserveYouTubeOAuthCall("token", err)
-		return "", err
-	}
-	if c.authData.Token.Expiration.Before(time.Now()) {
-		err := c.RefreshToken(ctx)
-		if err != nil {
-			metrics.ObserveYouTubeOAuthCall("token", err)
-			return "", err
-		}
-	}
-
-	metrics.ObserveYouTubeOAuthCall("token", nil)
-	return c.authData.Token.Access, nil
-}
-
-func (c *Client) AuthStatus() authStatus {
-	c.authMx.Lock()
-	defer c.authMx.Unlock()
-
-	return c.authStatus
-}
-
-func (c *Client) RefreshToken(ctx context.Context) error {
-	if !c.authMx.TryLock() {
-		return errors.New("auth already in progress")
-	}
-	defer c.authMx.Unlock()
-
-	c.authStatus = AuthStatusRefreshing
-	newToken, err := c.refreshAccessToken(ctx, c.authData.Client, c.authData.Token)
-	metrics.ObserveYouTubeOAuthCall("refresh_access_token", err)
-	if err != nil {
-		c.authStatus = AuthStatusExpired
-		return err
-	}
-	c.authData.Token.Access = newToken.Access
-	c.authData.Token.Expiration = newToken.Expiration
-	c.authStatus = AuthStatusAuthenticated
-
-	err = c.saveAuthCache(ctx, c.authData)
-	metrics.ObserveYouTubeOAuthCall("save_auth_cache", err)
-	if err != nil {
-		log.Err(err).Msg("failed to save auth cache")
-	}
-
-	return nil
-}
-
-func (c *Client) Authenticate(ctx context.Context, skipCache bool) (<-chan struct{}, error) {
-	if !skipCache {
-		cache, err := c.getAuthCache(ctx)
-		if err != nil && !database.IsErrNotFound(err) {
-			metrics.ObserveYouTubeOAuthCall("load_auth_cache", err)
-			return nil, err
-		}
-		if err == nil {
-			log.Debug().Msg("found a token cache")
-			metrics.ObserveYouTubeOAuthCall("load_auth_cache", nil)
-
-			done := make(chan struct{})
-			close(done)
-
-			c.authData = cache
-			c.authStatus = AuthStatusAuthenticated
-
-			err := c.RefreshToken(ctx)
-			if err != nil {
-				metrics.ObserveYouTubeOAuthCall("authenticate_with_cache", err)
-				return nil, err
-			}
-			metrics.ObserveYouTubeOAuthCall("authenticate_with_cache", nil)
-			return done, nil
-		}
-	}
-
-	log.Debug().Msg("requesting a new client ID")
-	url, code, done, err := c.authenticateNewClient(ctx)
-	metrics.ObserveYouTubeOAuthCall("authenticate_new_client", err)
-	if err != nil {
-		return nil, err
-	}
-	log.Info().Str("url", url).Str("code", code).Msg("Waiting for authentication")
-
-	return done, nil
-}
-
-func (c *Client) authenticateNewClient(ctx context.Context) (string, string, <-chan struct{}, error) {
-	if !c.authMx.TryLock() {
-		return "", "", nil, errors.New("auth already in progress")
-	}
-
-	var err error
-
-	c.authData = authData{}
-	c.authStatus = AuthStatusStarted
-	c.deviceUserCode = deviceAndUserCode{}
-
-	c.authData.Client, err = c.getClientID(ctx)
-	metrics.ObserveYouTubeOAuthCall("get_client_id", err)
-	if err != nil {
-		c.authStatus = AuthStatusExpired
-		return "", "", nil, err
-	}
-
-	c.deviceUserCode, err = c.getDeviceAndUsercode(ctx, c.authData.Client.ID)
-	metrics.ObserveYouTubeOAuthCall("get_device_user_code", err)
-	if err != nil {
-		c.authStatus = AuthStatusExpired
-		return "", "", nil, err
-	}
-
-	done := make(chan struct{})
-	go func() {
-		defer c.authMx.Unlock()
-		defer func() {
-			done <- struct{}{}
-		}()
-
-		ctx, cancel := context.WithDeadline(context.Background(), c.deviceUserCode.ExpiresAt)
-		defer cancel()
-
-		c.authData.Token, err = c.getAccessTokens(ctx, c.deviceUserCode, c.authData.Client)
-		metrics.ObserveYouTubeOAuthCall("get_access_tokens", err)
-		if err != nil {
-			c.authStatus = AuthStatusExpired
-			log.Err(err).Msg("failed to get access tokens")
-			return
-		}
-		c.authStatus = AuthStatusAuthenticated
-
-		err := c.saveAuthCache(ctx, c.authData)
-		metrics.ObserveYouTubeOAuthCall("save_auth_cache", err)
-		if err != nil {
-			log.Err(err).Msg("failed to save auth cache")
-		}
-	}()
-
-	return c.deviceUserCode.VerificationURL, c.deviceUserCode.UserCode, done, nil
-}
 
 func (c *Client) getAuthCache(ctx context.Context) (authData, error) {
 	config, err := c.store.GetConfiguration(ctx, constStoreKey)
 	if err != nil {
 		return authData{}, err
 	}
-
 	var data authData
 	err = json.Unmarshal(config.Data, &data)
-	if err != nil {
-		return authData{}, err
-	}
-
-	return data, nil
+	return data, err
 }
 
 func (c *Client) saveAuthCache(ctx context.Context, data authData) error {
@@ -202,152 +30,83 @@ func (c *Client) saveAuthCache(ctx context.Context, data authData) error {
 	if err != nil {
 		return err
 	}
-
 	_, err = c.store.UpsertConfiguration(ctx, &models.AppConfiguration{ID: constStoreKey, Data: encoded, Version: 1})
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func (c *Client) getAccessTokens(ctx context.Context, deviceAndUserCode deviceAndUserCode, clientID clientID) (AuthToken, error) {
-	payload := map[string]string{
-		"client_id":     clientID.ID,
-		"client_secret": clientID.Secret,
-		"code":          deviceAndUserCode.DeviceCode,
-		"grant_type":    "http://oauth.net/grant_type/device/1.0",
-	}
-
-	encoded, err := json.Marshal(payload)
-	if err != nil {
-		return AuthToken{}, errors.Wrap(err, "failed to encode server code payload")
-	}
-
-	ticker := time.NewTicker(time.Second * time.Duration(max(1, deviceAndUserCode.Interval)))
-	log.Debug().Int("interval", c.deviceUserCode.Interval).Msg("polling for auth token")
-
-tickerLoop:
-	for range ticker.C {
-		req, err := http.NewRequest("POST", authServerTokenURL, bytes.NewReader(encoded))
-		if err != nil {
-			return AuthToken{}, errors.Wrap(err, "failed to make a server code request")
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req = req.WithContext(ctx)
-
-		reqTime := time.Now()
-		res, err := c.http.Do(req)
-		metrics.ObserveYouTubeOAuthCall("poll_token", err)
-		if err != nil {
-			return AuthToken{}, err
-		}
-
-		body, err := io.ReadAll(res.Body)
-		res.Body.Close()
-		if err != nil {
-			return AuthToken{}, err
-		}
-
-		var data oAuth2TokensResponse
-		err = json.Unmarshal(body, &data)
-		metrics.ObserveYouTubeOAuthCall("poll_token_decode", err)
-		if err != nil {
-			return AuthToken{}, err
-		}
-
-		switch data.Error {
-		default:
-			ticker.Stop()
-			return AuthToken{
-				Type:       data.Type,
-				Scope:      data.Scope,
-				Access:     data.AccessToken,
-				Refresh:    data.RefreshToken,
-				Expiration: reqTime.Add(time.Second * time.Duration(data.ExpiresIn)),
-			}, nil
-
-		case "access_denied":
-			ticker.Stop()
-			return AuthToken{}, errors.New("access denied")
-		case "expired_token":
-			ticker.Stop()
-			return AuthToken{}, errors.New("token expired")
-
-		case "slow_down":
-			fallthrough
-		case "authorization_pending":
-			res.Body.Close()
-			log.Debug().Str("description", data.ErrorDescription).Msg("waiting for access tokens")
-			continue tickerLoop
-		}
-	}
-	return AuthToken{}, errors.New("ticker stopped before a token was obtained")
+	return err
 }
 
 func (c *Client) getClientID(ctx context.Context) (clientID, error) {
-	req, err := http.NewRequest("GET", youtubeTVURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, youtubeTVURL, nil)
 	if err != nil {
-		return clientID{}, errors.Wrap(err, "failed to make a new tv script request")
+		return clientID{}, err
 	}
-
 	req.Header.Set("User-Agent", "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version")
-	req.Header.Set("Referer", "https://www.youtube.com/tv")
+	req.Header.Set("Referer", youtubeTVURL)
 	req.Header.Set("Accept-Language", "en-US")
 
 	res, err := c.http.Do(req)
-	metrics.ObserveYouTubeOAuthCall("fetch_tv_page", err)
+	c.recorder.ObserveYouTubeOAuthCall("fetch_tv_page", err)
 	if err != nil {
-		return clientID{}, errors.Wrap(err, "failed to fetch tv script body")
+		return clientID{}, fmt.Errorf("fetch tv page: %w", err)
 	}
 	defer res.Body.Close()
-
-	body, err := io.ReadAll(res.Body)
+	if res.StatusCode != http.StatusOK {
+		return clientID{}, fmt.Errorf("tv page returned HTTP %d", res.StatusCode)
+	}
+	doc, err := goquery.NewDocumentFromReader(io.LimitReader(res.Body, 8<<20))
 	if err != nil {
-		return clientID{}, errors.New("failed to read tv script response body")
+		return clientID{}, fmt.Errorf("parse tv page: %w", err)
 	}
-
-	document, err := goquery.NewDocumentFromReader(bytes.NewReader(body))
+	src, ok := doc.Find(`script[id="base-js"]`).Attr("src")
+	if !ok || !strings.HasPrefix(src, "/") {
+		return clientID{}, fmt.Errorf("missing tv script path")
+	}
+	req, err = http.NewRequestWithContext(ctx, http.MethodGet, youtubeBaseURL+src, nil)
 	if err != nil {
-		return clientID{}, errors.Wrap(err, "failed to parse document")
+		return clientID{}, err
 	}
-
-	script := document.Find(`script[id="base-js"]`)
-	if script == nil {
-		println(string(body))
-		return clientID{}, errors.New("failed to find a tv script in response body")
-	}
-
-	src, exists := script.Attr("src")
-	if !exists {
-		return clientID{}, errors.New("failed to find a tv script src in response body")
-	}
-
-	req, err = http.NewRequest("GET", youtubeBaseURL+src, nil)
-	if err != nil {
-		return clientID{}, errors.Wrap(err, "failed to create a tv script content request")
-	}
-	req = req.WithContext(ctx)
-
 	res, err = c.http.Do(req)
-	metrics.ObserveYouTubeOAuthCall("fetch_tv_script", err)
+	c.recorder.ObserveYouTubeOAuthCall("fetch_tv_script", err)
 	if err != nil {
-		return clientID{}, errors.Wrap(err, "failed to get tv script content")
+		return clientID{}, fmt.Errorf("fetch tv script: %w", err)
 	}
 	defer res.Body.Close()
-
-	scriptBody, err := io.ReadAll(res.Body)
+	if res.StatusCode != http.StatusOK {
+		return clientID{}, fmt.Errorf("tv script returned HTTP %d", res.StatusCode)
+	}
+	script, err := io.ReadAll(io.LimitReader(res.Body, 16<<20))
 	if err != nil {
-		return clientID{}, errors.Wrap(err, "failed to read tv script content")
+		return clientID{}, fmt.Errorf("read tv script: %w", err)
 	}
-
-	// https://github.com/LuanRT/YouTube.js/blob/main/src/core/OAuth2.ts#L300
-	// junk, id, secret
-	group := regexClientIdentity.FindStringSubmatch(string(scriptBody))
+	group := regexClientIdentity.FindSubmatch(script)
 	if len(group) < 3 {
-		return clientID{}, errors.New("failed to find clientId in tv script body")
+		return clientID{}, fmt.Errorf("failed to find clientId in tv script body")
 	}
+	return clientID{ID: string(group[1]), Secret: string(group[2])}, nil
+}
 
-	return clientID{ID: group[1], Secret: group[2]}, nil
+// OAuth returns structured errors (including authorization_pending) on HTTP 400.
+func (c *Client) postOAuth(ctx context.Context, endpoint, operation, decodeMetric string, payload map[string]string, out any) error {
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encoded))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := c.http.Do(req)
+	c.recorder.ObserveYouTubeOAuthCall(operation, err)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusBadRequest {
+		return fmt.Errorf("%s returned HTTP %d", operation, res.StatusCode)
+	}
+	err = json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(out)
+	c.recorder.ObserveYouTubeOAuthCall(decodeMetric, err)
+	return err
 }
 
 func (c *Client) getDeviceAndUsercode(ctx context.Context, clientID string) (deviceAndUserCode, error) {
@@ -357,40 +116,46 @@ func (c *Client) getDeviceAndUsercode(ctx context.Context, clientID string) (dev
 		"device_id":    uuid.NewString(),
 		"device_model": "ytlr::",
 	}
-
-	encoded, err := json.Marshal(payload)
-	if err != nil {
-		return deviceAndUserCode{}, errors.Wrap(err, "failed to encode server code payload")
-	}
-
-	req, err := http.NewRequest("POST", authServerCodeURL, bytes.NewReader(encoded))
-	if err != nil {
-		return deviceAndUserCode{}, errors.Wrap(err, "failed to make a server code request")
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req = req.WithContext(ctx)
-
-	reqTime := time.Now()
-	res, err := c.http.Do(req)
-	metrics.ObserveYouTubeOAuthCall("request_device_code", err)
-	if err != nil {
+	start := time.Now()
+	var code deviceAndUserCode
+	if err := c.postOAuth(ctx, authServerCodeURL, "request_device_code", "decode_device_code", payload, &code); err != nil {
 		return deviceAndUserCode{}, err
 	}
-	defer res.Body.Close()
-
-	var body deviceAndUserCode
-	err = json.NewDecoder(res.Body).Decode(&body)
-	metrics.ObserveYouTubeOAuthCall("decode_device_code", err)
-	if err != nil {
-		return deviceAndUserCode{}, errors.Wrap(err, "failed to unmarshal server code response body")
+	if code.ErrorCode != "" || code.DeviceCode == "" || code.ExpiresIn <= 0 {
+		return deviceAndUserCode{}, fmt.Errorf("invalid device code response: %s", code.ErrorCode)
 	}
+	code.ExpiresAt = start.Add(time.Second * time.Duration(code.ExpiresIn))
+	return code, nil
+}
 
-	if body.ErrorCode != "" {
-		return deviceAndUserCode{}, errors.Wrap(errors.New(body.ErrorCode), "server code request returned an error")
+func (c *Client) getAccessTokens(ctx context.Context, code deviceAndUserCode, id clientID) (AuthToken, error) {
+	payload := map[string]string{
+		"client_id":     id.ID,
+		"client_secret": id.Secret,
+		"code":          code.DeviceCode,
+		"grant_type":    "http://oauth.net/grant_type/device/1.0",
 	}
-
-	body.ExpiresAt = reqTime.Add(time.Second * time.Duration(body.ExpiresIn))
-	return body, nil
+	interval := time.Second * time.Duration(max(1, code.Interval))
+	for {
+		select {
+		case <-ctx.Done():
+			return AuthToken{}, ctx.Err()
+		case <-time.After(interval):
+		}
+		start := time.Now()
+		var data oAuth2TokensResponse
+		if err := c.postOAuth(ctx, authServerTokenURL, "poll_token", "poll_token_decode", payload, &data); err != nil {
+			return AuthToken{}, err
+		}
+		switch data.Error {
+		case "authorization_pending":
+			continue
+		case "slow_down":
+			interval += 5 * time.Second
+		default:
+			return data.token(start)
+		}
+	}
 }
 
 func (c *Client) refreshAccessToken(ctx context.Context, client clientID, token AuthToken) (AuthToken, error) {
@@ -400,40 +165,26 @@ func (c *Client) refreshAccessToken(ctx context.Context, client clientID, token 
 		"refresh_token": token.Refresh,
 		"grant_type":    "refresh_token",
 	}
-
-	encoded, err := json.Marshal(payload)
-	if err != nil {
-		return AuthToken{}, errors.Wrap(err, "failed to encode refresh token payload")
-	}
-
-	req, err := http.NewRequest("POST", authServerTokenURL, bytes.NewReader(encoded))
-	if err != nil {
-		return AuthToken{}, errors.Wrap(err, "failed to make a refresh token request")
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req = req.WithContext(ctx)
-
-	reqTime := time.Now()
-	res, err := c.http.Do(req)
-	metrics.ObserveYouTubeOAuthCall("refresh_token_request", err)
-	if err != nil {
+	start := time.Now()
+	var data oAuth2TokensResponse
+	if err := c.postOAuth(ctx, authServerTokenURL, "refresh_token_request", "refresh_token_decode", payload, &data); err != nil {
 		return AuthToken{}, err
 	}
-	defer res.Body.Close()
+	return data.token(start)
+}
 
-	var data oAuth2TokensResponse
-	err = json.NewDecoder(res.Body).Decode(&data)
-	metrics.ObserveYouTubeOAuthCall("refresh_token_decode", err)
-	if err != nil {
-		return AuthToken{}, errors.Wrap(err, "failed to decode token response")
+func (data oAuth2TokensResponse) token(start time.Time) (AuthToken, error) {
+	if data.Error != "" {
+		return AuthToken{}, fmt.Errorf("youtube oauth: %s", data.Error)
 	}
-
+	if data.AccessToken == "" || data.ExpiresIn <= 0 {
+		return AuthToken{}, fmt.Errorf("missing youtube access token or expiry")
+	}
 	return AuthToken{
 		Type:       data.Type,
 		Scope:      data.Scope,
 		Access:     data.AccessToken,
 		Refresh:    data.RefreshToken,
-		Expiration: reqTime.Add(time.Second * time.Duration(data.ExpiresIn)),
+		Expiration: start.Add(time.Second * time.Duration(data.ExpiresIn)),
 	}, nil
-
 }

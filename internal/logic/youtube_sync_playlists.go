@@ -9,7 +9,6 @@ import (
 	"github.com/cufee/feedlr-yt/internal/api/youtube"
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/database/models"
-	"github.com/cufee/feedlr-yt/internal/metrics"
 	"github.com/pkg/errors"
 	ytv3 "google.golang.org/api/youtube/v3"
 )
@@ -155,7 +154,7 @@ func (s *YouTubeSyncService) syncPlaylistSource(ctx context.Context, service *yt
 			return errors.New("no write calls left to create playlist")
 		}
 		*callsLeft-- // Failed writes also consume the run's budget.
-		id, err := createYouTubeSyncPlaylist(ctx, service, source.title, source.description)
+		id, err := s.createYouTubeSyncPlaylist(ctx, service, source.title, source.description)
 		if err != nil {
 			return err
 		}
@@ -171,7 +170,7 @@ func (s *YouTubeSyncService) syncPlaylistSource(ctx context.Context, service *yt
 			return err
 		}
 	} else {
-		remote, err = listPlaylistItemsWithRetry(ctx, service, state.PlaylistID, 50)
+		remote, err = s.listPlaylistItemsWithRetry(ctx, service, state.PlaylistID, 50)
 		if isYouTubePlaylistNotFound(err) {
 			err = create()
 			remote = nil
@@ -192,7 +191,7 @@ func (s *YouTubeSyncService) syncPlaylistSource(ctx context.Context, service *yt
 			Id:      state.PlaylistID,
 			Snippet: &ytv3.PlaylistSnippet{Title: source.title, Description: source.description},
 		}).Context(ctx).Do()
-		metrics.ObserveYouTubeAPICall("playlist_sync", "update_playlist", err)
+		s.recorder.ObserveYouTubeAPICall("playlist_sync", "update_playlist", err)
 		if err != nil {
 			return err
 		}
@@ -204,13 +203,13 @@ func (s *YouTubeSyncService) syncPlaylistSource(ctx context.Context, service *yt
 	plan := buildPlaylistSyncPlan(desired, remote, *callsLeft)
 	for _, itemID := range plan.ToDelete {
 		*callsLeft--
-		if err := deletePlaylistItem(ctx, service, itemID); err != nil {
+		if err := s.deletePlaylistItem(ctx, service, itemID); err != nil {
 			return err
 		}
 	}
 	for _, add := range plan.ToAdd {
 		*callsLeft--
-		if err := insertVideoIntoPlaylist(ctx, service, state.PlaylistID, add.VideoID, add.Position); err != nil {
+		if err := s.insertVideoIntoPlaylist(ctx, service, state.PlaylistID, add.VideoID, add.Position); err != nil {
 			// Later insert positions assume every earlier insert succeeded.
 			return err
 		}
@@ -218,10 +217,10 @@ func (s *YouTubeSyncService) syncPlaylistSource(ctx context.Context, service *yt
 	if len(plan.ToAdd) != 0 || len(plan.ToDelete) != 0 {
 		return nil // Re-read positions before reordering on a later run.
 	}
-	return reorderYouTubePlaylist(ctx, service, state.PlaylistID, desired, remote, callsLeft)
+	return s.reorderYouTubePlaylist(ctx, service, state.PlaylistID, desired, remote, callsLeft)
 }
 
-func reorderYouTubePlaylist(ctx context.Context, service *ytv3.Service, playlistID string, desired []string, remote []playlistRemoteItem, callsLeft *int) error {
+func (s *YouTubeSyncService) reorderYouTubePlaylist(ctx context.Context, service *ytv3.Service, playlistID string, desired []string, remote []playlistRemoteItem, callsLeft *int) error {
 	work := slices.Clone(remote)
 	for position, videoID := range desired {
 		if *callsLeft <= 0 || position >= len(work) {
@@ -242,7 +241,7 @@ func reorderYouTubePlaylist(ctx context.Context, service *ytv3.Service, playlist
 				ForceSendFields: []string{"Position"},
 			},
 		}).Context(ctx).Do()
-		metrics.ObserveYouTubeAPICall("playlist_sync", "update_playlist_item", err)
+		s.recorder.ObserveYouTubeAPICall("playlist_sync", "update_playlist_item", err)
 		if err != nil {
 			return err
 		}

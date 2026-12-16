@@ -1,12 +1,19 @@
 package server
 
 import (
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"testing/fstest"
+
+	"github.com/cufee/feedlr-yt/internal/server/webapi"
+	laravel "go.laravel.com"
+	"go.laravel.com/auth"
+	"go.laravel.com/config"
+	"go.laravel.com/laraveltest"
+	"go.laravel.com/routing"
+	"go.laravel.com/web"
 )
 
 func TestSPADocumentNavigationAndJSONBoundary(t *testing.T) {
@@ -14,25 +21,28 @@ func TestSPADocumentNavigationAndJSONBoundary(t *testing.T) {
 	t.Setenv("MAINTENANCE_MODE", "")
 	assets := frontendFixture()
 	assets["assets/favicon.png"] = &fstest.MapFile{Data: []byte("icon")}
-	app, closePlayback, err := newApp(nil, nil, assets, nil, nil)
-	if err != nil {
-		t.Fatal(err)
+	frontend := testFrontend(t, assets, nil)
+	api := webapi.New(frontend.library, nil, nil, nil, nil, nil)
+	app := laraveltest.New(t, laravel.Options{
+		Env:    config.NewEnv(map[string]string{"APP_ENV": "testing"}),
+		Errors: web.Errors{Render: webapi.RenderError},
+		Routes: laravel.Routes{Bare: func(route *routing.Router, _ *config.Config) {
+			root := route.Middleware(web.MiddlewareFunc(frontend.RequestMetrics), web.MiddlewareFunc(frontend.Middleware))
+			api.Register(root.Middleware(auth.Via(api.Identify).Optional()))
+			frontend.Register(root)
+		}},
+	}).WithoutRedirects()
+	for _, path := range []string{
+		"/", "/error", "/429", "/legal/privacy-policy", "/legal/terms-of-service", "/login?return=%2Fapp",
+		"/channel/creator", "/video/abcdefghijk", "/app", "/app/recent?source=podcasts&page=2",
+		"/app/watch-later?page=2", "/app/playlist/collection", "/app/settings", "/app/settings/podcasts",
+		"/app/onboarding", "/app/subscriptions", "/app/playlists",
+	} {
+		app.Get(path).AssertOK().AssertHeaderContains("Content-Type", "text/html").AssertSeeHTML(`id="root"`).
+			AssertHeaderMissing("Location").AssertHeader("Cache-Control", "no-store")
 	}
-	defer closePlayback()
-	for _, path := range []string{"/app", "/app/recent?source=podcasts&page=2", "/app/watch-later?page=2", "/app/playlist/collection", "/app/settings/podcasts", "/login?return=%2Fapp", "/channel/creator", "/video/abcdefghijk"} {
-		response, err := app.Test(httptest.NewRequest("GET", path, nil))
-		if err != nil {
-			t.Fatal(err)
-		}
-		body, _ := io.ReadAll(response.Body)
-		response.Body.Close()
-		if response.StatusCode != 200 || !strings.Contains(response.Header.Get("Content-Type"), "text/html") || !strings.Contains(string(body), `id="root"`) || response.Header.Get("Location") != "" {
-			t.Errorf("document %s: status=%d headers=%v", path, response.StatusCode, response.Header)
-		}
-		if response.Header.Get("Cache-Control") != "no-store" {
-			t.Errorf("document %s cache control = %q", path, response.Header.Get("Cache-Control"))
-		}
-	}
+	app.Get("/missing-page").AssertNotFound().AssertSeeHTML(`id="root"`).AssertHeader("Cache-Control", "no-store")
+	app.Head("/missing-page").AssertNotFound().AssertHeaderContains("Content-Type", "text/html")
 	for _, item := range []struct {
 		method, path string
 		status       int
@@ -44,18 +54,14 @@ func TestSPADocumentNavigationAndJSONBoundary(t *testing.T) {
 		{"POST", "/api/videos/abcdefghijk/watch-later", 404},
 		{"POST", "/login/begin", 405},
 	} {
-		response, err := app.Test(httptest.NewRequest(item.method, item.path, nil))
-		if err != nil {
-			t.Fatal(err)
-		}
-		response.Body.Close()
-		if response.StatusCode != item.status || !strings.Contains(response.Header.Get("Content-Type"), "application/json") || response.Header.Get("Location") != "" || response.Header.Get("HX-Redirect") != "" {
-			t.Errorf("JSON %s %s: status=%d headers=%v", item.method, item.path, response.StatusCode, response.Header)
-		}
-		if !strings.Contains(response.Header.Get("Cache-Control"), "no-store") {
-			t.Errorf("JSON %s %s cache control = %q", item.method, item.path, response.Header.Get("Cache-Control"))
-		}
+		app.Do(httptest.NewRequest(item.method, item.path, nil)).AssertStatus(item.status).
+			AssertHeaderContains("Content-Type", "application/json").AssertHeaderMissing("Location").
+			AssertHeaderMissing("HX-Redirect").AssertHeaderContains("Cache-Control", "no-store")
 	}
+	app.Get("/api/retired").AssertJSONPath("error.code", "not_found")
+	app.Post("/login", nil).AssertMethodNotAllowed().AssertJSONPath("error.code", "method_not_allowed")
+	t.Setenv("MAINTENANCE_MODE", "true")
+	app.Get("/api/v1/session").AssertServiceUnavailable().AssertJSONPath("error.code", "maintenance")
 }
 
 func TestSPAAssetCachePolicyAcrossDeployments(t *testing.T) {
@@ -75,20 +81,9 @@ func TestSPAAssetCachePolicyAcrossDeployments(t *testing.T) {
 				}
 			}
 			assets["assets/favicon.png"] = &fstest.MapFile{Data: []byte("icon")}
-			app, closePlayback, err := newApp(nil, nil, assets, nil, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer closePlayback()
-			document, err := app.Test(httptest.NewRequest(http.MethodGet, "/app", nil))
-			if err != nil {
-				t.Fatal(err)
-			}
-			body, _ := io.ReadAll(document.Body)
-			document.Body.Close()
-			if document.StatusCode != http.StatusOK || document.Header.Get("Cache-Control") != "no-store" || !strings.Contains(string(body), "/ui-assets/assets/app-"+build.current+".js") || strings.Contains(string(body), "/ui-assets/assets/app-"+build.absent+".js") {
-				t.Fatalf("document did not select its own build: status = %d, headers = %v, body = %s", document.StatusCode, document.Header, body)
-			}
+			app := frontendClient(t, testFrontend(t, assets, nil))
+			app.Get("/app").AssertOK().AssertHeader("Cache-Control", "no-store").
+				AssertSee("/ui-assets/assets/app-" + build.current + ".js").AssertDontSee("/ui-assets/assets/app-" + build.absent + ".js")
 			for _, method := range []string{http.MethodGet, http.MethodHead} {
 				for _, item := range []struct {
 					path, policy string
@@ -101,26 +96,16 @@ func TestSPAAssetCachePolicyAcrossDeployments(t *testing.T) {
 					{".private.js", "no-store", http.StatusNotFound},
 					{"manifest.json", "no-cache", http.StatusOK},
 				} {
-					response, err := app.Test(httptest.NewRequest(method, "/ui-assets/"+item.path, nil))
-					if err != nil {
-						t.Fatal(err)
-					}
-					response.Body.Close()
-					if response.StatusCode != item.status || response.Header.Get("Location") != "" || strings.Contains(response.Header.Get("Content-Type"), "text/html") {
-						t.Fatalf("%s %s: status = %d, headers = %v", method, item.path, response.StatusCode, response.Header)
+					response := app.Do(httptest.NewRequest(method, "/ui-assets/"+item.path, nil)).AssertStatus(item.status).AssertHeaderMissing("Location")
+					if strings.Contains(response.Header.Get("Content-Type"), "text/html") {
+						t.Fatalf("%s %s: unexpected HTML response", method, item.path)
 					}
 					assertFrontendAssetCachePolicy(t, response, item.policy)
 				}
 			}
 			for _, method := range []string{http.MethodPost, http.MethodOptions} {
-				response, err := app.Test(httptest.NewRequest(method, "/ui-assets/assets/app-"+build.current+".js", nil))
-				if err != nil {
-					t.Fatal(err)
-				}
-				response.Body.Close()
-				if response.StatusCode != http.StatusMethodNotAllowed || response.Header.Get("Allow") != "GET, HEAD" {
-					t.Fatalf("%s asset: status = %d, headers = %v", method, response.StatusCode, response.Header)
-				}
+				response := app.Do(httptest.NewRequest(method, "/ui-assets/assets/app-"+build.current+".js", nil)).
+					AssertMethodNotAllowed().AssertHeader("Allow", "GET, HEAD")
 				assertFrontendAssetCachePolicy(t, response, "no-store")
 			}
 		})

@@ -114,10 +114,18 @@ func ParseDuration(raw string) int {
 	}
 }
 
+type Client struct {
+	http http.Client
+}
+
+func NewClient(transport http.RoundTripper) *Client {
+	return &Client{http: http.Client{Transport: transport, Timeout: 20 * time.Second}}
+}
+
 // FetchFeed fetches feedURL with conditional GET headers (etag, lastModified)
 // and parses the response. When the server answers 304 Not Modified the
 // result only carries NotModified and the caller should keep its state.
-func FetchFeed(ctx context.Context, feedURL, etag, lastModified string) (*FetchResult, error) {
+func (c *Client) FetchFeed(ctx context.Context, feedURL, etag, lastModified string) (*FetchResult, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, feedURL, nil)
 	if err != nil {
 		return nil, errors.Wrap(err, "invalid feed url")
@@ -131,7 +139,7 @@ func FetchFeed(ctx context.Context, feedURL, etag, lastModified string) (*FetchR
 		req.Header.Set("If-Modified-Since", lastModified)
 	}
 
-	resp, err := httpClient.Do(req)
+	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, errors.Wrap(err, "feed request failed")
 	}
@@ -156,8 +164,6 @@ func FetchFeed(ctx context.Context, feedURL, etag, lastModified string) (*FetchR
 	result.LastModified = resp.Header.Get("Last-Modified")
 	return result, nil
 }
-
-var httpClient = &http.Client{Timeout: 20 * time.Second}
 
 func canonicalURL(resp *http.Response, fallback string) string {
 	if resp.Request != nil && resp.Request.URL != nil && resp.Request.URL.String() != "" {

@@ -28,8 +28,7 @@ func TestSessionRefreshCannotRestoreConsumedChallengeOrRevokedSession(t *testing
 			t.Fatal(err)
 		}
 		// Commit the security change while another connection tries to refresh.
-		// The open transaction models the native consume/logout transaction boundary;
-		// it never depends on SQLBoiler hooks that refresh no longer invokes.
+		// The open transaction models the consume/logout transaction boundary.
 		conn, err := clients[0].db.Conn(ctx)
 		if err != nil {
 			t.Fatal(err)
@@ -51,14 +50,13 @@ func TestSessionRefreshCannotRestoreConsumedChallengeOrRevokedSession(t *testing
 			s, err := clients[1].SetSessionExpiration(ctx, id, time.Now().Add(7*24*time.Hour))
 			done <- result{s, err}
 		}()
-		// Observe the independent connection entering SQLite while the security
-		// write is uncommitted, then release it. The test is bounded on failure.
+		// Wait for refresh to acquire its connection before releasing the row lock.
 		deadline := time.Now().Add(time.Second)
 		for clients[1].db.Stats().InUse == 0 && time.Now().Before(deadline) {
 			time.Sleep(time.Millisecond)
 		}
 		if clients[1].db.Stats().InUse == 0 {
-			t.Fatal("refresh never entered independent SQLite connection")
+			t.Fatal("refresh never acquired an independent database connection")
 		}
 		if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
 			t.Fatal(err)

@@ -2,10 +2,11 @@ package database
 
 import (
 	"context"
+	"time"
 
-	"github.com/aarondl/sqlboiler/v4/boil"
 	"github.com/cufee/feedlr-yt/internal/database/models"
 	"github.com/pkg/errors"
+	"go.laravel.com/db"
 )
 
 type SubscriptionsClient interface {
@@ -54,121 +55,93 @@ func (Subscription) WithChannelPodcastShow() SubscriptionQuery {
 }
 
 func (c *postgresClient) NewSubscription(ctx context.Context, userID, channelID string) (*models.Subscription, error) {
-	sub := models.Subscription{
-		UserID:    userID,
-		ChannelID: channelID,
-		Favorite:  false,
-	}
-
-	err := sub.Insert(ctx, c.db, boil.Infer())
-	if err != nil {
-		return nil, err
-	}
-
-	return &sub, nil
+	now := time.Now().UTC()
+	return oneRecord(db.Table("subscriptions").InsertReturning[models.Subscription](c.context(ctx), db.Values{
+		"id": ensureID(""), "created_at": now, "updated_at": now,
+		"user_id": userID, "channel_id": channelID, "favorite": false,
+	}))
 }
 
 func (c *postgresClient) UserSubscriptions(ctx context.Context, userID string, o ...SubscriptionQuery) ([]*models.Subscription, error) {
-	opts := subscriptionGetOptionSlice(o).opts()
-
-	var err error
-	var subscriptions []*models.Subscription // the type needs to be set for load functions to work
-	subscriptions, err = models.Subscriptions(models.SubscriptionWhere.UserID.EQ(userID)).All(ctx, c.db)
+	query := db.Table("subscriptions").WhereEq("user_id", userID)
+	subs, err := getPointers[models.Subscription](c.context(ctx), query)
 	if err != nil {
 		return nil, err
 	}
-
-	if opts.withChannel {
-		err := models.Subscription{}.L.LoadChannel(ctx, c.db, false, &subscriptions, nil)
-		if err != nil {
-			return nil, errors.Wrap(err, "failed to load subscription channel")
-		}
+	if err := c.loadSubscriptionRelations(ctx, subs, subscriptionGetOptionSlice(o).opts()); err != nil {
+		return nil, err
 	}
-	if opts.withPodcastShow {
-		channels := make([]*models.Channel, 0, len(subscriptions))
-		for _, subscription := range subscriptions {
-			if subscription.R.Channel != nil {
-				channels = append(channels, subscription.R.Channel)
-			}
-		}
-		if len(channels) > 0 {
-			err = models.Channel{}.L.LoadPodcastShow(ctx, c.db, false, &channels, nil)
-			if err != nil {
-				return nil, errors.Wrap(err, "failed to load subscription podcast show")
-			}
-		}
-	}
-	if opts.withUser {
-		err := models.Subscription{}.L.LoadUser(ctx, c.db, false, &subscriptions, nil)
-		if err != nil {
-			return nil, errors.Wrap(err, "failed to load subscription user")
-		}
-	}
-
-	return subscriptions, nil
+	return subs, nil
 }
 
 func (c *postgresClient) FindSubscription(ctx context.Context, userID, channelID string, o ...SubscriptionQuery) (*models.Subscription, error) {
-	opts := subscriptionGetOptionSlice(o).opts()
-
-	subscription, err := models.Subscriptions(models.SubscriptionWhere.UserID.EQ(userID), models.SubscriptionWhere.ChannelID.EQ(channelID)).One(ctx, c.db)
-	if err != nil {
-		return nil, err
-	}
-
-	if opts.withChannel {
-		err := models.Subscription{}.L.LoadChannel(ctx, c.db, true, subscription, nil)
-		if err != nil {
-			return nil, errors.Wrap(err, "failed to load subscription channel")
-		}
-	}
-	if opts.withUser {
-		err := models.Subscription{}.L.LoadUser(ctx, c.db, true, subscription, nil)
-		if err != nil {
-			return nil, errors.Wrap(err, "failed to load subscription user")
-		}
-	}
-
-	return subscription, nil
-
+	query := db.Table("subscriptions").WhereEq("user_id", userID).WhereEq("channel_id", channelID)
+	return c.firstSubscription(ctx, query, o)
 }
 
 func (c *postgresClient) GetSubscription(ctx context.Context, id string, o ...SubscriptionQuery) (*models.Subscription, error) {
-	opts := subscriptionGetOptionSlice(o).opts()
+	return c.firstSubscription(ctx, db.Table("subscriptions").WhereEq("id", id), o)
+}
 
-	subscription, err := models.FindSubscription(ctx, c.db, id)
+func (c *postgresClient) firstSubscription(ctx context.Context, query *db.Query, o subscriptionGetOptionSlice) (*models.Subscription, error) {
+	sub, err := oneRecord(query.First[models.Subscription](c.context(ctx)))
 	if err != nil {
 		return nil, err
 	}
+	opts := o.opts()
+	opts.withPodcastShow = false // Only UserSubscriptions loads nested podcast shows.
+	if err := c.loadSubscriptionRelations(ctx, []*models.Subscription{sub}, opts); err != nil {
+		return nil, err
+	}
+	return sub, nil
+}
 
+// Each lookup is either a single subscription or all subscriptions for one user.
+func (c *postgresClient) loadSubscriptionRelations(ctx context.Context, subs []*models.Subscription, opts subscriptionQuery) error {
+	if len(subs) == 0 || !(opts.withChannel || opts.withUser) {
+		return nil
+	}
+	for _, sub := range subs {
+		sub.R = &models.SubscriptionRelations{}
+	}
 	if opts.withChannel {
-		err := models.Subscription{}.L.LoadChannel(ctx, c.db, true, subscription, nil)
-		if err != nil {
-			return nil, errors.Wrap(err, "failed to load subscription channel")
+		channels := make(map[string]*models.Channel, len(subs))
+		for _, sub := range subs {
+			channels[sub.ChannelID] = nil
+		}
+		if err := c.loadRelatedChannels(ctx, channels, opts.withPodcastShow); err != nil {
+			return errors.Wrap(err, "failed to load subscription channel")
+		}
+		for _, sub := range subs {
+			if ch := channels[sub.ChannelID]; ch != nil {
+				sub.R.Channel = ch
+				ch.R.Subscriptions = append(ch.R.Subscriptions, sub)
+			}
 		}
 	}
 	if opts.withUser {
-		err := models.Subscription{}.L.LoadUser(ctx, c.db, true, subscription, nil)
+		user, err := c.GetUser(ctx, subs[0].UserID)
 		if err != nil {
-			return nil, errors.Wrap(err, "failed to load subscription user")
+			return errors.Wrap(err, "failed to load subscription user")
+		}
+		user.R = &models.UserRelations{Subscriptions: subs}
+		for _, sub := range subs {
+			sub.R.User = user
 		}
 	}
-
-	return subscription, nil
+	return nil
 }
 
 func (c *postgresClient) DeleteSubscription(ctx context.Context, userID string, channelID string) error {
-	_, err := models.Subscriptions(models.SubscriptionWhere.UserID.EQ(userID), models.SubscriptionWhere.ChannelID.EQ(channelID)).DeleteAll(ctx, c.db)
-	if err != nil {
-		return err
-	}
-	return nil
+	_, err := db.Table("subscriptions").WhereEq("user_id", userID).WhereEq("channel_id", channelID).Delete(c.context(ctx))
+	return err
 }
 
 func (c *postgresClient) UpdateSubscription(ctx context.Context, sub *models.Subscription) error {
-	_, err := sub.Update(ctx, c.db, boil.Infer())
-	if err != nil {
-		return err
-	}
-	return nil
+	sub.UpdatedAt = time.Now().UTC()
+	_, err := db.Table("subscriptions").WhereEq("id", sub.ID).Update(c.context(ctx), db.Values{
+		"updated_at": sub.UpdatedAt, "favorite": sub.Favorite, "video_filter": sub.VideoFilter,
+		"channel_id": sub.ChannelID, "user_id": sub.UserID,
+	})
+	return err
 }

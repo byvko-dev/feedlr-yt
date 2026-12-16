@@ -2,33 +2,27 @@ package sponsorblock
 
 import (
 	"errors"
-	"log"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 )
 
-type client struct {
-	apiUrl string
-	http   http.Client
+type Client struct {
+	apiURL string
+	http   *http.Client
 }
-
-var DefaultClient *client
-var C *client
 
 var ErrRequestTimeout = errors.New("request timeout")
 
-func init() {
-	apiUrl := strings.TrimSpace(os.Getenv("SPONSORBLOCK_API_URL"))
-	if apiUrl == "" {
-		log.Println("sponsorblock disabled: SPONSORBLOCK_API_URL is not set")
-		return
+// NewClient returns nil when SponsorBlock is disabled.
+func NewClient(url string, transport http.RoundTripper) *Client {
+	url = strings.TrimSpace(url)
+	if url == "" {
+		return nil
 	}
 
-	DefaultClient = &client{
-		http:   http.Client{Timeout: time.Millisecond * 500},
-		apiUrl: apiUrl,
+	return &Client{
+		http:   &http.Client{Transport: transport, Timeout: 500 * time.Millisecond},
+		apiURL: url,
 	}
-	C = DefaultClient
 }

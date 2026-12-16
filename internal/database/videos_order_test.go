@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aarondl/null/v9"
+	"github.com/cufee/feedlr-yt/internal/database/models"
 	"github.com/matryer/is"
 )
 
@@ -36,6 +38,37 @@ func TestGetChannelWithVideosOrdersByPublishedAtFirst(t *testing.T) {
 	is.Equal(channel.R.Videos[1].ID, "video-b")
 	is.Equal(channel.R.Videos[2].ID, "video-a")
 	is.Equal(channel.R.Videos[3].ID, "video-z-old-backfill")
+}
+
+func TestVideoAndViewUpsertsKeepOriginalIdentityAndCreationTime(t *testing.T) {
+	is := is.New(t)
+	c := setupVideoOrderFixture(t)
+	ctx := t.Context()
+	original, err := c.GetVideoByID(ctx, "video-a")
+	is.NoErr(err)
+	refresh := &models.Video{ID: original.ID, ChannelID: original.ChannelID, Type: "video", Title: "refreshed", PublishedAt: original.PublishedAt}
+	is.NoErr(c.UpsertVideos(ctx, refresh))
+	is.True(refresh.CreatedAt.Equal(original.CreatedAt))
+	videos, err := c.FindVideos(ctx, Video.ID("video-a", "video-b"), Video.WithChannel())
+	is.NoErr(err)
+	is.Equal(len(videos), 2)
+	is.Equal(videos[1].Title, "refreshed")
+	is.True(videos[0].R.Channel == videos[1].R.Channel)
+	is.Equal(len(videos[0].R.Channel.R.Videos), 2)
+
+	_, err = c.CreateUser(ctx, "viewer", "viewer")
+	is.NoErr(err)
+	first := &models.View{UserID: "viewer", VideoID: original.ID, Hidden: null.BoolFrom(true)}
+	is.NoErr(c.UpsertView(ctx, first))
+	update := &models.View{UserID: "viewer", VideoID: original.ID, Progress: 42}
+	is.NoErr(c.UpsertView(ctx, update))
+	is.Equal(update.ID, first.ID)
+	is.True(update.CreatedAt.Equal(first.CreatedAt))
+	views, err := c.GetUserViews(ctx, "viewer", original.ID)
+	is.NoErr(err)
+	is.Equal(len(views), 1)
+	is.Equal(views[0].Progress, update.Progress)
+	is.Equal(views[0].Hidden, null.BoolFrom(false))
 }
 
 func setupVideoOrderFixture(t *testing.T) *postgresClient {

@@ -5,7 +5,6 @@ interval: "500ms"
 
 dotenv: [".env"]
 vars:
-  DATABASE_URL: $DATABASE_URL
   COMMIT_ID:
     sh: git rev-parse --short HEAD || echo "unknown"
 
@@ -38,7 +37,7 @@ tasks:
     desc: Run player runtime, frontend unit, and Go tests (Go database tests need FEEDLR_TEST_DATABASE_URL)
     cmds:
       - npm test
-      - env -u FEEDLR_INTEGRATION_TESTS go test . ./internal/...
+      - env -u FEEDLR_INTEGRATION_TESTS go test . ./commands/... ./internal/... ./tests/...
 
   check:
     desc: Check schema drift, strict frontend style, build, Go races, and browser stories
@@ -64,28 +63,23 @@ tasks:
     desc: Upgrade dependencies
     cmds:
       - go get -u ./...
-  generate:
-    desc: Generate database models from the migrated Postgres schema named by the PSQL_* variables in .env
-    cmds:
-      - go build -o tmp/bin/sqlboiler-psql github.com/aarondl/sqlboiler/v4/drivers/sqlboiler-psql
-      - go tool sqlboiler tmp/bin/sqlboiler-psql
 
   migrate:
-    desc: Create an empty migration to write by hand, e.g. task migrate -- add_feature; run task migrate-hash after editing
+    desc: Apply pending Laravel migrations to DATABASE_URL
+    aliases: [migrate-apply]
+    deps: [core]
+    cmd: go run . migrate {{.CLI_ARGS}}
+
+  migrate-new:
+    desc: Create a shared SQL migration; register it in migrations.All and run task migrate-hash after editing
     cmd: atlas migrate new {{.CLI_ARGS}} --dir "file://internal/database/migrations"
   migrate-hash:
-    desc: Update the migration directory checksum after editing a migration
+    desc: Update the SQL checksum for the deployed Atlas init container
     cmd: atlas migrate hash --dir "file://internal/database/migrations"
-  migrate-apply:
-    desc: apply migrations using atlas
-    cmds:
-      # variables will be pulled from global vars declaration unless overwritten in the task call
-      - atlas migrate apply --dir "file://internal/database/migrations" --tx-mode all --url "{{.DATABASE_URL}}"
-      - task: generate
 
   build:fast:
     deps: [core]
-    desc: Build the application from existing generated Go and frontend assets
+    desc: Build the application from existing frontend assets
     env:
       BUILD_MODE: true
     cmds:

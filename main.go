@@ -1,151 +1,269 @@
-//go:build !dev
-
 package main
 
 import (
 	"context"
-	"embed"
-	"fmt"
+	"errors"
+	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
+	"github.com/cufee/feedlr-yt/commands"
 	"github.com/cufee/feedlr-yt/internal/api/openrouter"
 	"github.com/cufee/feedlr-yt/internal/api/podcastindex"
+	"github.com/cufee/feedlr-yt/internal/api/sponsorblock"
 	"github.com/cufee/feedlr-yt/internal/api/youtube"
 	"github.com/cufee/feedlr-yt/internal/api/youtube/auth"
 	"github.com/cufee/feedlr-yt/internal/database"
+	"github.com/cufee/feedlr-yt/internal/database/migrations"
 	"github.com/cufee/feedlr-yt/internal/logic"
-	"github.com/cufee/feedlr-yt/internal/logic/background"
+	"github.com/cufee/feedlr-yt/internal/metrics"
+	"github.com/cufee/feedlr-yt/internal/netproxy"
 	"github.com/cufee/feedlr-yt/internal/server"
+	"github.com/cufee/feedlr-yt/internal/server/webapi"
 	"github.com/cufee/feedlr-yt/internal/sessions"
-	"github.com/cufee/feedlr-yt/internal/utils"
 	"github.com/go-webauthn/webauthn/webauthn"
-	"github.com/rs/zerolog/log"
+	laravel "go.laravel.com"
+	"go.laravel.com/config"
+	"go.laravel.com/console"
+	"go.laravel.com/db"
+	"go.laravel.com/db/postgres"
+	"go.laravel.com/middleware"
+	"go.laravel.com/web"
+	"golang.org/x/sync/errgroup"
 )
 
-// Embed assets
-//
-//go:embed assets/*
-var assetsFs embed.FS
-
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "migrate-sqlite" {
-		migrateSQLite(os.Args[2:])
-		return
+	if err := run(); err != nil {
+		slog.Error("Feedlr stopped", "error", err)
+		os.Exit(1)
 	}
-	// Environment loading has completed before provider setup and recovery.
-	openrouter.DefaultClient = openrouter.NewFromEnvironment()
-	db, err := database.NewPostgresClient(utils.MustGetEnv("DATABASE_URL"))
-	if err != nil {
-		panic(err)
-	}
-	log.Info().Str("replica", logic.ReplicaID).Msg("connected to database")
+}
 
-	youtubeSync, err := logic.NewYouTubeSyncService(db)
-	if err != nil {
-		panic(err)
+func run() error {
+	env := config.ReadEnv(config.Root())
+	if err := env.Export(); err != nil {
+		return err
 	}
-	if youtubeSync == nil {
-		log.Info().Msg("YouTube playlist sync disabled: OAuth not configured")
-	}
-	logic.DefaultYouTubeSync = youtubeSync
-
-	youtubeTVSync, err := logic.NewYouTubeTVSyncService(db)
-	if err != nil {
-		panic(err)
-	}
-	if youtubeTVSync == nil {
-		log.Info().Msg("YouTube TV sync disabled: encryption secret not configured")
-	}
-	logic.DefaultYouTubeTVSync = youtubeTVSync
-
-	authClient, err := auth.NewClient(db)
-	if err != nil {
-		panic(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second*60)
-	done, err := authClient.Authenticate(ctx, os.Getenv("YOUTUBE_API_SKIP_AUTH_CACHE") == "true")
-	if err != nil {
-		cancel()
-		panic(err)
-	}
-	go func() {
-		defer cancel()
-		<-done
-		log.Info().Msg("Youtube API Authenticated")
-	}()
-	yt, err := youtube.NewClient(os.Getenv("YOUTUBE_API_KEY"), authClient)
-	if err != nil {
-		panic(err)
-	}
-	youtube.DefaultClient = yt
-
-	pi, err := podcastindex.NewClient(os.Getenv("PODCASTINDEX_API_KEY"), os.Getenv("PODCASTINDEX_API_SECRET"))
-	if err != nil {
-		panic(err)
-	}
-	podcastindex.DefaultClient = pi
-
-	_, err = background.StartCronTasks(db, youtubeSync, youtubeTVSync)
-	if err != nil {
-		panic(err)
-	}
-	if youtubeTVSync != nil {
-		bootCtx, bootCancel := context.WithTimeout(context.Background(), 15*time.Second)
-		if err := youtubeTVSync.RunLifecycleTick(bootCtx); err != nil {
-			log.Warn().Err(err).Msg("initial tv sync lifecycle tick failed")
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	options := laravel.Options{Env: env, Drivers: []db.Driver{postgres.Driver}, Migrations: migrations.All}
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "migrate-sqlite":
+			migrateSQLite(os.Args[2:])
+			return nil
+		case "serve", "route:list", "schedule:list", "schedule:run", "schedule:work":
+		default:
+			// Migration and maintenance commands don't need a built SPA or provider credentials.
+			app, err := laravel.New(options)
+			if err != nil {
+				return err
+			}
+			defer app.Close()
+			return app.Run(ctx)
 		}
-		if err := youtubeTVSync.RunConnectionTick(bootCtx); err != nil {
-			log.Warn().Err(err).Msg("initial tv sync connection tick failed")
+	}
+	return start(ctx, options)
+}
+
+func start(ctx context.Context, options laravel.Options) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	workers, ctx := errgroup.WithContext(ctx)
+	var command string
+	if len(os.Args) > 1 {
+		command = os.Args[1]
+	}
+	env := options.Env
+	url := env.Require("DATABASE_URL")
+	maxConnections := env.Int("DB_MAX_CONNECTIONS", 10)
+	if err := env.Err(); err != nil {
+		return err
+	}
+	conn, err := db.Open(db.Config{URL: url, MaxConnections: maxConnections}, postgres.Driver)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	options.DB = conn
+	store := database.New(conn)
+	recorder := metrics.New()
+	pool, err := netproxy.NewProxyPool(env.String("YOUTUBE_PROXY_URLS"), recorder)
+	if err != nil {
+		return err
+	}
+	transport := netproxy.NewTransport()
+	defer transport.CloseIdleConnections()
+	index := podcastindex.NewClient(env.String("PODCASTINDEX_API_KEY"), env.String("PODCASTINDEX_API_SECRET"), recorder, transport)
+	library := &logic.Library{
+		DB: store, Metrics: recorder,
+		Sponsor:  sponsorblock.NewClient(env.String("SPONSORBLOCK_API_URL"), transport),
+		Podcasts: logic.NewPodcastsWithTransport(index, openrouter.NewFromEnvironment(transport), recorder, transport),
+	}
+	var device *auth.Client
+	if key := env.String("YOUTUBE_API_KEY"); key != "" {
+		client := pool.NewYouTubeHTTPClient(15 * time.Second)
+		device, err = auth.NewClientWithHTTPClient(store, client, recorder)
+		if err != nil {
+			return err
 		}
-		bootCancel()
-		// Hand TV connections to another replica right away on shutdown.
+		defer device.Close()
+		library.YouTube, err = youtube.NewClientWithHTTPClient(key, device, client, recorder)
+		if err != nil {
+			return err
+		}
+	}
+	tasks := commands.Tasks{
+		Library: library, ReplicaID: logic.NewReplicaID(), Lifetime: ctx,
+		Standalone: command == "schedule:work" || command == "schedule:run",
+	}
+	tasks.Sync, err = logic.NewYouTubeSyncService(store, pool, recorder)
+	if err != nil {
+		return err
+	}
+	if tasks.Sync != nil && maxConnections == 1 {
+		return errors.New("YouTube sync requires DB_MAX_CONNECTIONS >= 2 for its advisory lock and queries")
+	}
+	tasks.TV, err = logic.NewYouTubeTVSyncService(store, library.YouTube, library.Sponsor, tasks.ReplicaID, pool, recorder)
+	if err != nil {
+		return err
+	}
+	options.Services = laravel.BuildServices(func(*config.Env, *laravel.App) commands.Tasks { return tasks })
+	options.Schedule = commands.Schedule
+	media := server.NewMedia(store, library.YouTube, recorder)
+	defer media.Close()
+	if err := routes(&options, library, index, tasks, media); err != nil {
+		return err
+	}
+	app, err := laravel.New(options)
+	if err != nil {
+		return err
+	}
+	defer app.Close()
+	shutdown := sync.OnceFunc(func() {
+		if tasks.TV != nil {
+			tasks.TV.Shutdown()
+		}
+		library.Podcasts.Close()
+	})
+	stopShutdown := context.AfterFunc(ctx, shutdown)
+	defer shutdown()
+	defer stopShutdown()
+	if command != "" && command != "serve" && !tasks.Standalone {
+		return app.Run(ctx)
+	}
+	if err := conn.Pool().PingContext(ctx); err != nil {
+		return err
+	}
+	if device != nil {
+		done, err := device.Authenticate(ctx, env.Bool("YOUTUBE_API_SKIP_AUTH_CACHE", false))
+		if err != nil {
+			return err
+		}
 		go func() {
-			stop := make(chan os.Signal, 1)
-			signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
-			<-stop
-			youtubeTVSync.Shutdown()
-			os.Exit(0)
+			<-done
+			if ctx.Err() == nil && device.AuthStatus() != auth.AuthStatusAuthenticated {
+				slog.Warn("YouTube device authorization expired")
+			}
 		}()
 	}
+	if tasks.Standalone {
+		return app.Run(ctx)
+	}
+	if err := prepareViewer(ctx, store); err != nil {
+		return err
+	}
+	if library.YouTube != nil {
+		media.Warm()
+	}
+	if tasks.TV != nil {
+		boot, cancel := context.WithTimeout(ctx, 15*time.Second)
+		if err := tasks.TV.RunLifecycleTick(boot); err != nil {
+			slog.Warn("TV lifecycle", "error", err)
+		}
+		if err := tasks.TV.RunConnectionTick(boot); err != nil {
+			slog.Warn("TV connections", "error", err)
+		}
+		cancel()
+		workers.Go(func() error { tasks.TV.RunCommandLoop(ctx); return nil })
+	}
+	if !development {
+		library.StartPodcastProcessingWorkers()
+		workers.Go(func() error { return app.Call(ctx, console.New(nil, os.Stdout, os.Stderr), "schedule:work") })
+	}
+	workers.Go(func() error { return serveMetrics(ctx, env, recorder.Handler()) })
+	workers.Go(func() error {
+		defer cancel()
+		if command == "serve" {
+			return app.Run(ctx)
+		}
+		return app.Serve(ctx, ":"+env.String("PORT", "3000"))
+	})
+	return workers.Wait()
+}
 
-	ses, err := sessions.New(db)
+func routes(options *laravel.Options, library *logic.Library, index *podcastindex.Client, tasks commands.Tasks, media *server.Media) error {
+	sc, err := sessions.New(library.DB, library.Metrics)
 	if err != nil {
-		panic(err)
+		return err
 	}
-
-	host := os.Getenv("COOKIE_DOMAIN")
-	origin := fmt.Sprintf("https://%s", host)
-	if strings.Contains(origin, "localhost:") {
-		origin = fmt.Sprintf("http://%s", host)
+	ui, err := server.NewFrontend(assets(), library)
+	if err != nil {
+		return err
 	}
-
+	host := options.Env.String("COOKIE_DOMAIN", "localhost:3000")
+	scheme := "https://"
+	domain, _, _ := strings.Cut(host, ":")
+	if domain == "localhost" {
+		scheme = "http://"
+	}
+	options.Configure = func(cfg *config.Config, env *config.Env) {
+		cfg.App.URL = env.String("APP_URL", scheme+host)
+		// The embedded frontend is the only source of public files.
+		cfg.Filesystems = config.Filesystems{Default: "local", Disks: map[string]config.Disk{
+			"local": config.LocalDisk{Root: "storage/app/private"},
+		}}
+	}
+	options.Middleware = func(m *laravel.Middleware, _ *config.Config) {
+		// Feedlr has a same-origin JSON API with explicit HTTP verbs.
+		m.Global.Remove(middleware.HandleCORS{}, middleware.SpoofMethods{})
+	}
 	wa, err := webauthn.New(&webauthn.Config{
-		RPDisplayName: "Feedlr",
-		RPID:          strings.Split(host, ":")[0],
-		RPOrigins:     []string{origin},
+		RPDisplayName: "Feedlr", RPID: domain, RPOrigins: []string{scheme + host},
 		Timeouts: webauthn.TimeoutsConfig{
-			Login: webauthn.TimeoutConfig{
-				Enforce:    true,
-				Timeout:    time.Minute * 1,
-				TimeoutUVD: time.Minute * 1,
-			},
-			Registration: webauthn.TimeoutConfig{
-				Enforce:    true,
-				Timeout:    time.Minute * 5,
-				TimeoutUVD: time.Minute * 5,
-			},
+			Login:        webauthn.TimeoutConfig{Enforce: true, Timeout: time.Minute, TimeoutUVD: time.Minute},
+			Registration: webauthn.TimeoutConfig{Enforce: true, Timeout: 5 * time.Minute, TimeoutUVD: 5 * time.Minute},
 		},
 	})
 	if err != nil {
-		panic(err)
+		return err
 	}
+	if development {
+		wa = nil
+	}
+	api := webapi.New(library, sc, wa, index, tasks.Sync, tasks.TV)
+	options.Routes = server.Routes(ui, api, media, identify(api))
+	options.Errors = web.Errors{Render: webapi.RenderError}
+	return nil
+}
 
-	start := server.New(db, ses, assetsFs, wa, nil)
-	if err := start(); err != nil {
-		log.Fatal().Err(err).Msg("server stopped")
+func serveMetrics(ctx context.Context, env *config.Env, handler http.Handler) error {
+	addr := env.String("METRICS_PORT", "9090")
+	if !strings.Contains(addr, ":") {
+		addr = ":" + addr
 	}
+	mux := http.NewServeMux()
+	mux.Handle("/"+strings.TrimLeft(env.String("METRICS_PATH", "metrics"), "/"), handler)
+	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	stop := context.AfterFunc(ctx, func() { _ = srv.Close() })
+	defer stop()
+	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
 }

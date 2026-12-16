@@ -1,14 +1,50 @@
 package metrics
 
 import (
+	"net/http"
 	"strconv"
 	"strings"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
-var (
-	httpRequestsTotal = prometheus.NewCounterVec(
+// Recorder owns an isolated Prometheus registry. Recording on a nil Recorder is a no-op.
+type Recorder struct {
+	registry *prometheus.Registry
+
+	httpRequestsTotal              *prometheus.CounterVec
+	usersTotal                     *prometheus.CounterVec
+	userActionsTotal               *prometheus.CounterVec
+	youtubeAPICallsTotal           *prometheus.CounterVec
+	youtubeOAuthCallsTotal         *prometheus.CounterVec
+	youtubeTVCallsTotal            *prometheus.CounterVec
+	podcastAPICallsTotal           *prometheus.CounterVec
+	videoRefreshTotal              *prometheus.CounterVec
+	videoRefreshItemsTotal         *prometheus.CounterVec
+	backgroundTasksTotal           *prometheus.CounterVec
+	tvSyncEventsTotal              *prometheus.CounterVec
+	proxyEventsTotal               *prometheus.CounterVec
+	proxyErrorsTotal               *prometheus.CounterVec
+	podcastSegmentAnalysesTotal    *prometheus.CounterVec
+	podcastSegmentAnalysisDuration prometheus.Histogram
+	podcastSegmentSegmentsTotal    *prometheus.CounterVec
+	playbackEvents                 *prometheus.CounterVec
+	playbackStartup                prometheus.Histogram
+	podcastProcessingStageDuration *prometheus.HistogramVec
+	podcastProviderCost            *prometheus.CounterVec
+}
+
+func New() *Recorder {
+	r := &Recorder{registry: prometheus.NewRegistry()}
+	r.registry.MustRegister(
+		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
+		collectors.NewGoCollector(),
+	)
+	factory := promauto.With(r.registry)
+	r.httpRequestsTotal = factory.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: "feedlr",
 			Subsystem: "http",
@@ -18,7 +54,7 @@ var (
 		[]string{"method", "route", "status_class"},
 	)
 
-	usersTotal = prometheus.NewCounterVec(
+	r.usersTotal = factory.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: "feedlr",
 			Subsystem: "users",
@@ -28,7 +64,7 @@ var (
 		[]string{"event", "outcome"},
 	)
 
-	userActionsTotal = prometheus.NewCounterVec(
+	r.userActionsTotal = factory.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: "feedlr",
 			Subsystem: "user_actions",
@@ -38,7 +74,7 @@ var (
 		[]string{"action", "outcome"},
 	)
 
-	youtubeAPICallsTotal = prometheus.NewCounterVec(
+	r.youtubeAPICallsTotal = factory.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: "feedlr",
 			Subsystem: "youtube_api",
@@ -48,7 +84,7 @@ var (
 		[]string{"client", "operation", "outcome"},
 	)
 
-	youtubeOAuthCallsTotal = prometheus.NewCounterVec(
+	r.youtubeOAuthCallsTotal = factory.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: "feedlr",
 			Subsystem: "youtube_oauth",
@@ -58,7 +94,7 @@ var (
 		[]string{"operation", "outcome"},
 	)
 
-	youtubeTVCallsTotal = prometheus.NewCounterVec(
+	r.youtubeTVCallsTotal = factory.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: "feedlr",
 			Subsystem: "youtube_tv",
@@ -68,7 +104,7 @@ var (
 		[]string{"operation", "outcome"},
 	)
 
-	podcastAPICallsTotal = prometheus.NewCounterVec(
+	r.podcastAPICallsTotal = factory.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: "feedlr",
 			Subsystem: "podcast_api",
@@ -77,7 +113,7 @@ var (
 		},
 		[]string{"client", "operation", "outcome"},
 	)
-	videoRefreshTotal = prometheus.NewCounterVec(
+	r.videoRefreshTotal = factory.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: "feedlr",
 			Subsystem: "video_refresh",
@@ -87,7 +123,7 @@ var (
 		[]string{"operation", "outcome"},
 	)
 
-	videoRefreshItemsTotal = prometheus.NewCounterVec(
+	r.videoRefreshItemsTotal = factory.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: "feedlr",
 			Subsystem: "video_refresh",
@@ -97,7 +133,7 @@ var (
 		[]string{"operation"},
 	)
 
-	backgroundTasksTotal = prometheus.NewCounterVec(
+	r.backgroundTasksTotal = factory.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: "feedlr",
 			Subsystem: "background_tasks",
@@ -107,7 +143,7 @@ var (
 		[]string{"task", "outcome"},
 	)
 
-	tvSyncEventsTotal = prometheus.NewCounterVec(
+	r.tvSyncEventsTotal = factory.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: "feedlr",
 			Subsystem: "youtube_tv_sync",
@@ -117,7 +153,7 @@ var (
 		[]string{"event", "outcome"},
 	)
 
-	proxyEventsTotal = prometheus.NewCounterVec(
+	r.proxyEventsTotal = factory.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: "feedlr",
 			Subsystem: "proxy",
@@ -127,7 +163,7 @@ var (
 		[]string{"scope", "event", "outcome"},
 	)
 
-	proxyErrorsTotal = prometheus.NewCounterVec(
+	r.proxyErrorsTotal = factory.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: "feedlr",
 			Subsystem: "proxy",
@@ -136,124 +172,179 @@ var (
 		},
 		[]string{"scope", "stage", "kind"},
 	)
-	podcastSegmentAnalysesTotal    = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: "feedlr", Subsystem: "podcast_segment_analysis", Name: "total", Help: "Total transcript segment analyses."}, []string{"outcome"})
-	podcastSegmentAnalysisDuration = prometheus.NewHistogram(prometheus.HistogramOpts{Namespace: "feedlr", Subsystem: "podcast_segment_analysis", Name: "duration_seconds", Help: "Transcript segment analysis duration."})
-	podcastSegmentSegmentsTotal    = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: "feedlr", Subsystem: "podcast_segment_analysis", Name: "segments_total", Help: "Persisted transcript segments."}, []string{"category"})
-)
+	r.podcastSegmentAnalysesTotal = factory.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "feedlr", Subsystem: "podcast_segment_analysis", Name: "total",
+		Help: "Total transcript segment analyses.",
+	}, []string{"outcome"})
+	r.podcastSegmentAnalysisDuration = factory.NewHistogram(prometheus.HistogramOpts{
+		Namespace: "feedlr", Subsystem: "podcast_segment_analysis", Name: "duration_seconds",
+		Help: "Transcript segment analysis duration.",
+	})
+	r.podcastSegmentSegmentsTotal = factory.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "feedlr", Subsystem: "podcast_segment_analysis", Name: "segments_total",
+		Help: "Persisted transcript segments.",
+	}, []string{"category"})
 
-func init() {
-	prometheus.MustRegister(
-		httpRequestsTotal,
-		usersTotal,
-		userActionsTotal,
-		youtubeAPICallsTotal,
-		youtubeOAuthCallsTotal,
-		youtubeTVCallsTotal,
-		podcastAPICallsTotal,
-		videoRefreshTotal,
-		videoRefreshItemsTotal,
-		backgroundTasksTotal,
-		tvSyncEventsTotal,
-		proxyEventsTotal,
-		proxyErrorsTotal,
-		podcastSegmentAnalysesTotal,
-		podcastSegmentAnalysisDuration,
-		podcastSegmentSegmentsTotal,
-	)
+	r.playbackEvents = factory.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "feedlr", Subsystem: "playback", Name: "events_total",
+		Help: "Playback resolution, health, media and browser outcomes by reason.",
+	}, []string{"event", "reason"})
+	r.playbackStartup = factory.NewHistogram(prometheus.HistogramOpts{
+		Namespace: "feedlr", Subsystem: "playback", Name: "startup_seconds",
+		Help:    "Browser native playback time to first frame.",
+		Buckets: []float64{0.5, 1, 2, 4, 8, 10, 15, 30},
+	})
+
+	r.podcastProcessingStageDuration = factory.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: "feedlr", Subsystem: "podcast_processing", Name: "stage_duration_seconds",
+		Help:    "Podcast preparation and scanning stage duration.",
+		Buckets: []float64{1, 5, 10, 20, 30, 60, 120, 300, 600, 1800},
+	}, []string{"stage", "outcome"})
+	r.podcastProviderCost = factory.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "feedlr", Subsystem: "podcast_processing", Name: "provider_cost_usd_total",
+		Help: "Provider reported cost of successful podcast requests in USD; reconcile retries with provider billing.",
+	}, []string{"operation"})
+	return r
 }
 
-func ObservePodcastSegmentAnalysis(outcome string, duration float64, categories []string) {
-	podcastSegmentAnalysesTotal.WithLabelValues(normalizeLabel(outcome)).Inc()
-	podcastSegmentAnalysisDuration.Observe(duration)
+func (r *Recorder) Handler() http.Handler {
+	if r == nil {
+		return http.NotFoundHandler()
+	}
+	return promhttp.HandlerFor(r.registry, promhttp.HandlerOpts{})
+}
+
+func (r *Recorder) ObservePodcastSegmentAnalysis(outcome string, duration float64, categories []string) {
+	if r == nil {
+		return
+	}
+	r.podcastSegmentAnalysesTotal.WithLabelValues(normalizeLabel(outcome)).Inc()
+	r.podcastSegmentAnalysisDuration.Observe(duration)
 	for _, category := range categories {
-		podcastSegmentSegmentsTotal.WithLabelValues(normalizeLabel(category)).Inc()
+		r.podcastSegmentSegmentsTotal.WithLabelValues(normalizeLabel(category)).Inc()
 	}
 }
 
-func IncHTTPRequest(method, route string, statusCode int) {
-	httpRequestsTotal.WithLabelValues(
+func (r *Recorder) IncHTTPRequest(method, route string, statusCode int) {
+	if r == nil {
+		return
+	}
+	r.httpRequestsTotal.WithLabelValues(
 		normalizeLabel(strings.ToUpper(method)),
 		normalizeRoute(route),
 		statusClass(statusCode),
 	).Inc()
 }
 
-func IncUserEvent(event, outcome string) {
-	usersTotal.WithLabelValues(normalizeLabel(event), normalizeLabel(outcome)).Inc()
-}
-
-func IncUserAction(action, outcome string) {
-	userActionsTotal.WithLabelValues(normalizeLabel(action), normalizeLabel(outcome)).Inc()
-}
-
-func ObserveYouTubeAPICall(client, operation string, err error) {
-	youtubeAPICallsTotal.WithLabelValues(
-		normalizeLabel(client),
-		normalizeLabel(operation),
-		outcomeFromErr(err),
-	).Inc()
-}
-
-func ObservePodcastAPICall(client, operation string, err error) {
-	podcastAPICallsTotal.WithLabelValues(
-		normalizeLabel(client),
-		normalizeLabel(operation),
-		outcomeFromErr(err),
-	).Inc()
-}
-
-func ObserveYouTubeOAuthCall(operation string, err error) {
-	youtubeOAuthCallsTotal.WithLabelValues(
-		normalizeLabel(operation),
-		outcomeFromErr(err),
-	).Inc()
-}
-
-func ObserveYouTubeTVCall(operation string, err error) {
-	youtubeTVCallsTotal.WithLabelValues(
-		normalizeLabel(operation),
-		outcomeFromErr(err),
-	).Inc()
-}
-
-func ObserveVideoRefresh(operation string, err error) {
-	videoRefreshTotal.WithLabelValues(
-		normalizeLabel(operation),
-		outcomeFromErr(err),
-	).Inc()
-}
-
-func AddVideoRefreshItems(operation string, count int) {
-	if count <= 0 {
+func (r *Recorder) IncUserEvent(event, outcome string) {
+	if r == nil {
 		return
 	}
-	videoRefreshItemsTotal.WithLabelValues(normalizeLabel(operation)).Add(float64(count))
+	r.usersTotal.WithLabelValues(normalizeLabel(event), normalizeLabel(outcome)).Inc()
 }
 
-func ObserveBackgroundTask(task string, err error) {
-	backgroundTasksTotal.WithLabelValues(
+func (r *Recorder) IncUserAction(action, outcome string) {
+	if r == nil {
+		return
+	}
+	r.userActionsTotal.WithLabelValues(normalizeLabel(action), normalizeLabel(outcome)).Inc()
+}
+
+func (r *Recorder) ObserveYouTubeAPICall(client, operation string, err error) {
+	if r == nil {
+		return
+	}
+	r.youtubeAPICallsTotal.WithLabelValues(
+		normalizeLabel(client),
+		normalizeLabel(operation),
+		outcomeFromErr(err),
+	).Inc()
+}
+
+func (r *Recorder) ObservePodcastAPICall(client, operation string, err error) {
+	if r == nil {
+		return
+	}
+	r.podcastAPICallsTotal.WithLabelValues(
+		normalizeLabel(client),
+		normalizeLabel(operation),
+		outcomeFromErr(err),
+	).Inc()
+}
+
+func (r *Recorder) ObserveYouTubeOAuthCall(operation string, err error) {
+	if r == nil {
+		return
+	}
+	r.youtubeOAuthCallsTotal.WithLabelValues(
+		normalizeLabel(operation),
+		outcomeFromErr(err),
+	).Inc()
+}
+
+func (r *Recorder) ObserveYouTubeTVCall(operation string, err error) {
+	if r == nil {
+		return
+	}
+	r.youtubeTVCallsTotal.WithLabelValues(
+		normalizeLabel(operation),
+		outcomeFromErr(err),
+	).Inc()
+}
+
+func (r *Recorder) ObserveVideoRefresh(operation string, err error) {
+	if r == nil {
+		return
+	}
+	r.videoRefreshTotal.WithLabelValues(
+		normalizeLabel(operation),
+		outcomeFromErr(err),
+	).Inc()
+}
+
+func (r *Recorder) AddVideoRefreshItems(operation string, count int) {
+	if r == nil || count <= 0 {
+		return
+	}
+	r.videoRefreshItemsTotal.WithLabelValues(normalizeLabel(operation)).Add(float64(count))
+}
+
+func (r *Recorder) ObserveBackgroundTask(task string, err error) {
+	if r == nil {
+		return
+	}
+	r.backgroundTasksTotal.WithLabelValues(
 		normalizeLabel(task),
 		outcomeFromErr(err),
 	).Inc()
 }
 
-func ObserveTVSyncEvent(event string, err error) {
-	tvSyncEventsTotal.WithLabelValues(
+func (r *Recorder) ObserveTVSyncEvent(event string, err error) {
+	if r == nil {
+		return
+	}
+	r.tvSyncEventsTotal.WithLabelValues(
 		normalizeLabel(event),
 		outcomeFromErr(err),
 	).Inc()
 }
 
-func ObserveProxyEvent(scope, event string, err error) {
-	proxyEventsTotal.WithLabelValues(
+func (r *Recorder) ObserveProxyEvent(scope, event string, err error) {
+	if r == nil {
+		return
+	}
+	r.proxyEventsTotal.WithLabelValues(
 		normalizeLabel(scope),
 		normalizeLabel(event),
 		outcomeFromErr(err),
 	).Inc()
 }
 
-func ObserveProxyError(scope, stage, kind string) {
-	proxyErrorsTotal.WithLabelValues(
+func (r *Recorder) ObserveProxyError(scope, stage, kind string) {
+	if r == nil {
+		return
+	}
+	r.proxyErrorsTotal.WithLabelValues(
 		normalizeLabel(scope),
 		normalizeLabel(stage),
 		normalizeLabel(kind),

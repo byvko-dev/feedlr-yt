@@ -9,11 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cufee/feedlr-yt/internal/api/openrouter"
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/logic"
 	"github.com/cufee/feedlr-yt/internal/sessions"
-	"github.com/gofiber/fiber/v3"
 )
 
 func TestAPIMarkWatchedSupportsUnknownDurationAndReset(t *testing.T) {
@@ -127,9 +125,6 @@ func TestAPIMarkWatchedSupportsUnknownDurationAndReset(t *testing.T) {
 
 func TestTVJSONRoutesAuthenticateValidateAndReportOffline(t *testing.T) {
 	f := newFixture(t)
-	previous := logic.DefaultYouTubeTVSync
-	logic.DefaultYouTubeTVSync = nil
-	t.Cleanup(func() { logic.DefaultYouTubeTVSync = previous })
 	for _, tc := range []struct {
 		method, path, body, session string
 		status                      int
@@ -137,11 +132,14 @@ func TestTVJSONRoutesAuthenticateValidateAndReportOffline(t *testing.T) {
 		{"GET", "/tv/status", "", "", 401},
 		{"POST", "/media/abcdefghijk/tv", `{"position":0}`, "", 401},
 		{"GET", "/tv/status", "", f.session, 200},
+		{"PUT", "/settings/tv", `{}`, f.session, 422},
+		{"PUT", "/settings/tv", `{"enabled":false}`, f.session, 503},
 		{"POST", "/media/abcdefghijk/tv", `{}`, f.session, 422},
 		{"POST", "/media/abcdefghijk/tv", `{"position":null}`, f.session, 422},
 		{"POST", "/media/abcdefghijk/tv", `{"position":"10"}`, f.session, 400},
 		{"POST", "/media/abcdefghijk/tv", `{"position":`, f.session, 400},
 		{"POST", "/media/abcdefghijk/tv", `{"position":-1}`, f.session, 422},
+		{"POST", "/media/abcdefghijk/tv", `{"position":0}`, f.session, 409},
 		{"POST", "/media/abcdefghijk/tv", `{"position":12.5}`, f.session, 409},
 	} {
 		res, value := f.request(t, tc.method, tc.path, tc.body, tc.session, "")
@@ -161,7 +159,11 @@ func TestTVJSONRoutesAuthenticateValidateAndReportOffline(t *testing.T) {
 		}
 	}
 	// Invalid inputs fail before a configured service can access storage/network.
-	logic.DefaultYouTubeTVSync = &logic.YouTubeTVSyncService{}
+	sc, err := sessions.New(f.db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.app = apiApp(t, New(&logic.Library{DB: f.db}, sc, nil, nil, nil, &logic.YouTubeTVSyncService{}))
 	for _, tc := range []struct{ id, body string }{{"invalid", `{"position":0}`}, {"abcdefghijk", `{"position":2147483648}`}} {
 		res, value := f.request(t, "POST", "/media/"+tc.id+"/tv", tc.body, f.session, "")
 		if res.StatusCode != 422 {
@@ -173,19 +175,17 @@ func TestTVJSONRoutesAuthenticateValidateAndReportOffline(t *testing.T) {
 
 func TestPodcastJSONRoutesGateSettingsAndUseCacheWithoutProviderTraffic(t *testing.T) {
 	f := newFixture(t)
-	previousProvider, previousTransport := openrouter.DefaultClient, http.DefaultTransport
-	openrouter.DefaultClient = nil
 	var requests atomic.Int32
-	http.DefaultTransport = testTransport(func(*http.Request) (*http.Response, error) {
+	provider := testTransport(func(*http.Request) (*http.Response, error) {
 		requests.Add(1)
 		return nil, errors.New("network prohibited")
 	})
 	t.Cleanup(func() {
-		openrouter.DefaultClient, http.DefaultTransport = previousProvider, previousTransport
 		if requests.Load() != 0 {
 			t.Errorf("cache/settings route made %d network requests", requests.Load())
 		}
 	})
+	f.installPodcastAPI(t, nil, provider)
 	for _, method := range []string{"GET", "POST"} {
 		res, value := f.request(t, method, "/media/pe_first/segments", "", "", "")
 		if res.StatusCode != 401 {
@@ -272,12 +272,11 @@ func TestPodcastJSONProgressiveCacheFiltersDeduplicatesAndInvalidatesIntervals(t
 	}
 	segment := database.PodcastSegment{Category: "sponsor", StartMS: 65000, EndMS: 75000, Brand: "Example", StartText: "Sponsor", EndText: "Back"}
 	db := &segmentCacheDatabase{Client: f.db, segments: []database.PodcastSegment{segment, segment, {Category: "selfpromo", StartMS: 1, EndMS: 1000}}}
-	sc, err := sessions.New(f.db)
+	sc, err := sessions.New(f.db, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.app = fiber.New()
-	Register(f.app, db, sc, nil)
+	f.app = testApp(t, db, sc, nil)
 	for _, tc := range []struct{ status, failure, source string }{
 		{database.PodcastSegmentPending, "", ""},
 		{database.PodcastSegmentRunning, "", "generated_chunk"},

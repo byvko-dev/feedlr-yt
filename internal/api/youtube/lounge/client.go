@@ -74,23 +74,21 @@ type Session struct {
 }
 
 type Client struct {
-	http    *http.Client
-	baseURL string
+	http     *http.Client
+	baseURL  string
+	recorder *metrics.Recorder
 }
 
-func NewClient(httpClient *http.Client) *Client {
-	if httpClient == nil {
-		httpClient = &http.Client{}
-	}
-
+func NewClient(httpClient *http.Client, recorder *metrics.Recorder) *Client {
 	return &Client{
-		http:    httpClient,
-		baseURL: defaultLoungeAPIBaseURL,
+		http:     httpClient,
+		baseURL:  defaultLoungeAPIBaseURL,
+		recorder: recorder,
 	}
 }
 
-func NewClientWithBaseURL(httpClient *http.Client, baseURL string) *Client {
-	client := NewClient(httpClient)
+func NewClientWithBaseURL(httpClient *http.Client, baseURL string, recorder *metrics.Recorder) *Client {
+	client := NewClient(httpClient, recorder)
 	baseURL = strings.TrimSpace(baseURL)
 	if baseURL != "" {
 		client.baseURL = strings.TrimRight(baseURL, "/")
@@ -102,7 +100,7 @@ func (c *Client) PairWithCode(ctx context.Context, pairingCode string) (Screen, 
 	code := strings.TrimSpace(pairingCode)
 	if code == "" {
 		err := fmt.Errorf("pairing code is required")
-		metrics.ObserveYouTubeTVCall("pair_with_code", err)
+		c.recorder.ObserveYouTubeTVCall("pair_with_code", err)
 		return Screen{}, err
 	}
 
@@ -114,22 +112,22 @@ func (c *Client) PairWithCode(ctx context.Context, pairingCode string) (Screen, 
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.baseURL+"/pairing/get_screen", strings.NewReader(form.Encode()))
 	if err != nil {
-		metrics.ObserveYouTubeTVCall("pair_with_code", err)
+		c.recorder.ObserveYouTubeTVCall("pair_with_code", err)
 		return Screen{}, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 	res, err := c.http.Do(req)
-	metrics.ObserveYouTubeTVCall("pair_with_code_request", err)
+	c.recorder.ObserveYouTubeTVCall("pair_with_code_request", err)
 	if err != nil {
-		metrics.ObserveYouTubeTVCall("pair_with_code", err)
+		c.recorder.ObserveYouTubeTVCall("pair_with_code", err)
 		return Screen{}, err
 	}
 	defer res.Body.Close()
 
 	if res.StatusCode != http.StatusOK {
 		err := fmt.Errorf("lounge pair failed with status %d", res.StatusCode)
-		metrics.ObserveYouTubeTVCall("pair_with_code", err)
+		c.recorder.ObserveYouTubeTVCall("pair_with_code", err)
 		return Screen{}, err
 	}
 
@@ -142,16 +140,16 @@ func (c *Client) PairWithCode(ctx context.Context, pairingCode string) (Screen, 
 	}
 
 	if err := json.NewDecoder(res.Body).Decode(&payload); err != nil {
-		metrics.ObserveYouTubeTVCall("pair_with_code", err)
+		c.recorder.ObserveYouTubeTVCall("pair_with_code", err)
 		return Screen{}, err
 	}
 	if payload.Screen.ScreenID == "" || payload.Screen.LoungeToken == "" {
 		err := fmt.Errorf("invalid lounge pair response")
-		metrics.ObserveYouTubeTVCall("pair_with_code", err)
+		c.recorder.ObserveYouTubeTVCall("pair_with_code", err)
 		return Screen{}, err
 	}
 
-	metrics.ObserveYouTubeTVCall("pair_with_code", nil)
+	c.recorder.ObserveYouTubeTVCall("pair_with_code", nil)
 	return Screen{
 		ID:          payload.Screen.ScreenID,
 		Name:        payload.Screen.Name,
@@ -163,7 +161,7 @@ func (c *Client) RefreshLoungeToken(ctx context.Context, screenID string) (Scree
 	screenID = strings.TrimSpace(screenID)
 	if screenID == "" {
 		err := errors.New("screen id is required")
-		metrics.ObserveYouTubeTVCall("refresh_lounge_token", err)
+		c.recorder.ObserveYouTubeTVCall("refresh_lounge_token", err)
 		return Screen{}, err
 	}
 
@@ -175,22 +173,22 @@ func (c *Client) RefreshLoungeToken(ctx context.Context, screenID string) (Scree
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.baseURL+"/pairing/get_lounge_token_batch", strings.NewReader(form.Encode()))
 	if err != nil {
-		metrics.ObserveYouTubeTVCall("refresh_lounge_token", err)
+		c.recorder.ObserveYouTubeTVCall("refresh_lounge_token", err)
 		return Screen{}, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 	res, err := c.http.Do(req)
-	metrics.ObserveYouTubeTVCall("refresh_lounge_token_request", err)
+	c.recorder.ObserveYouTubeTVCall("refresh_lounge_token_request", err)
 	if err != nil {
-		metrics.ObserveYouTubeTVCall("refresh_lounge_token", err)
+		c.recorder.ObserveYouTubeTVCall("refresh_lounge_token", err)
 		return Screen{}, err
 	}
 	defer res.Body.Close()
 
 	if res.StatusCode != http.StatusOK {
 		err := fmt.Errorf("refresh lounge token failed with status %d", res.StatusCode)
-		metrics.ObserveYouTubeTVCall("refresh_lounge_token", err)
+		c.recorder.ObserveYouTubeTVCall("refresh_lounge_token", err)
 		return Screen{}, err
 	}
 
@@ -202,23 +200,23 @@ func (c *Client) RefreshLoungeToken(ctx context.Context, screenID string) (Scree
 		} `json:"screens"`
 	}
 	if err := json.NewDecoder(res.Body).Decode(&payload); err != nil {
-		metrics.ObserveYouTubeTVCall("refresh_lounge_token", err)
+		c.recorder.ObserveYouTubeTVCall("refresh_lounge_token", err)
 		return Screen{}, err
 	}
 	if len(payload.Screens) == 0 {
 		err := errors.New("refresh lounge token returned no screens")
-		metrics.ObserveYouTubeTVCall("refresh_lounge_token", err)
+		c.recorder.ObserveYouTubeTVCall("refresh_lounge_token", err)
 		return Screen{}, err
 	}
 
 	screen := payload.Screens[0]
 	if screen.ScreenID == "" || screen.LoungeToken == "" {
 		err := errors.New("refresh lounge token response missing fields")
-		metrics.ObserveYouTubeTVCall("refresh_lounge_token", err)
+		c.recorder.ObserveYouTubeTVCall("refresh_lounge_token", err)
 		return Screen{}, err
 	}
 
-	metrics.ObserveYouTubeTVCall("refresh_lounge_token", nil)
+	c.recorder.ObserveYouTubeTVCall("refresh_lounge_token", nil)
 	return Screen{
 		ID:          screen.ScreenID,
 		Name:        screen.Name,
@@ -231,7 +229,7 @@ func (c *Client) Connect(ctx context.Context, screenID, loungeToken, deviceName 
 	loungeToken = strings.TrimSpace(loungeToken)
 	if screenID == "" || loungeToken == "" {
 		err := errors.New("screen id and lounge token are required")
-		metrics.ObserveYouTubeTVCall("connect", err)
+		c.recorder.ObserveYouTubeTVCall("connect", err)
 		return nil, err
 	}
 	if strings.TrimSpace(deviceName) == "" {
@@ -257,22 +255,22 @@ func (c *Client) Connect(ctx context.Context, screenID, loungeToken, deviceName 
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, connectURL, strings.NewReader(connectBody.Encode()))
 	if err != nil {
-		metrics.ObserveYouTubeTVCall("connect", err)
+		c.recorder.ObserveYouTubeTVCall("connect", err)
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 	res, err := c.http.Do(req)
-	metrics.ObserveYouTubeTVCall("connect_request", err)
+	c.recorder.ObserveYouTubeTVCall("connect_request", err)
 	if err != nil {
-		metrics.ObserveYouTubeTVCall("connect", err)
+		c.recorder.ObserveYouTubeTVCall("connect", err)
 		return nil, err
 	}
 	defer res.Body.Close()
 
 	body, _ := io.ReadAll(res.Body)
 	if err := sessionResponseError(res.StatusCode, string(body)); err != nil {
-		metrics.ObserveYouTubeTVCall("connect", err)
+		c.recorder.ObserveYouTubeTVCall("connect", err)
 		return nil, err
 	}
 
@@ -289,22 +287,22 @@ func (c *Client) Connect(ctx context.Context, screenID, loungeToken, deviceName 
 		return nil
 	})
 	if err != nil {
-		metrics.ObserveYouTubeTVCall("connect", err)
+		c.recorder.ObserveYouTubeTVCall("connect", err)
 		return nil, err
 	}
 	if !session.connected() {
 		err := errors.New("lounge connect missing session identifiers")
-		metrics.ObserveYouTubeTVCall("connect", err)
+		c.recorder.ObserveYouTubeTVCall("connect", err)
 		return nil, err
 	}
 
-	metrics.ObserveYouTubeTVCall("connect", nil)
+	c.recorder.ObserveYouTubeTVCall("connect", nil)
 	return session, nil
 }
 
 func (c *Client) Subscribe(ctx context.Context, session *Session, onEvent func(Event) error) error {
 	if session == nil || !session.connected() {
-		metrics.ObserveYouTubeTVCall("subscribe", ErrNotConnected)
+		c.recorder.ObserveYouTubeTVCall("subscribe", ErrNotConnected)
 		return ErrNotConnected
 	}
 	// Connect may contain playback as well as session identifiers. Deliver those
@@ -329,18 +327,18 @@ func (c *Client) Subscribe(ctx context.Context, session *Session, onEvent func(E
 	url := c.baseURL + "/bc/bind?" + params.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		metrics.ObserveYouTubeTVCall("subscribe", err)
+		c.recorder.ObserveYouTubeTVCall("subscribe", err)
 		return err
 	}
 
 	res, err := c.http.Do(req)
-	metrics.ObserveYouTubeTVCall("subscribe_request", err)
+	c.recorder.ObserveYouTubeTVCall("subscribe_request", err)
 	if err != nil {
 		if ctx.Err() != nil {
-			metrics.ObserveYouTubeTVCall("subscribe", ctx.Err())
+			c.recorder.ObserveYouTubeTVCall("subscribe", ctx.Err())
 			return ctx.Err()
 		}
-		metrics.ObserveYouTubeTVCall("subscribe", err)
+		c.recorder.ObserveYouTubeTVCall("subscribe", err)
 		return err
 	}
 	defer res.Body.Close()
@@ -348,7 +346,7 @@ func (c *Client) Subscribe(ctx context.Context, session *Session, onEvent func(E
 	if res.StatusCode != http.StatusOK {
 		payload, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
 		err := sessionResponseError(res.StatusCode, string(payload))
-		metrics.ObserveYouTubeTVCall("subscribe", err)
+		c.recorder.ObserveYouTubeTVCall("subscribe", err)
 		return err
 	}
 
@@ -367,7 +365,7 @@ func (c *Client) Subscribe(ctx context.Context, session *Session, onEvent func(E
 		}
 		return nil
 	})
-	metrics.ObserveYouTubeTVCall("subscribe", err)
+	c.recorder.ObserveYouTubeTVCall("subscribe", err)
 	return err
 }
 
@@ -401,7 +399,7 @@ func (c *Client) PlayVideo(ctx context.Context, session *Session, videoID string
 
 func (c *Client) command(ctx context.Context, session *Session, command string, commandParameters map[string]string) error {
 	if session == nil || !session.connected() {
-		metrics.ObserveYouTubeTVCall("command_"+command, ErrNotConnected)
+		c.recorder.ObserveYouTubeTVCall("command_"+command, ErrNotConnected)
 		return ErrNotConnected
 	}
 	// Serialize the entire request, not just RID allocation, so polling cannot
@@ -429,19 +427,19 @@ func (c *Client) command(ctx context.Context, session *Session, command string, 
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.baseURL+"/bc/bind?"+params.Encode(), strings.NewReader(body.Encode()))
 	if err != nil {
-		metrics.ObserveYouTubeTVCall("command_"+command, err)
+		c.recorder.ObserveYouTubeTVCall("command_"+command, err)
 		return err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 	res, err := c.http.Do(req)
-	metrics.ObserveYouTubeTVCall("command_request_"+command, err)
+	c.recorder.ObserveYouTubeTVCall("command_request_"+command, err)
 	if err != nil {
 		if ctx.Err() != nil {
-			metrics.ObserveYouTubeTVCall("command_"+command, ctx.Err())
+			c.recorder.ObserveYouTubeTVCall("command_"+command, ctx.Err())
 			return ctx.Err()
 		}
-		metrics.ObserveYouTubeTVCall("command_"+command, err)
+		c.recorder.ObserveYouTubeTVCall("command_"+command, err)
 		return err
 	}
 	defer res.Body.Close()
@@ -451,18 +449,18 @@ func (c *Client) command(ctx context.Context, session *Session, command string, 
 		if reqCtx.Err() != nil {
 			err = reqCtx.Err()
 		}
-		metrics.ObserveYouTubeTVCall("command_"+command, err)
+		c.recorder.ObserveYouTubeTVCall("command_"+command, err)
 		return err
 	}
 	if err := sessionResponseError(res.StatusCode, string(payload)); err != nil {
-		metrics.ObserveYouTubeTVCall("command_"+command, err)
+		c.recorder.ObserveYouTubeTVCall("command_"+command, err)
 		return err
 	}
 	if err := reqCtx.Err(); err != nil {
-		metrics.ObserveYouTubeTVCall("command_"+command, err)
+		c.recorder.ObserveYouTubeTVCall("command_"+command, err)
 		return err
 	}
-	metrics.ObserveYouTubeTVCall("command_"+command, nil)
+	c.recorder.ObserveYouTubeTVCall("command_"+command, nil)
 	return nil
 }
 

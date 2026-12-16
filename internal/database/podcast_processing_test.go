@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/aarondl/null/v9"
-	"github.com/aarondl/sqlboiler/v4/boil"
 	"github.com/cufee/feedlr-yt/internal/database/models"
 )
 
@@ -20,12 +19,12 @@ func podcastProcessingFixture(t *testing.T, count int) [2]*postgresClient {
 	clients := [2]*postgresClient{all[0], all[1]}
 	ctx := context.Background()
 	channel := &models.Channel{ID: "podcast"}
-	if err := channel.Insert(ctx, clients[0].db, boil.Infer()); err != nil {
+	if err := clients[0].UpsertChannel(ctx, channel); err != nil {
 		t.Fatal(err)
 	}
 	for i := range count {
 		video := &models.Video{ID: fmt.Sprintf("episode-%d", i), ChannelID: channel.ID, Type: "podcast_episode", MediaURL: null.StringFrom("https://example.com/audio.mp3")}
-		if err := video.Insert(ctx, clients[0].db, boil.Infer()); err != nil {
+		if err := clients[0].UpsertVideos(ctx, video); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -45,8 +44,12 @@ func TestPodcastTranscriptContentCacheSeparatesMetadataVersions(t *testing.T) {
 	if err := clients[0].SavePodcastTranscriptContent(ctx, v); err != nil {
 		t.Fatal(err)
 	}
-	if err := clients[1].UpsertPodcastTranscript(ctx, PodcastTranscript{VideoID: v.VideoID, URL: "https://example.com/publisher.vtt", MIMEType: "text/vtt"}); err != nil {
+	publisher := PodcastTranscript{VideoID: v.VideoID, URL: "https://example.com/publisher.vtt", MIMEType: "text/vtt", Language: "en", Rel: "captions"}
+	if err := clients[1].UpsertPodcastTranscript(ctx, publisher); err != nil {
 		t.Fatal(err)
+	}
+	if got, err := clients[0].GetPodcastTranscript(ctx, v.VideoID); err != nil || got != publisher {
+		t.Fatalf("publisher metadata did not round trip: %+v, %v", got, err)
 	}
 	stored, err := clients[1].GetPodcastTranscriptContent(ctx, v.VideoID, v.SourceKey)
 	if err != nil || stored.ContentHash != v.ContentHash || stored.Model != v.Model || stored.DurationMS != v.DurationMS || !bytes.Equal(stored.CuesJSON, v.CuesJSON) || !bytes.Equal(stored.UsageJSON, v.UsageJSON) || !bytes.Equal(stored.InputJSON, v.InputJSON) {
@@ -142,6 +145,10 @@ func TestPodcastSegmentAnalysisInputsRemainBoundToCompletedSegments(t *testing.T
 	completed, err := clients[1].GetPodcastSegmentAnalysis(ctx, analysis.VideoID, analysis.TranscriptHash, analysis.Model, analysis.PromptVersion)
 	if err != nil || completed.ID != analysis.ID || completed.Status != PodcastSegmentReady || len(completed.Segments) != 1 || completed.Segments[0] != segments[0] {
 		t.Fatalf("provenance update changed associated segments: %+v, %v", completed, err)
+	}
+	duplicate, acquired, err := clients[1].AcquirePodcastSegmentAnalysis(ctx, analysis.VideoID, analysis.TranscriptHash, "other-url", analysis.Model, analysis.PromptVersion)
+	if err != nil || acquired || duplicate.ID != analysis.ID || duplicate.Status != PodcastSegmentReady || duplicate.TranscriptURL != analysis.TranscriptURL || len(duplicate.Segments) != 1 || duplicate.Segments[0] != segments[0] {
+		t.Fatalf("duplicate acquisition changed completed analysis: %+v, %v, %v", duplicate, acquired, err)
 	}
 	if err := clients[1].SetPodcastSegmentAnalysisInputs(ctx, "missing-analysis", inputs); !IsErrNotFound(err) {
 		t.Fatalf("missing analysis silently accepted provenance: %v", err)

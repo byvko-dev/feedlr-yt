@@ -17,15 +17,15 @@ func TestModelEnvironmentOverride(t *testing.T) {
 	t.Setenv("PODCAST_SEGMENTS_OPENROUTER_API_KEY", "test-key")
 	t.Setenv("PODCAST_SEGMENTS_ENABLED", "true")
 	t.Setenv("PODCAST_SEGMENTS_MODEL", " custom/model ")
-	if got := NewFromEnvironment().Model(); got != "custom/model" {
+	if got := NewFromEnvironment(nil).Model(); got != "custom/model" {
 		t.Fatalf("environment model ignored: %q", got)
 	}
 	t.Setenv("PODCAST_SEGMENTS_MODEL", "")
-	if got := NewFromEnvironment().Model(); got != DefaultModel {
+	if got := NewFromEnvironment(nil).Model(); got != DefaultModel {
 		t.Fatalf("unexpected fallback: %q", got)
 	}
 	t.Setenv("PODCAST_SEGMENTS_ENABLED", "false")
-	if NewFromEnvironment() != nil {
+	if NewFromEnvironment(nil) != nil {
 		t.Fatal("disabled client should be nil")
 	}
 }

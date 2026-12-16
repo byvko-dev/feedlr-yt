@@ -7,7 +7,7 @@ import (
 
 func TestIsShortsURL_HeadStatusOK(t *testing.T) {
 	calls := 0
-	c := &client{
+	c := &Client{
 		http: &http.Client{
 			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				calls++
@@ -22,7 +22,7 @@ func TestIsShortsURL_HeadStatusOK(t *testing.T) {
 		},
 	}
 
-	if !c.isShortsURL("video-id", "test-ua") {
+	if !c.isShortsURLContext(t.Context(), "video-id", "test-ua") {
 		t.Fatal("expected short to be detected")
 	}
 	if calls != 1 {
@@ -32,7 +32,7 @@ func TestIsShortsURL_HeadStatusOK(t *testing.T) {
 
 func TestIsShortsURL_FallsBackToGetWhenHeadIsUnsupported(t *testing.T) {
 	calls := 0
-	c := &client{
+	c := &Client{
 		http: &http.Client{
 			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				calls++
@@ -52,7 +52,7 @@ func TestIsShortsURL_FallsBackToGetWhenHeadIsUnsupported(t *testing.T) {
 		},
 	}
 
-	if !c.isShortsURL("video-id", "test-ua") {
+	if !c.isShortsURLContext(t.Context(), "video-id", "test-ua") {
 		t.Fatal("expected short to be detected via GET fallback")
 	}
 	if calls != 2 {
@@ -62,7 +62,7 @@ func TestIsShortsURL_FallsBackToGetWhenHeadIsUnsupported(t *testing.T) {
 
 func TestIsShortsURL_HeadStatusSeeOther(t *testing.T) {
 	calls := 0
-	c := &client{
+	c := &Client{
 		http: &http.Client{
 			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				calls++
@@ -74,7 +74,7 @@ func TestIsShortsURL_HeadStatusSeeOther(t *testing.T) {
 		},
 	}
 
-	if c.isShortsURL("video-id", "test-ua") {
+	if c.isShortsURLContext(t.Context(), "video-id", "test-ua") {
 		t.Fatal("expected non-short for 303 redirect")
 	}
 	if calls != 1 {

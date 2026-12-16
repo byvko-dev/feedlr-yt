@@ -11,18 +11,28 @@ import (
 
 	"github.com/cufee/feedlr-yt/internal/api/podcastindex"
 	"github.com/cufee/feedlr-yt/internal/api/rss"
+	"github.com/cufee/feedlr-yt/internal/logic"
 	"github.com/cufee/feedlr-yt/internal/sessions"
-	"github.com/gofiber/fiber/v3"
 )
+
+func (f *fixture) installPodcastAPI(t *testing.T, index *podcastindex.Client, transport http.RoundTripper) {
+	t.Helper()
+	sc, err := sessions.New(f.db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	podcasts := logic.NewPodcastsWithTransport(index, nil, nil, transport)
+	t.Cleanup(podcasts.Close)
+	library := &logic.Library{DB: f.db, Podcasts: podcasts}
+	f.app = apiApp(t, New(library, sc, nil, index, nil, nil))
+}
 
 func TestPodcastDiscoveryRemembersCanonicalLinksAndSubscriptionAcrossAPIInstances(t *testing.T) {
 	f := newFixture(t)
-	previousCatalog, previousTransport := podcastindex.DefaultClient, http.DefaultTransport
-	t.Cleanup(func() { podcastindex.DefaultClient, http.DefaultTransport = previousCatalog, previousTransport })
 	const catalogFeed = "https://example.test/new.xml"
 	const canonicalFeed = "https://example.test/canonical.xml"
 	var feedRequests atomic.Int32
-	http.DefaultTransport = testTransport(func(r *http.Request) (*http.Response, error) {
+	provider := testTransport(func(r *http.Request) (*http.Response, error) {
 		response := &http.Response{StatusCode: 200, Header: make(http.Header), Request: r}
 		var body string
 		switch {
@@ -41,11 +51,8 @@ func TestPodcastDiscoveryRemembersCanonicalLinksAndSubscriptionAcrossAPIInstance
 		response.Body = io.NopCloser(strings.NewReader(body))
 		return response, nil
 	})
-	var err error
-	podcastindex.DefaultClient, err = podcastindex.NewClient("test", "test")
-	if err != nil {
-		t.Fatal(err)
-	}
+	index := podcastindex.NewClient("test", "test", nil, provider)
+	f.installPodcastAPI(t, index, provider)
 	checkResults := func(wantSubscribed bool, wantID string) {
 		t.Helper()
 		res, value := f.request(t, "GET", "/search?source=podcasts&q=shows", "", f.session, "")
@@ -89,13 +96,8 @@ func TestPodcastDiscoveryRemembersCanonicalLinksAndSubscriptionAcrossAPIInstance
 	if res.StatusCode != 204 {
 		t.Fatalf("subscribe: %d %#v", res.StatusCode, value)
 	}
-	// A fresh API object must recover aliases and subscriptions from SQLite.
-	sc, err := sessions.New(f.db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.app = fiber.New()
-	Register(f.app, f.db, sc, nil)
+	// A fresh API object must recover aliases and subscriptions from the database.
+	f.installPodcastAPI(t, index, provider)
 	checkResults(true, canonicalID)
 	before := feedRequests.Load()
 	res, value = f.request(t, "POST", "/podcasts/open", `{"feedUrl":"`+catalogFeed+`"}`, f.session, "")

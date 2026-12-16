@@ -1,9 +1,53 @@
 package netproxy
 
 import (
+	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 )
+
+func TestYouTubeTransportsUseOnlyTheirConfiguredPool(t *testing.T) {
+	if _, err := NewProxyPool("http://user:secret@proxy:bad", nil); err == nil || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("expected redacted proxy error, got %v", err)
+	}
+	server := func(name string) string {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, name)
+		}))
+		t.Cleanup(s.Close)
+		return s.URL
+	}
+	origin, first, second := server("direct"), server("first"), server("second")
+	t.Setenv("YOUTUBE_PROXY_URLS", second)
+	pool, err := NewProxyPool(first+","+second, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxied := pool.NewYouTubeHTTPClient(time.Second)
+	empty, err := NewProxyPool("", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	direct := empty.NewYouTubeHTTPClient(time.Second)
+	for _, tc := range []struct {
+		client *http.Client
+		want   string
+	}{{proxied, "first"}, {direct, "direct"}, {proxied, "second"}} {
+		resp, err := tc.client.Get(origin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || string(body) != tc.want {
+			t.Fatalf("got %q, %v; want %q", body, err, tc.want)
+		}
+	}
+}
 
 func TestNewProxyPool_AllowsArbitraryProxyCount(t *testing.T) {
 	raw := `
@@ -16,7 +60,7 @@ func TestNewProxyPool_AllowsArbitraryProxyCount(t *testing.T) {
 		http://10.0.0.7:8080
 	`
 
-	pool, err := NewProxyPool(raw)
+	pool, err := NewProxyPool(raw, nil)
 	if err != nil {
 		t.Fatalf("expected proxy pool to parse, got error: %v", err)
 	}
@@ -29,7 +73,7 @@ func TestNewProxyPool_AllowsArbitraryProxyCount(t *testing.T) {
 }
 
 func TestProxyPool_RoundRobin(t *testing.T) {
-	pool, err := NewProxyPool("http://a:1,http://b:2,http://c:3")
+	pool, err := NewProxyPool("http://a:1,http://b:2,http://c:3", nil)
 	if err != nil {
 		t.Fatalf("build pool: %v", err)
 	}
@@ -55,7 +99,7 @@ func TestProxyPool_RoundRobin(t *testing.T) {
 }
 
 func TestNewProxyPool_EmptyInput(t *testing.T) {
-	pool, err := NewProxyPool(" \n\t ")
+	pool, err := NewProxyPool(" \n\t ", nil)
 	if err != nil {
 		t.Fatalf("expected no error, got: %v", err)
 	}

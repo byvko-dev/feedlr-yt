@@ -1,42 +1,178 @@
-// Package webapi provides the versioned JSON boundary for the application UI.
+// Package webapi serves the versioned JSON contract shared by Feedlr's clients.
 package webapi
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"mime"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/cufee/feedlr-yt/internal/api/podcastindex"
 	"github.com/cufee/feedlr-yt/internal/api/youtube"
 	"github.com/cufee/feedlr-yt/internal/database"
+	"github.com/cufee/feedlr-yt/internal/logic"
 	"github.com/cufee/feedlr-yt/internal/sessions"
 	"github.com/go-webauthn/webauthn/webauthn"
-	"github.com/gofiber/fiber/v3"
-	"github.com/gofiber/fiber/v3/middleware/limiter"
-	"github.com/rs/zerolog/log"
+	"go.laravel.com/auth"
+	"go.laravel.com/httpclient"
+	"go.laravel.com/rate"
+	"go.laravel.com/routing"
+	"go.laravel.com/web"
 	"golang.org/x/sync/singleflight"
 )
 
 type API struct {
-	db       database.Client
-	sessions *sessions.SessionClient
-	wa       *webauthn.WebAuthn
-
+	db                 database.Client
+	library            *logic.Library
+	sessions           *sessions.SessionClient
+	wa                 *webauthn.WebAuthn
+	index              *podcastindex.Client
+	sync               *logic.YouTubeSyncService
+	tv                 *logic.YouTubeTVSyncService
+	documents          *httpclient.Client
 	fetchVideoMetadata func(context.Context, string) (*youtube.VideoDetails, error)
 	mediaRefresh       singleflight.Group
+	refreshSlots       chan struct{}
 }
+
+func New(library *logic.Library, sc *sessions.SessionClient, wa *webauthn.WebAuthn, index *podcastindex.Client, sync *logic.YouTubeSyncService, tv *logic.YouTubeTVSyncService) *API {
+	return &API{db: library.DB, library: library, sessions: sc, wa: wa, index: index, sync: sync, tv: tv,
+		documents: httpclient.CheckRedirect(legalRedirect).Timeout(8 * time.Second), refreshSlots: make(chan struct{}, 4)}
+}
+
+func (a *API) Register(route *routing.Router) {
+	root := route.Middleware(web.MiddlewareFunc(sameOrigin))
+	callbacks := root.Middleware(auth.Authenticate{})
+	callbacks.Get("/auth/youtube/callback", handle(a.youtubeCallback))
+	callbacks.Get("/api/settings/youtube-sync/connect/callback", handle(a.youtubeCallback))
+	public := root.Prefix("/api/v1").Limits(web.Limits{Body: 32768}).Middleware(web.MiddlewareFunc(throttle))
+	public.Get("/session", handle(a.session))
+	public.Get("/legal/{document}", handle(a.legal))
+	public.Post("/logout", handle(a.logout))
+	public.Post("/auth/login/begin", handle(a.loginBegin))
+	public.Post("/auth/login/finish", handle(a.loginFinish))
+	public.Post("/auth/register/begin", handle(a.registerBegin))
+	public.Post("/auth/register/finish", handle(a.registerFinish))
+	public.Get("/media/{id}", handle(a.media))
+	public.Get("/channels/{id}", handle(a.channel))
+
+	user := public.Middleware(auth.Authenticate{})
+	user.Post("/passkeys/add/begin", handle(a.passkeyBegin))
+	user.Post("/passkeys/add/finish", handle(a.passkeyFinish))
+	user.Delete("/passkeys/{id}", handle(a.deletePasskey))
+	user.Get("/feed", handle(a.feed))
+	user.Get("/history", handle(a.history))
+	user.Get("/watch-later", handle(a.watchLater))
+	user.Put("/watch-later/{id}", handle(a.setWatchLater))
+	user.Get("/tv/status", handle(a.tvPlayerStatus))
+	user.Post("/media/{id}/tv", handle(a.sendToTV))
+	user.Get("/media/{id}/segments", handle(a.podcastSegments))
+	user.Post("/media/{id}/segments", handle(a.startPodcastSegments))
+	user.Patch("/media/{id}/state", handle(a.patchMedia))
+	user.Get("/subscriptions", handle(a.subscriptions))
+	user.Post("/subscriptions", handle(a.subscribe))
+	user.Delete("/subscriptions/{id}", handle(a.unsubscribe))
+	user.Patch("/subscriptions/{id}", handle(a.subscriptionFilter))
+	user.Get("/search", handle(a.search))
+	user.Post("/podcasts/open", handle(a.openPodcast))
+	// Leave room for middleware and the handler's error response outside its one-minute budget.
+	const providerRouteTimeout = time.Minute + 5*time.Second
+	user.Post("/channels/{id}/refresh", handle(a.refreshChannel)).Timeout(providerRouteTimeout)
+	user.Get("/playlists", handle(a.playlists))
+	user.Post("/playlists", handle(a.createPlaylist))
+	user.Post("/playlists/import", handle(a.importPlaylist)).Timeout(providerRouteTimeout)
+	user.Get("/playlists/{id}", handle(a.playlist))
+	user.Patch("/playlists/{id}", handle(a.updatePlaylist))
+	user.Delete("/playlists/{id}", handle(a.deletePlaylist))
+	user.Post("/playlists/{id}/sync", handle(a.syncPlaylist)).Timeout(providerRouteTimeout)
+	user.Post("/playlists/{id}/items", handle(a.addPlaylistItem))
+	user.Put("/playlists/{id}/items/{mediaId}", handle(a.setPlaylistItem))
+	user.Post("/playlists/{id}/items/{mediaId}/move", handle(a.movePlaylistItem))
+	user.Get("/settings", handle(a.settings))
+	user.Patch("/settings", handle(a.patchSettings))
+	user.Post("/settings/youtube/connect", handle(a.connectYouTube))
+	user.Post("/settings/youtube/disconnect", handle(a.disconnectYouTube))
+	user.Put("/settings/youtube", handle(a.enableYouTube))
+	user.Post("/settings/tv/connect", handle(a.connectTV))
+	user.Delete("/settings/tv", handle(a.disconnectTV))
+	user.Put("/settings/tv", handle(a.enableTV))
+}
+
+func handle(fn func(*web.Request) (*web.Response, error)) web.Handler {
+	return func(r *web.Request) *web.Response {
+		res, err := fn(r)
+		if err != nil {
+			return web.Fail(err)
+		}
+		return res
+	}
+}
+
+func currentSession(r *web.Request) sessions.Session {
+	if v := auth.User[sessions.Viewer](r); v != nil {
+		return v.Session
+	}
+	return sessions.Session{}
+}
+
+func viewer(r *web.Request) string {
+	return auth.ID(r)
+}
+
+func (a *API) Identify(r *web.Request) (*sessions.Viewer, error) {
+	if r.Is("assets/*", "ui-assets/*", "favicon.png", "thumb/*", "media/stream/*") {
+		return nil, nil
+	}
+	if cookie, err := r.Cookie("session_id"); err == nil && a.sessions != nil {
+		ctx := r.Context()
+		if r.Is("api/playback/*", "api/videos/*") {
+			// Bound only the session lookup, not the stream that follows it.
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+		}
+		if s, err := a.sessions.GetReadOnly(ctx, cookie.Value); err == nil && s.Valid() {
+			id, _ := s.UserID()
+			return &sessions.Viewer{ID: id, Session: s}, nil
+		}
+	}
+	return nil, nil
+}
+
+func sameOrigin(r *web.Request, next web.Next) *web.Response {
+	if r.Method != "GET" && r.Method != "HEAD" && r.Method != "OPTIONS" {
+		origin := r.Header.Get("Origin")
+		u, err := url.Parse(origin)
+		if r.Header.Get("Sec-Fetch-Site") == "cross-site" || origin != "" && (err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host != r.Host) {
+			return web.Fail(fail(403, "origin_forbidden", "Use this application's origin"))
+		}
+	}
+	return next(r).WithHeader("Cache-Control", "private, no-store")
+}
+
+func throttle(r *web.Request, next web.Next) *web.Response {
+	key := "ip:" + r.IP()
+	if id := viewer(r); id != "" {
+		key = "user:" + id
+	}
+	if _, err := rate.Attempt(r, key, rate.PerMinute(300)); err != nil {
+		return web.Fail(err)
+	}
+	return next(r)
+}
+
 type apiError struct {
 	status        int
 	code, message string
 	fields        map[string]string
 }
 
-func (e *apiError) Error() string { return e.message }
+func (e *apiError) Error() string   { return e.message }
+func (e *apiError) StatusCode() int { return e.status }
 func fail(status int, code, message string) error {
 	return &apiError{status: status, code: code, message: message}
 }
@@ -44,152 +180,68 @@ func invalid(field, message string) error {
 	return &apiError{status: 422, code: "validation", message: "Check the submitted values", fields: map[string]string{field: message}}
 }
 
-func errorJSON(c fiber.Ctx, status int, code, message string, fields map[string]string) error {
-	return c.Status(status).JSON(Error{Error: Problem{Code: code, Message: message, Fields: fields}})
+// RenderError also handles failures before dispatch, including Laravel's JSON parser.
+func RenderError(r *web.Request, err error) *web.Response {
+	if !strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/auth/youtube/callback" {
+		return nil
+	}
+	var problem *apiError
+	if !errors.As(err, &problem) {
+		switch {
+		case errors.Is(err, auth.ErrUnauthenticated):
+			problem = &apiError{401, "unauthenticated", "Please sign in to continue", nil}
+		case database.IsErrNotFound(err):
+			problem = &apiError{404, "not_found", "This item is unavailable", nil}
+		case web.StatusOf(err) == 400:
+			problem = &apiError{400, "invalid_json", "The JSON request is invalid", nil}
+		case web.StatusOf(err) == 408:
+			problem = &apiError{408, "request_timeout", "The request timed out. Please try again.", nil}
+		case web.StatusOf(err) == 413:
+			problem = &apiError{413, "body_too_large", "The request is too large", nil}
+		case web.StatusOf(err) == 429:
+			problem = &apiError{429, "rate_limited", "Please wait before trying again", nil}
+		case web.StatusOf(err) == 503:
+			problem = &apiError{503, "service_unavailable", "The service is temporarily unavailable. Please try again.", nil}
+		case web.StatusOf(err) == 404 || web.StatusOf(err) == 405:
+			problem = &apiError{404, "not_found", "This API endpoint does not exist", nil}
+		default:
+			problem = &apiError{500, "internal_error", "The request could not be completed. Please try again.", nil}
+		}
+	}
+	res := web.JSON(Error{Error: Problem{Code: problem.code, Message: problem.message, Fields: problem.fields}}).WithStatus(problem.status).WithHeader("Cache-Control", "private, no-store")
+	if problem.status == 429 {
+		res.WithHeader("Retry-After", "60")
+	}
+	return res
 }
 
-func (a *API) handle(fn fiber.Handler, protected bool) fiber.Handler {
-	return func(c fiber.Ctx) error {
-		if protected && viewer(c) == "" {
-			return errorJSON(c, 401, "unauthenticated", "Please sign in to continue", nil)
-		}
-		err := fn(c)
-		if err == nil {
-			return nil
-		}
-		var problem *apiError
-		if errors.As(err, &problem) {
-			return errorJSON(c, problem.status, problem.code, problem.message, problem.fields)
-		}
-		if database.IsErrNotFound(err) {
-			return errorJSON(c, 404, "not_found", "This item is unavailable", nil)
-		}
-		log.Error().Err(err).Str("path", c.Path()).Msg("frontend API request failed")
-		return errorJSON(c, 500, "internal_error", "The request could not be completed. Please try again.", nil)
-	}
-}
-
-// Register mounts the SPA's JSON API and document-level OAuth callbacks.
-// Register it before the SPA fallback so API failures always return JSON.
-func Register(app *fiber.App, db database.Client, sc *sessions.SessionClient, wa *webauthn.WebAuthn) {
-	a := &API{db: db, sessions: sc, wa: wa}
-	app.Get("/auth/youtube/callback", a.identify, a.handle(a.youtubeCallback, true))
-	app.Get("/api/settings/youtube-sync/connect/callback", a.identify, a.handle(a.youtubeCallback, true))
-	g := app.Group("/api/v1", a.identify)
-	g.Use(limiter.New(limiter.Config{Max: 300, Expiration: time.Minute, KeyGenerator: func(c fiber.Ctx) string {
-		if id := viewer(c); id != "" {
-			return "user:" + id
-		}
-		return "ip:" + c.IP()
-	}, LimitReached: func(c fiber.Ctx) error {
-		c.Set("Retry-After", "60")
-		return errorJSON(c, 429, "rate_limited", "Please wait before trying again", nil)
-	}}))
-	g.Get("/session", a.handle(a.session, false))
-	g.Get("/legal/:document", a.handle(a.legal, false))
-	g.Post("/logout", a.handle(a.logout, false))
-	g.Post("/auth/login/begin", a.handle(a.loginBegin, false))
-	g.Post("/auth/login/finish", a.handle(a.loginFinish, false))
-	g.Post("/auth/register/begin", a.handle(a.registerBegin, false))
-	g.Post("/auth/register/finish", a.handle(a.registerFinish, false))
-	g.Post("/passkeys/add/begin", a.handle(a.passkeyBegin, true))
-	g.Post("/passkeys/add/finish", a.handle(a.passkeyFinish, true))
-	g.Get("/feed", a.handle(a.feed, true))
-	g.Get("/history", a.handle(a.history, true))
-	g.Get("/watch-later", a.handle(a.watchLater, true))
-	g.Put("/watch-later/:id", a.handle(a.setWatchLater, true))
-	g.Get("/media/:id", a.handle(a.media, false))
-	g.Get("/tv/status", a.handle(a.tvPlayerStatus, true))
-	g.Post("/media/:id/tv", a.handle(a.sendToTV, true))
-	g.Get("/media/:id/segments", a.handle(a.podcastSegments, true))
-	g.Post("/media/:id/segments", a.handle(a.startPodcastSegments, true))
-	g.Patch("/media/:id/state", a.handle(a.patchMedia, true))
-	g.Get("/subscriptions", a.handle(a.subscriptions, true))
-	g.Post("/subscriptions", a.handle(a.subscribe, true))
-	g.Delete("/subscriptions/:id", a.handle(a.unsubscribe, true))
-	g.Patch("/subscriptions/:id", a.handle(a.subscriptionFilter, true))
-	g.Get("/search", a.handle(a.search, true))
-	g.Post("/podcasts/open", a.handle(a.openPodcast, true))
-	g.Get("/channels/:id", a.handle(a.channel, false))
-	g.Post("/channels/:id/refresh", a.handle(a.refreshChannel, true))
-	g.Get("/playlists", a.handle(a.playlists, true))
-	g.Post("/playlists", a.handle(a.createPlaylist, true))
-	g.Post("/playlists/import", a.handle(a.importPlaylist, true))
-	g.Get("/playlists/:id", a.handle(a.playlist, true))
-	g.Patch("/playlists/:id", a.handle(a.updatePlaylist, true))
-	g.Delete("/playlists/:id", a.handle(a.deletePlaylist, true))
-	g.Post("/playlists/:id/sync", a.handle(a.syncPlaylist, true))
-	g.Post("/playlists/:id/items", a.handle(a.addPlaylistItem, true))
-	g.Put("/playlists/:id/items/:mediaId", a.handle(a.setPlaylistItem, true))
-	g.Post("/playlists/:id/items/:mediaId/move", a.handle(a.movePlaylistItem, true))
-	g.Get("/settings", a.handle(a.settings, true))
-	g.Patch("/settings", a.handle(a.patchSettings, true))
-	g.Post("/settings/youtube/connect", a.handle(a.connectYouTube, true))
-	g.Post("/settings/youtube/disconnect", a.handle(a.disconnectYouTube, true))
-	g.Put("/settings/youtube", a.handle(a.enableYouTube, true))
-	g.Post("/settings/tv/connect", a.handle(a.connectTV, true))
-	g.Delete("/settings/tv", a.handle(a.disconnectTV, true))
-	g.Put("/settings/tv", a.handle(a.enableTV, true))
-	g.Delete("/passkeys/:id", a.handle(a.deletePasskey, true))
-	g.Use(func(c fiber.Ctx) error {
-		return errorJSON(c, 404, "not_found", "This API endpoint does not exist", nil)
-	})
-}
-
-func viewer(c fiber.Ctx) string { id, _ := c.Locals("webapi_user").(string); return id }
-func (a *API) identify(c fiber.Ctx) error {
-	c.Set("Cache-Control", "private, no-store")
-	c.Set("X-Content-Type-Options", "nosniff")
-	if c.Method() != "GET" && c.Method() != "HEAD" && c.Method() != "OPTIONS" {
-		if c.Get("Sec-Fetch-Site") == "cross-site" {
-			return errorJSON(c, 403, "origin_forbidden", "Use this application's origin", nil)
-		}
-		if origin := c.Get("Origin"); origin != "" {
-			u, err := url.Parse(origin)
-			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host != c.Get("Host") {
-				return errorJSON(c, 403, "origin_forbidden", "Use this application's origin", nil)
-			}
-		}
-	}
-	s, ok := c.Locals("session").(sessions.Session)
-	if !ok && a.sessions != nil && c.Cookies("session_id") != "" {
-		s, _ = a.sessions.GetReadOnly(c.Context(), c.Cookies("session_id"))
-	}
-	if s.Valid() {
-		c.Locals("webapi_session", s)
-	}
-	if id, valid := s.UserID(); valid && id != "" {
-		c.Locals("webapi_user", id)
-		c.Locals("webapi_session", s)
-	}
-	return c.Next()
-}
-
-func body(c fiber.Ctx, out any) error {
-	if len(c.Body()) > 32768 {
-		return fail(413, "body_too_large", "The request is too large")
-	}
-	typeName, _, err := mime.ParseMediaType(c.Get("Content-Type"))
-	if err != nil || typeName != "application/json" {
+func body(r *web.Request, out any) error {
+	kind, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || kind != "application/json" {
 		return fail(415, "json_required", "Send an application/json request")
 	}
-	d := json.NewDecoder(bytes.NewReader(c.Body()))
+	// Laravel validates the complete document. The v1 contract also rejects unknown fields.
+	d := json.NewDecoder(r.Body)
 	d.DisallowUnknownFields()
-	if err = d.Decode(out); err != nil {
+	if err := d.Decode(out); err != nil {
 		return fail(400, "invalid_json", "The JSON request is invalid")
-	}
-	if err = d.Decode(new(any)); err != io.EOF {
-		return fail(400, "invalid_json", "Send exactly one JSON object")
 	}
 	return nil
 }
 
-func pagination(c fiber.Ctx) (int, int, error) {
-	limit, err := strconv.Atoi(c.Query("limit", "24"))
+func pagination(r *web.Request) (int, int, error) {
+	q := r.URL.Query()
+	limit, offset := 24, 0
+	var err error
+	if q.Get("limit") != "" {
+		limit, err = strconv.Atoi(q.Get("limit"))
+	}
 	if err != nil || limit < 1 || limit > 100 {
 		return 0, 0, invalid("limit", "Use a number from 1 to 100")
 	}
-	offset, err := strconv.Atoi(c.Query("offset", "0"))
+	if q.Get("offset") != "" {
+		offset, err = strconv.Atoi(q.Get("offset"))
+	}
 	if err != nil || offset < 0 || offset > 1000000 {
 		return 0, 0, invalid("offset", "Use a nonnegative page offset")
 	}

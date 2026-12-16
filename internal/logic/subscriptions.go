@@ -2,91 +2,70 @@ package logic
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/types"
-	"github.com/pkg/errors"
 )
 
-func SubscriptionExists(ctx context.Context, db database.SubscriptionsClient, userId, channelId string) (bool, error) {
-	_, err := db.FindSubscription(ctx, userId, channelId)
+func (l *Library) GetUserSubscribedChannels(ctx context.Context, userID string) ([]types.ChannelProps, error) {
+	subscriptions, err := l.DB.UserSubscriptions(ctx, userID,
+		database.Subscription{}.WithChannel(), database.Subscription{}.WithChannelPodcastShow())
 	if err != nil {
-		if database.IsErrNotFound(err) {
-			return false, nil
+		return nil, fmt.Errorf("get subscriptions: %w", err)
+	}
+	var channels []types.ChannelProps
+	for _, sub := range subscriptions {
+		if sub.R != nil && sub.R.Channel != nil {
+			channels = append(channels, types.SubscriptionChannelModelToProps(sub))
 		}
-		return false, errors.Wrap(err, "failed to create subscription")
+	}
+	return channels, nil
+}
+
+func (l *Library) SubscriptionExists(ctx context.Context, userID, channelID string) (bool, error) {
+	_, err := l.DB.FindSubscription(ctx, userID, channelID)
+	if database.IsErrNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("find subscription: %w", err)
 	}
 	return true, nil
 }
 
-func NewSubscription(ctx context.Context, db database.Client, userId, channelId string) (*types.ChannelProps, error) {
-	show, err := db.GetPodcastShow(ctx, channelId)
-	if err != nil && !database.IsErrNotFound(err) {
-		return nil, errors.Wrap(err, "failed to check podcast show")
-	}
-	if show != nil {
-		channel, err := db.GetChannel(ctx, channelId)
-		if err != nil {
-			return nil, errors.Wrap(err, "failed to get podcast channel")
-		}
-		if _, err := db.NewSubscription(ctx, userId, channel.ID); err != nil {
-			return nil, errors.Wrap(err, "failed to create podcast subscription")
-		}
-		props := types.ChannelModelToProps(channel)
-		props.IsPodcast = true
-		return &props, nil
-	}
-
-	channel, _, err := CacheChannel(ctx, db, channelId)
+func (l *Library) NewSubscription(ctx context.Context, userID, channelID string) (*types.ChannelProps, error) {
+	channel, _, err := l.getChannel(ctx, channelID)
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to cache channel")
+		return nil, err
 	}
-
-	go func() {
-		if time.Since(channel.FeedUpdatedAt) < time.Hour {
-			return
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second*15)
-		defer cancel()
-		CacheChannelVideos(ctx, db, 3, channelId)
-	}()
-
-	sub, err := db.NewSubscription(ctx, userId, channel.ID)
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to create subscription")
+	if _, err := l.DB.NewSubscription(ctx, userID, channel.ID); err != nil {
+		return nil, fmt.Errorf("create subscription: %w", err)
 	}
-
-	var props types.ChannelProps
-	props.ID = sub.ChannelID
-	props.Title = channel.Title
-	props.Thumbnail = channel.Thumbnail
-	props.Description = channel.Description
-	props.Favorite = false
-	props.FeedUpdatedAt = channel.FeedUpdatedAt
-
+	props := types.ChannelModelToProps(channel)
+	if !props.IsPodcast && time.Since(channel.FeedUpdatedAt) >= time.Hour {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_, _ = l.CacheChannelVideos(ctx, 3, channelID)
+		}()
+	}
 	return &props, nil
 }
 
-func DeleteSubscription(ctx context.Context, db database.SubscriptionsClient, userId, channelId string) error {
-	err := db.DeleteSubscription(ctx, userId, channelId)
-	if err != nil {
-		return err
-	}
-	return nil
+func (l *Library) DeleteSubscription(ctx context.Context, userID, channelID string) error {
+	return l.DB.DeleteSubscription(ctx, userID, channelID)
 }
 
-func UpdateSubscriptionFilter(ctx context.Context, db database.SubscriptionsClient, userID, channelID string, filter types.VideoFilter) error {
-	sub, err := db.FindSubscription(ctx, userID, channelID)
+func (l *Library) UpdateSubscriptionFilter(ctx context.Context, userID, channelID string, filter types.VideoFilter) error {
+	sub, err := l.DB.FindSubscription(ctx, userID, channelID)
 	if err != nil {
-		return errors.Wrap(err, "failed to find subscription")
+		return fmt.Errorf("find subscription: %w", err)
 	}
-
 	sub.VideoFilter = string(filter)
-	err = db.UpdateSubscription(ctx, sub)
-	if err != nil {
-		return errors.Wrap(err, "failed to update subscription")
+	if err := l.DB.UpdateSubscription(ctx, sub); err != nil {
+		return fmt.Errorf("update subscription: %w", err)
 	}
-
 	return nil
 }

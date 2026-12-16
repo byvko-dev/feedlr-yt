@@ -131,16 +131,8 @@ func (m *mockTVSyncStore) GetUserViews(_ context.Context, _ string, _ ...string)
 	return nil, nil
 }
 
-func (m *mockTVSyncStore) GetRecentUserViews(_ context.Context, _ string, _ int) ([]*models.View, error) {
-	return nil, nil
-}
-
-func (m *mockTVSyncStore) GetRecentUserViewsForVideoType(_ context.Context, _ string, _ string, _ bool, _ int) ([]*models.View, error) {
-	return nil, nil
-}
-
-func (m *mockTVSyncStore) UpsertView(_ context.Context, _ *models.View) error {
-	return nil
+func (m *mockTVSyncStore) PatchViewState(_ context.Context, _, _ string, patch database.ViewStatePatch) (database.ViewState, error) {
+	return database.ViewState{Progress: *patch.Progress}, nil
 }
 
 func (m *mockTVSyncStore) GetUserSettings(_ context.Context, _ string) (*models.Setting, error) {
@@ -232,7 +224,7 @@ func TestConnectAndRunOnce_RefreshReconnectAndNoEventPause(t *testing.T) {
 	service := &YouTubeTVSyncService{
 		db:                   store,
 		crypto:               crypto,
-		lounge:               lounge.NewClientWithBaseURL(server.Client(), server.URL+"/api/lounge"),
+		lounge:               lounge.NewClientWithBaseURL(server.Client(), server.URL+"/api/lounge", nil),
 		noEventTimeout:       120 * time.Millisecond,
 		watchdogPollInterval: 20 * time.Millisecond,
 		reconnectMin:         50 * time.Millisecond,
@@ -320,7 +312,7 @@ func TestConnectAndRunOnce_RefreshEndpointMalformed(t *testing.T) {
 	service := &YouTubeTVSyncService{
 		db:      store,
 		crypto:  crypto,
-		lounge:  lounge.NewClientWithBaseURL(server.Client(), server.URL+"/api/lounge"),
+		lounge:  lounge.NewClientWithBaseURL(server.Client(), server.URL+"/api/lounge", nil),
 		metrics: &tvSyncMetrics{},
 		workers: map[string]*tvSyncWorker{},
 	}
@@ -358,7 +350,12 @@ func TestConnectionTickPreservesWorkersBeyondFirstHundred(t *testing.T) {
 	for i := range 105 {
 		id := fmt.Sprintf("user-%03d", i)
 		store.accounts = append(store.accounts, &database.YouTubeTVSyncAccount{UserID: id, SyncEnabled: true})
-		service.workers[id] = &tvSyncWorker{cancel: func() { stopped++ }}
+		worker := &tvSyncWorker{}
+		worker.cancel = func() {
+			stopped++
+			service.unregisterWorker(id, worker)
+		}
+		service.workers[id] = worker
 	}
 	if err := service.RunConnectionTick(context.Background()); err != nil {
 		t.Fatal(err)

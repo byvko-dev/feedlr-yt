@@ -18,9 +18,7 @@ import (
 	"time"
 
 	"github.com/cufee/feedlr-yt/internal/database"
-	"github.com/cufee/feedlr-yt/internal/metrics"
 	"golang.org/x/sync/errgroup"
-	"golang.org/x/sync/singleflight"
 )
 
 const podcastValidationTTL = time.Minute
@@ -110,14 +108,13 @@ func hashPodcastFileSamples(path string, length int64) (string, error) {
 
 // At most 160 KiB of audio is read. Use the resolved rendition URL and If-Match
 // so a single check never combines ranges from different strong-ETag objects.
-func probePodcastAudio(ctx context.Context, raw string) (podcastSourceIdentity, error) {
-	client := &http.Client{}
+func (p *Podcasts) probePodcastAudio(ctx context.Context, raw string) (podcastSourceIdentity, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, raw, nil)
 	if err != nil {
 		return podcastSourceIdentity{}, err
 	}
 	req.Header.Set("Accept-Encoding", "identity")
-	resp, err := client.Do(req)
+	resp, err := p.media.Do(req)
 	if err != nil {
 		return podcastSourceIdentity{}, err
 	}
@@ -130,7 +127,7 @@ func probePodcastAudio(ctx context.Context, raw string) (podcastSourceIdentity, 
 		}
 		req.Header.Set("Range", "bytes=0-0")
 		req.Header.Set("Accept-Encoding", "identity")
-		resp, err = client.Do(req)
+		resp, err = p.media.Do(req)
 		if err != nil {
 			return podcastSourceIdentity{}, err
 		}
@@ -171,7 +168,7 @@ func probePodcastAudio(ctx context.Context, raw string) (podcastSourceIdentity, 
 			if identity.ETag != "" && !strings.HasPrefix(identity.ETag, "W/") {
 				req.Header.Set("If-Match", identity.ETag)
 			}
-			r, err := client.Do(req)
+			r, err := p.media.Do(req)
 			if err != nil {
 				return err
 			}
@@ -214,21 +211,30 @@ func probePodcastAudio(ctx context.Context, raw string) (podcastSourceIdentity, 
 	return identity, nil
 }
 
-var podcastValidations singleflight.Group
-
 // Playback POST calls this; GET and page rendering only read its cached row.
-func revalidatePodcastInput(ctx context.Context, db database.Client, input podcastInput, force bool) (podcastInput, error) {
+func (l *Library) revalidatePodcastInput(ctx context.Context, input podcastInput, force bool) (podcastInput, error) {
 	if !force && !input.validation.ValidatedAt.IsZero() && time.Since(input.validation.ValidatedAt) < podcastValidationTTL {
 		return input, nil
 	}
-	key := fmt.Sprintf("%p:%s:%s", db, input.video.ID, input.metadataKey)
-	result := podcastValidations.DoChan(key, func() (any, error) {
+	key := input.video.ID + ":" + input.metadataKey
+	p := l.Podcasts
+	result := p.validations.DoChan(key, func() (any, error) {
+		// The check outlives any single listener, but not the service.
+		p.mu.Lock()
+		if err := p.lifetime.Err(); err != nil {
+			p.mu.Unlock()
+			return nil, err
+		}
+		p.tasks.Add(1)
+		p.mu.Unlock()
+		defer p.tasks.Done()
+
 		started := time.Now()
 		outcome := "failed"
-		defer func() { metrics.ObservePodcastProcessingStage("validation", outcome, time.Since(started).Seconds()) }()
-		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), podcastValidationTimeout)
+		defer func() { p.recorder.ObservePodcastProcessingStage("validation", outcome, time.Since(started).Seconds()) }()
+		cctx, cancel := context.WithTimeout(p.lifetime, podcastValidationTimeout)
 		defer cancel()
-		cached, err := loadPodcastInput(cctx, db, input.video.ID)
+		cached, err := loadPodcastInput(cctx, l.DB, input.video.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -240,14 +246,14 @@ func revalidatePodcastInput(ctx context.Context, db database.Client, input podca
 		group, gctx := errgroup.WithContext(cctx)
 		group.Go(func() error {
 			var err error
-			sources.Audio, err = probePodcastAudio(gctx, input.video.MediaURL.String)
+			sources.Audio, err = l.Podcasts.probePodcastAudio(gctx, input.video.MediaURL.String)
 			return err
 		})
 		if input.publisher.URL != "" && isTimedTranscript(input.publisher.MIMEType) {
 			group.Go(func() error {
 				// Timed text is usually small. Hash its complete bytes so an
 				// unchanged URL/ETag cannot conceal changed transcript content.
-				data, failure := fetchTranscript(gctx, input.publisher.URL, input.publisher.MIMEType)
+				data, failure := l.Podcasts.fetchTranscript(gctx, input.publisher.URL, input.publisher.MIMEType)
 				sources.Publisher = podcastSourceIdentity{URL: stablePodcastSourceURL(input.publisher.URL), Unavailable: failure != ""}
 				if failure == "" {
 					sources.Publisher.ContentHash = podcastSHA256(data)
@@ -260,11 +266,11 @@ func revalidatePodcastInput(ctx context.Context, db database.Client, input podca
 		}
 		encoded, _ := json.Marshal(sources)
 		validation := database.PodcastSourceValidation{VideoID: input.video.ID, MetadataKey: input.metadataKey, Fingerprint: podcastSHA256(encoded), InputJSON: encoded, ValidatedAt: time.Now().UTC()}
-		if err := db.SavePodcastSourceValidation(cctx, validation); err != nil {
+		if err := l.DB.SavePodcastSourceValidation(cctx, validation); err != nil {
 			return nil, err
 		}
 		outcome = "ready"
-		return loadPodcastInput(cctx, db, input.video.ID)
+		return loadPodcastInput(cctx, l.DB, input.video.ID)
 	})
 	select {
 	case <-ctx.Done():

@@ -14,32 +14,60 @@ import (
 	"time"
 
 	"github.com/aarondl/null/v9"
-	"github.com/cufee/feedlr-yt/internal/api/sponsorblock"
-	"github.com/cufee/feedlr-yt/internal/api/youtube"
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/database/dbtest"
 	"github.com/cufee/feedlr-yt/internal/database/models"
+	"github.com/cufee/feedlr-yt/internal/logic"
 	"github.com/cufee/feedlr-yt/internal/sessions"
 	"github.com/go-webauthn/webauthn/webauthn"
-	"github.com/gofiber/fiber/v3"
+	laravel "go.laravel.com"
+	"go.laravel.com/auth"
+	"go.laravel.com/config"
+	"go.laravel.com/routing"
+	"go.laravel.com/web"
 )
 
 type fixture struct {
-	app          *fiber.App
+	app          http.Handler
+	dbURL        string
 	db           database.Client
 	session      string
 	otherSession string
 	schemas      map[string]any
 }
 
+func apiApp(t *testing.T, api *API) http.Handler {
+	t.Helper()
+	app, err := laravel.New(laravel.Options{
+		Env: config.NewEnv(map[string]string{"APP_ENV": "testing", "LOG_LEVEL": "error"}),
+		Routes: laravel.Routes{Bare: func(route *routing.Router, _ *config.Config) {
+			api.Register(route.Middleware(auth.Via(api.Identify).Optional()))
+		}},
+		Errors: web.Errors{Render: RenderError},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+	return app
+}
+
+func testApp(t *testing.T, db database.Client, sc *sessions.SessionClient, wa *webauthn.WebAuthn) http.Handler {
+	t.Helper()
+	return apiApp(t, New(&logic.Library{DB: db, Podcasts: logic.NewPodcasts(nil, nil, nil)}, sc, wa, nil, nil, nil))
+}
+
+func serve(app http.Handler, req *http.Request) (*http.Response, error) {
+	w := httptest.NewRecorder()
+	app.ServeHTTP(w, req)
+	return w.Result(), nil
+}
+
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
-	previousSponsor, previousYouTube := sponsorblock.C, youtube.DefaultClient
-	sponsorblock.C = nil
-	youtube.DefaultClient = nil
-	t.Cleanup(func() { sponsorblock.C = previousSponsor; youtube.DefaultClient = previousYouTube })
 	ctx := context.Background()
-	db, err := database.NewPostgresClient(dbtest.URL(t))
+	dbURL := dbtest.URL(t)
+	db, err := database.NewPostgresClient(dbURL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +92,7 @@ func newFixture(t *testing.T) *fixture {
 	if _, err = db.NewSubscription(ctx, "viewer", "show"); err != nil {
 		t.Fatal(err)
 	}
-	sc, err := sessions.New(db)
+	sc, err := sessions.New(db, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,12 +107,12 @@ func newFixture(t *testing.T) *fixture {
 		}
 		return s.ID()
 	}
-	f := &fixture{app: fiber.New(), db: db, session: makeSession("viewer"), otherSession: makeSession("other")}
+	f := &fixture{dbURL: dbURL, db: db, session: makeSession("viewer"), otherSession: makeSession("other")}
 	wa, err := webauthn.New(&webauthn.Config{RPDisplayName: "Feedlr", RPID: "example.com", RPOrigins: []string{"http://example.com"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	Register(f.app, db, sc, wa)
+	f.app = testApp(t, db, sc, wa)
 	doc, err := os.ReadFile("../../../api/frontend.openapi.json")
 	if err != nil {
 		t.Fatal(err)
@@ -113,7 +141,7 @@ func (f *fixture) request(t *testing.T, method, path, body, session, origin stri
 	if origin != "" {
 		req.Header.Set("Origin", origin)
 	}
-	res, err := f.app.Test(req)
+	res, err := serve(f.app, req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,6 +304,33 @@ func TestAPIReadsUseThePublishedWireContract(t *testing.T) {
 		t.Fatal(res.StatusCode)
 	}
 	f.check(t, v, "Session")
+}
+
+func TestAPICachedChannelWithoutYouTubeClient(t *testing.T) {
+	f := newFixture(t)
+	channel := &models.Channel{ID: "UCabcdefghijklmnopqrstuv", Title: "Cached channel"}
+	if err := f.db.UpsertChannel(t.Context(), channel); err != nil {
+		t.Fatal(err)
+	}
+	video := &models.Video{ID: "abcdefghijk", ChannelID: channel.ID, Title: "Cached video", Type: "video", PublishedAt: time.Now()}
+	if err := f.db.UpsertVideos(t.Context(), video); err != nil {
+		t.Fatal(err)
+	}
+	res, value := f.request(t, "GET", "/channels/"+channel.ID, "", "", "")
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("cached channel: %d %#v", res.StatusCode, value)
+	}
+	f.check(t, value, "ChannelDetail")
+	detail := value.(map[string]any)
+	got := detail["channel"].(map[string]any)
+	items := detail["items"].([]any)
+	if got["title"] != channel.Title || got["source"] != "youtube" || len(items) != 1 || items[0].(map[string]any)["id"] != video.ID {
+		t.Fatalf("unexpected cached channel: %#v", detail)
+	}
+	res, value = f.request(t, "GET", "/channels/missing", "", "", "")
+	if res.StatusCode != http.StatusNotFound {
+		t.Fatalf("uncached channel: %d %#v", res.StatusCode, value)
+	}
 }
 
 func TestAPIExplicitIntentVisibilityCompletionAndSettings(t *testing.T) {

@@ -25,7 +25,7 @@ func newTVControlHarness(t *testing.T, commandStatus int) (*YouTubeTVSyncService
 	}))
 	t.Cleanup(server.Close)
 	store := &mockTVSyncStore{account: &database.YouTubeTVSyncAccount{UserID: "user", ScreenID: "screen", ScreenName: "Living Room", SyncEnabled: true, ConnectionState: tvSyncStateConnected}}
-	service := &YouTubeTVSyncService{db: store, lounge: lounge.NewClientWithBaseURL(server.Client(), server.URL)}
+	service := &YouTubeTVSyncService{db: store, lounge: lounge.NewClientWithBaseURL(server.Client(), server.URL, nil)}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	connection := &tvSyncConnection{ctx: ctx, cancel: cancel, session: &lounge.Session{ScreenID: "screen", SID: "sid", GSessionID: "gsid"}, runtime: newTVSyncRuntime(false, nil)}
@@ -192,7 +192,7 @@ func TestTVPresenceFromInitialBindAndDisconnect(t *testing.T) {
 		fmt.Fprintf(w, "%d\n%s\n", len(chunk)+1, chunk)
 	}))
 	defer server.Close()
-	s := &YouTubeTVSyncService{db: store, crypto: crypto, lounge: lounge.NewClientWithBaseURL(server.Client(), server.URL), noEventTimeout: time.Minute}
+	s := &YouTubeTVSyncService{db: store, crypto: crypto, lounge: lounge.NewClientWithBaseURL(server.Client(), server.URL, nil), noEventTimeout: time.Minute}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	done := make(chan error, 1)

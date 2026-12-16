@@ -4,19 +4,14 @@ import (
 	"context"
 	"fmt"
 	"testing"
-
-	"github.com/aarondl/sqlboiler/v4/boil"
-	"github.com/cufee/feedlr-yt/internal/database/models"
 )
 
 func TestTVSyncAccountListingCanReadCompleteWorkerSet(t *testing.T) {
 	c := newTestClient(t)
-	db := c.db
 	ctx := context.Background()
 	for i := range 105 {
 		id := fmt.Sprintf("user-%03d", i)
-		user := &models.User{ID: id, Username: id}
-		if err := user.Insert(ctx, db, boil.Infer()); err != nil {
+		if _, err := c.CreateUser(ctx, id, id); err != nil {
 			t.Fatal(err)
 		}
 		if err := c.UpsertYouTubeTVSyncCredentials(ctx, id, id, "TV", []byte("encrypted"), "hash"); err != nil {

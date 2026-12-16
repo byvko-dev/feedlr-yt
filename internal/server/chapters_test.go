@@ -13,16 +13,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aarondl/null/v9"
 	"github.com/cufee/feedlr-yt/internal/api/youtube"
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/database/models"
-	"github.com/cufee/feedlr-yt/internal/sessions"
-	"github.com/gofiber/fiber/v3"
 )
 
 func TestChapterCacheCoalescesAndExpires(t *testing.T) {
-	cache := newChapterCache()
+	cache := newChapterCache(t.Context(), nil)
 	now := time.Now()
 	cache.now = func() time.Time { return now }
 	var calls atomic.Int64
@@ -51,7 +48,7 @@ func TestChapterCacheCoalescesAndExpires(t *testing.T) {
 }
 
 func TestChapterCacheFailureHasShortTTLAndBoundedSize(t *testing.T) {
-	cache := newChapterCache()
+	cache := newChapterCache(t.Context(), nil)
 	now := time.Now()
 	cache.now = func() time.Time { return now }
 	var calls atomic.Int64
@@ -80,7 +77,7 @@ func TestChapterCacheFailureHasShortTTLAndBoundedSize(t *testing.T) {
 }
 
 func TestChapterCacheCancellationAndRequestLimit(t *testing.T) {
-	cache := newChapterCache()
+	cache := newChapterCache(t.Context(), nil)
 	started := make(chan struct{}, 10)
 	release := make(chan struct{})
 	cache.load = func(ctx context.Context, id string, duration float64, description string) (youtube.VideoTimeline, error) {
@@ -136,17 +133,12 @@ func TestChapterRouteValidatesVideoAndReturnsEmptyArray(t *testing.T) {
 		{"abcdefghijk", nil, errors.New("database unavailable"), 503},
 		{"abcdefghijk", &models.Video{Type: "video", Duration: 60}, nil, 200},
 	} {
-		cache := newChapterCache()
+		cache := newChapterCache(t.Context(), nil)
 		cache.load = func(context.Context, string, float64, string) (youtube.VideoTimeline, error) {
 			return youtube.VideoTimeline{}, nil
 		}
-		routes := chapterRoutes{db: &chapterTestDB{video: tc.video, err: tc.err}, cache: cache}
-		app := fiber.New()
-		app.Get("/api/videos/:id/chapters", routes.chapters)
-		res, err := app.Test(httptest.NewRequest("GET", "/api/videos/"+tc.id+"/chapters", nil))
-		if err != nil {
-			t.Fatal(err)
-		}
+		app := mediaTestApp(t, &Media{db: &chapterTestDB{video: tc.video, err: tc.err}, cache: cache}, "owner")
+		res := mediaRequest(app, httptest.NewRequest("GET", "/api/videos/"+tc.id+"/chapters", nil))
 		if res.StatusCode != tc.code {
 			t.Errorf("%s: got %d, want %d", tc.id, res.StatusCode, tc.code)
 		}
@@ -163,17 +155,10 @@ func TestChapterRouteValidatesVideoAndReturnsEmptyArray(t *testing.T) {
 }
 
 func TestChapterRouteRequiresAuthenticationIncludingThumbnails(t *testing.T) {
-	app := fiber.New()
-	registerPlaybackRoutes(app, &fakePlayback{}, &fakePlaybackDB{}, nil)
+	app := mediaTestApp(t, &Media{service: &fakePlayback{}, db: &fakePlaybackDB{}}, "")
 	for _, method := range []string{"GET", "HEAD"} {
 		for _, path := range []string{"/api/videos/abcdefghijk/chapters", "/api/videos/abcdefghijk/chapters/0/thumbnail", "/api/videos/abcdefghijk/storyboards/0/thumbnail"} {
-			if method == "HEAD" && path == "/api/videos/abcdefghijk/chapters" {
-				continue
-			}
-			res, err := app.Test(httptest.NewRequest(method, path, nil))
-			if err != nil {
-				t.Fatal(err)
-			}
+			res := mediaRequest(app, httptest.NewRequest(method, path, nil))
 			res.Body.Close()
 			if res.StatusCode != 401 {
 				t.Fatalf("%s %s bypassed authentication: %d", method, path, res.StatusCode)
@@ -183,10 +168,7 @@ func TestChapterRouteRequiresAuthenticationIncludingThumbnails(t *testing.T) {
 }
 
 func TestChapterCacheMissingClientUsesStoredDescription(t *testing.T) {
-	previous := youtube.DefaultClient
-	youtube.DefaultClient = nil
-	defer func() { youtube.DefaultClient = previous }()
-	chapters := newChapterCache().get(context.Background(), "abcdefghijk", 60, "0:00 Intro\n0:20 Middle\n0:40 End")
+	chapters := newChapterCache(t.Context(), nil).get(context.Background(), "abcdefghijk", 60, "0:00 Intro\n0:20 Middle\n0:40 End")
 	if len(chapters.Chapters) != 3 || chapters.Chapters[2].End != 60 {
 		t.Fatalf("fallback missing: %+v", chapters)
 	}
@@ -195,7 +177,7 @@ func TestChapterCacheMissingClientUsesStoredDescription(t *testing.T) {
 func TestChapterCachePreservesStoryboardsWithoutChapters(t *testing.T) {
 	for _, description := range []string{"", "0:00 Intro\n0:20 Middle\n0:40 End"} {
 		t.Run(description, func(t *testing.T) {
-			cache := newChapterCache()
+			cache := newChapterCache(t.Context(), nil)
 			now := time.Now()
 			cache.now = func() time.Time { return now }
 			storyboard := &youtube.Storyboard{Duration: 60, Interval: 10, Count: 6, Width: 160, Height: 90, Columns: 3, Rows: 2, Sheets: []string{"https://i.ytimg.com/sb/abcdefghijk/storyboard3_L0/M0.jpg"}}
@@ -228,20 +210,15 @@ func TestChapterCachePreservesStoryboardsWithoutChapters(t *testing.T) {
 }
 
 func TestChapterRouteReturnsCachedStoryboardWithoutChapters(t *testing.T) {
-	cache := newChapterCache()
+	cache := newChapterCache(t.Context(), nil)
 	var calls int
 	cache.load = func(context.Context, string, float64, string) (youtube.VideoTimeline, error) {
 		calls++
 		return youtube.VideoTimeline{Storyboard: &youtube.Storyboard{Duration: 60, Interval: 10, Count: 6, Width: 160, Height: 90, Columns: 3, Rows: 2, Sheets: []string{"https://i.ytimg.com/sb/abcdefghijk/storyboard3_L0/M0.jpg"}}}, nil
 	}
-	routes := chapterRoutes{db: &chapterTestDB{video: &models.Video{Type: "video", Duration: 60}}, cache: cache}
-	app := fiber.New()
-	app.Get("/api/videos/:id/chapters", routes.chapters)
+	app := mediaTestApp(t, &Media{db: &chapterTestDB{video: &models.Video{Type: "video", Duration: 60}}, cache: cache}, "owner")
 	for range 2 {
-		res, err := app.Test(httptest.NewRequest(http.MethodGet, "/api/videos/abcdefghijk/chapters", nil))
-		if err != nil {
-			t.Fatal(err)
-		}
+		res := mediaRequest(app, httptest.NewRequest(http.MethodGet, "/api/videos/abcdefghijk/chapters", nil))
 		var timeline youtube.VideoTimeline
 		decodeErr := json.NewDecoder(res.Body).Decode(&timeline)
 		res.Body.Close()
@@ -264,34 +241,15 @@ func (client *chapterTestThumbnailClient) GetChapterThumbnail(_ context.Context,
 	return []byte("image bytes"), "image/jpeg", client.err
 }
 
-type chapterTestSessions struct {
-	database.SessionsClient
-}
-
-func (chapterTestSessions) GetSessionReadOnly(context.Context, string) (*models.Session, error) {
-	return &models.Session{ID: "session", UserID: null.StringFrom("owner"), ExpiresAt: time.Now().Add(time.Hour)}, nil
-}
-
 func TestStoryboardThumbnailAuthenticatedGetAndHead(t *testing.T) {
 	const sheetURL = "https://i.ytimg.com/sb/abcdefghijk/storyboard3_L0/M1.jpg?sigh=signature"
-	cache := newChapterCache()
+	cache := newChapterCache(t.Context(), nil)
 	cache.entries["abcdefghijk"] = chapterCacheEntry{timeline: youtube.VideoTimeline{Storyboard: &youtube.Storyboard{Sheets: []string{"https://i.ytimg.com/unused.jpg", sheetURL}}}, expires: time.Now().Add(time.Hour)}
 	client := &chapterTestThumbnailClient{}
-	routes := chapterRoutes{cache: cache, thumbnailClient: client}
-	sc, err := sessions.New(chapterTestSessions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	app := fiber.New()
-	app.Get("/api/videos/:id/storyboards/:index/thumbnail", playbackAuthentication(sc), routes.storyboardThumbnail)
-	app.Head("/api/videos/:id/storyboards/:index/thumbnail", playbackAuthentication(sc), routes.storyboardThumbnail)
+	app := mediaTestApp(t, &Media{cache: cache, thumbnailClient: client}, "owner")
 	for _, method := range []string{http.MethodGet, http.MethodHead} {
 		req := httptest.NewRequest(method, "/api/videos/abcdefghijk/storyboards/1/thumbnail?url=https://example.com/ignored.jpg", nil)
-		req.AddCookie(&http.Cookie{Name: "session_id", Value: "session"})
-		res, err := app.Test(req)
-		if err != nil {
-			t.Fatal(err)
-		}
+		res := mediaRequest(app, req)
 		body, err := io.ReadAll(res.Body)
 		res.Body.Close()
 		if err != nil || res.StatusCode != http.StatusOK || res.Header.Get("Content-Type") != "image/jpeg" || res.Header.Get("X-Content-Type-Options") != "nosniff" || res.Header.Get("Cache-Control") != "private, max-age=3600" {
@@ -327,20 +285,15 @@ func TestStoryboardThumbnailRejectsInvalidOrUnavailableSheets(t *testing.T) {
 		{name: "expired metadata", id: "abcdefghijk", index: "0", storyboard: &youtube.Storyboard{Sheets: []string{"https://i.ytimg.com/sheet.jpg"}}, expired: true, code: 404},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cache := newChapterCache()
+			cache := newChapterCache(t.Context(), nil)
 			expiry := time.Now().Add(time.Hour)
 			if tc.expired {
 				expiry = time.Now().Add(-time.Second)
 			}
 			cache.entries["abcdefghijk"] = chapterCacheEntry{timeline: youtube.VideoTimeline{Storyboard: tc.storyboard}, expires: expiry}
 			client := &chapterTestThumbnailClient{}
-			routes := chapterRoutes{cache: cache, thumbnailClient: client}
-			app := fiber.New()
-			app.Get("/api/videos/:id/storyboards/:index/thumbnail", routes.storyboardThumbnail)
-			res, err := app.Test(httptest.NewRequest(http.MethodGet, "/api/videos/"+tc.id+"/storyboards/"+tc.index+"/thumbnail", nil))
-			if err != nil {
-				t.Fatal(err)
-			}
+			app := mediaTestApp(t, &Media{cache: cache, thumbnailClient: client}, "owner")
+			res := mediaRequest(app, httptest.NewRequest(http.MethodGet, "/api/videos/"+tc.id+"/storyboards/"+tc.index+"/thumbnail", nil))
 			res.Body.Close()
 			if res.StatusCode != tc.code || len(client.urls) != 0 {
 				t.Fatalf("status %d, want %d; unexpected image fetches %v", res.StatusCode, tc.code, client.urls)
@@ -350,15 +303,10 @@ func TestStoryboardThumbnailRejectsInvalidOrUnavailableSheets(t *testing.T) {
 }
 
 func TestStoryboardThumbnailUpstreamFailure(t *testing.T) {
-	cache := newChapterCache()
+	cache := newChapterCache(t.Context(), nil)
 	cache.entries["abcdefghijk"] = chapterCacheEntry{timeline: youtube.VideoTimeline{Storyboard: &youtube.Storyboard{Sheets: []string{"https://i.ytimg.com/sheet.jpg"}}}, expires: time.Now().Add(time.Hour)}
-	routes := chapterRoutes{cache: cache, thumbnailClient: &chapterTestThumbnailClient{err: errors.New("image unavailable")}}
-	app := fiber.New()
-	app.Get("/api/videos/:id/storyboards/:index/thumbnail", routes.storyboardThumbnail)
-	res, err := app.Test(httptest.NewRequest(http.MethodGet, "/api/videos/abcdefghijk/storyboards/0/thumbnail", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
+	app := mediaTestApp(t, &Media{cache: cache, thumbnailClient: &chapterTestThumbnailClient{err: errors.New("image unavailable")}}, "owner")
+	res := mediaRequest(app, httptest.NewRequest(http.MethodGet, "/api/videos/abcdefghijk/storyboards/0/thumbnail", nil))
 	res.Body.Close()
 	if res.StatusCode != http.StatusBadGateway {
 		t.Fatalf("upstream image failure returned %d", res.StatusCode)

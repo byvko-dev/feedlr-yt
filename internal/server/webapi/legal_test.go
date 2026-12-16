@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/cufee/feedlr-yt/internal/logic"
 )
 
 type testTransport func(*http.Request) (*http.Response, error)
@@ -14,15 +16,15 @@ func (f testTransport) RoundTrip(r *http.Request) (*http.Response, error) { retu
 
 func TestLegalDocumentUsesAllowlistBoundsAndSanitizedContent(t *testing.T) {
 	f := newFixture(t)
-	previous := legalHTTPClient
-	t.Cleanup(func() { legalHTTPClient = previous })
+	api := New(&logic.Library{DB: f.db}, nil, nil, nil, nil, nil)
+	f.app = apiApp(t, api)
 	var requested string
 	response := `<h1>Privacy</h1><p>Actual legal text</p><script>alert(1)</script><a href="javascript:alert(1)">bad</a>`
 	status := 200
-	legalHTTPClient = &http.Client{Transport: testTransport(func(r *http.Request) (*http.Response, error) {
+	api.documents = api.documents.Transport(testTransport(func(r *http.Request) (*http.Response, error) {
 		requested = r.URL.String()
 		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(response)), Header: http.Header{"Content-Type": []string{"text/html"}}}, nil
-	})}
+	}))
 	res, v := f.request(t, "GET", "/legal/privacy-policy", "", "", "")
 	if res.StatusCode != 200 {
 		t.Fatalf("legal: %d %#v", res.StatusCode, v)
@@ -53,7 +55,7 @@ func TestLegalDocumentUsesAllowlistBoundsAndSanitizedContent(t *testing.T) {
 		t.Fatalf("size limit: %d", res.StatusCode)
 	}
 	f.check(t, v, "Error")
-	legalHTTPClient = &http.Client{Transport: testTransport(func(*http.Request) (*http.Response, error) { return nil, errors.New("offline") })}
+	api.documents = api.documents.Transport(testTransport(func(*http.Request) (*http.Response, error) { return nil, errors.New("offline") }))
 	res, v = f.request(t, "GET", "/legal/privacy-policy", "", "", "")
 	if res.StatusCode != 502 {
 		t.Fatalf("network failure: %d", res.StatusCode)
