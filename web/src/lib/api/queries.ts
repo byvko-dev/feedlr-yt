@@ -54,7 +54,13 @@ export const sessionOptions = () =>
   });
 export const useSession = () => useQuery(sessionOptions());
 export const useFeed = () =>
-  useQuery({ queryKey: keys.feed, queryFn: ({ signal }) => api.get<Feed>("/feed", signal) });
+  useQuery({
+    queryKey: keys.feed,
+    queryFn: ({ signal }) => api.get<Feed>("/feed", signal),
+    // Keep the feed tall enough for scroll restoration after long playback.
+    // Stale data still refreshes on return.
+    gcTime: Infinity,
+  });
 export const useHistory = (source: MediaSource) =>
   useQuery({
     queryKey: keys.history(source),

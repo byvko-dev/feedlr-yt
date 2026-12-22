@@ -1,6 +1,7 @@
-import { useNavigate } from "@tanstack/react-router";
+import { useLocation, useNavigate } from "@tanstack/react-router";
 import { type FormEvent, useState } from "react";
 import { Button, Dialog, Field, Input } from "@/components/ui";
+import { safeReturn } from "@/features/auth/passkeys";
 
 export function youtubeId(value: string): string | null {
   if (/^[A-Za-z0-9_-]{11}$/.test(value.trim())) {
@@ -31,6 +32,7 @@ export function OpenMediaDialog({ open, onClose }: { open: boolean; onClose: () 
   const [url, setUrl] = useState("");
   const [error, setError] = useState("");
   const navigate = useNavigate();
+  const location = useLocation();
   function submit(event: FormEvent) {
     event.preventDefault();
     const id = youtubeId(url);
@@ -39,7 +41,14 @@ export function OpenMediaDialog({ open, onClose }: { open: boolean; onClose: () 
       return;
     }
     onClose();
-    void navigate({ to: "/video/$mediaId", params: { mediaId: id }, search: { return: "/app" } });
+    // Opening another video by shortcut should not stack players on Back.
+    const replacingPlayer = location.pathname.startsWith("/video/");
+    void navigate({
+      to: "/video/$mediaId",
+      params: { mediaId: id },
+      search: { return: replacingPlayer ? safeReturn(location.search.return) : "/app" },
+      replace: replacingPlayer,
+    });
   }
   return (
     <Dialog open={open} onClose={onClose} title="Open a video">

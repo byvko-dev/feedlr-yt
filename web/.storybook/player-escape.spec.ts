@@ -33,7 +33,7 @@ for (const kind of ["video", "podcast"] as const) {
   });
 }
 
-test("Escape retains history return search and supports Back and Forward", async ({ page }) => {
+test("Escape replaces a direct player entry and retains the return search", async ({ page }) => {
   await ready(page, "podcast", "playback-screens--podcast-return-to-history");
   await page.keyboard.press("Escape");
   const route = page.getByRole("status", { name: "Preview route" });
@@ -42,14 +42,47 @@ test("Escape retains history return search and supports Back and Forward", async
   await expect(route).toContainText("source=podcasts");
   await expect(route).toContainText("page=2");
   await page.getByRole("button", { name: "Back in preview" }).click();
-  await expect(
-    page.getByRole("heading", { level: 1, name: "How we build better habits" }),
-  ).toBeVisible();
-  await expect(page).toHaveTitle("How we build better habits · Feedlr");
-  await page.getByRole("button", { name: "Forward in preview" }).click();
   await expect(page).toHaveTitle("Recently played · Feedlr");
   await expect(page.locator(".media-grid")).toBeVisible();
   await expect(page.locator("audio")).toHaveCount(0);
+});
+
+test("opening another video by shortcut keeps the original return page", async ({ page }) => {
+  await ready(page, "podcast", "playback-screens--podcast-return-to-history");
+  await page.keyboard.press("Control+k");
+  await page.getByRole("textbox", { name: "YouTube link" }).fill("abcdefghijk");
+  await page.getByRole("button", { name: "Open video" }).click();
+  await expect(page.getByRole("status", { name: "Preview route" })).toContainText(
+    "/video/abcdefghijk",
+  );
+  await page.getByRole("link", { name: "Close player" }).click();
+  await expect(page).toHaveTitle("Recently played · Feedlr");
+  await expect(page.getByRole("status", { name: "Preview route" })).toContainText(
+    "source=podcasts",
+  );
+});
+
+test("Close player and Escape restore the scrolled feed", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 740 });
+  await ready(page, "video", "playback-screens--video-mobile");
+  const close = page.getByRole("link", { name: "Close player" });
+  await close.click();
+  const card = page.locator('[data-media-id="preview-4"] .media-artwork-link').first();
+  await card.evaluate((element) => element.scrollIntoView({ block: "center" }));
+  const before = await page.evaluate(() => scrollY);
+  expect(before).toBeGreaterThan(500);
+  for (const action of ["close", "escape"]) {
+    await card.click();
+    await expect(close).toBeVisible();
+    await expect.poll(() => page.evaluate(() => scrollY)).toBe(0);
+    if (action === "close") {
+      await close.click();
+    } else {
+      await page.keyboard.press("Escape");
+    }
+    await expect(card).toBeInViewport();
+    await expect.poll(() => page.evaluate(() => scrollY)).toBe(before);
+  }
 });
 
 test("Escape rejects an external return destination", async ({ page }) => {

@@ -138,6 +138,28 @@
   background: #000;
 }
 
+/* Safari needs a scroll gesture to retract its bars. Leave one toolbar's
+   worth of travel even at full height, keeping the picture in the viewport. */
+@supports (-webkit-touch-callout: none) {
+  @media (orientation: landscape) and (pointer: coarse) and (display-mode: browser) {
+    .playback-video:has(.feedlr-stage) {
+      height: calc(200lvh - 100svh);
+      overflow: visible;
+
+      & .playback-video-body {
+        position: sticky;
+        top: 0;
+        flex: none;
+        height: 100dvh;
+      }
+
+      & .playback-toolbar {
+        position: fixed;
+      }
+    }
+  }
+}
+
 .playback-video-stage {
   position: relative;
   flex: 1;

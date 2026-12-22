@@ -59,8 +59,11 @@ for (const kind of ["video", "podcast"] as const) {
       if (kind === "video") {
         const stage = await page.locator(".playback-video-stage").boundingBox();
         expect(stage?.x).toBe(0);
+        expect(stage?.y).toBe(0);
         expect(stage?.width).toBe(geometry.width);
-        expect(stage?.height).toBeGreaterThanOrEqual(geometry.height - geometry.header.height - 1);
+        expect(stage?.height).toBe(geometry.height);
+        expect(await media.boundingBox()).toEqual(stage);
+        await expect(media).toHaveCSS("object-fit", "contain");
         expect(geometry.scrollHeight).toBeLessThanOrEqual(geometry.height);
         await expect(page.locator(".feedlr-controls")).toHaveCount(1);
         if (viewport === "mobile") {

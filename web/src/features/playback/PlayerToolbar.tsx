@@ -10,10 +10,12 @@ import { useState } from "react";
 import { toast } from "sonner";
 import { PlaylistPicker } from "@/components/media/PlaylistPicker";
 import { Button, Dialog, Field, Input, Menu, type MenuAction } from "@/components/ui";
+import { safeReturn } from "@/features/auth/passkeys";
 import { useWatchLater } from "@/lib/api/queries";
 import type { MediaDetail } from "@/lib/api/types";
 import type { VideoSnapshot } from "./adapters/runtime";
 import { useFullscreenElement } from "./adapters/usePlayback";
+import { useClosePlayer } from "./useClosePlayer";
 
 export interface PlayerToolbarProps {
   detail: MediaDetail;
@@ -40,7 +42,7 @@ export function PlayerToolbarView({
   portalTarget,
 }: PlayerToolbarProps) {
   const { item, authenticated } = detail;
-  const back = returnTo.startsWith("/") && !returnTo.startsWith("//") ? returnTo : "/app";
+  const close = useClosePlayer(returnTo);
   const items: MenuAction[] = [
     {
       id: "watch-later",
@@ -75,7 +77,18 @@ export function PlayerToolbarView({
   return (
     <header className="playback-toolbar">
       <div className="playback-identity">
-        <Link className="playback-back" to={back} aria-label="Close player">
+        <Link
+          className="playback-back"
+          to={safeReturn(returnTo)}
+          aria-label="Close player"
+          onClick={(event) => {
+            if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+              return;
+            }
+            event.preventDefault();
+            close();
+          }}
+        >
           <ArrowLeftIcon aria-hidden="true" />
         </Link>
         <div className="playback-identity-copy">
