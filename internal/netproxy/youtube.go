@@ -129,6 +129,13 @@ func NewTransport() *http.Transport {
 	}
 }
 
+// The internal metadata POST shares a client with proxied API and web calls.
+// Keep its route fixed before dispatch, independently of the response.
+func directPlayerMetadata(r *http.Request) bool {
+	return r.Method == http.MethodPost && r.URL.Scheme == "https" &&
+		r.URL.Host == "www.youtube.com" && r.URL.Path == "/youtubei/v1/player"
+}
+
 // NewYouTubeHTTPClient creates an independent transport. Only clients built
 // from the same pool share a round-robin cursor. A nil pool connects directly.
 func (p *ProxyPool) NewYouTubeHTTPClient(timeout time.Duration) *http.Client {
@@ -140,7 +147,13 @@ func (p *ProxyPool) NewYouTubeHTTPClient(timeout time.Duration) *http.Client {
 	transport.Proxy = nil
 	client := &http.Client{Transport: transport, Timeout: timeout}
 	if p.Len() > 0 {
-		transport.Proxy = p.Proxy
+		transport.Proxy = func(r *http.Request) (*url.URL, error) {
+			if directPlayerMetadata(r) {
+				recorder.ObserveProxyEvent(youtubeProxyScope, "select_direct_player", nil)
+				return nil, nil
+			}
+			return p.Proxy(r)
+		}
 		transport.MaxIdleConns = 128
 		transport.MaxIdleConnsPerHost = 32
 		client.Transport = &observedRoundTripper{Transport: transport, recorder: recorder}
@@ -157,7 +170,7 @@ type observedRoundTripper struct {
 
 func (rt *observedRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, err := rt.Transport.RoundTrip(req)
-	if rt.recorder == nil || (rt.shared && !youtubeHost(req)) {
+	if rt.recorder == nil || (rt.shared && !youtubeHost(req)) || (!rt.shared && directPlayerMetadata(req)) {
 		return resp, err
 	}
 	if err != nil {

@@ -98,6 +98,41 @@ func TestProxyPool_RoundRobin(t *testing.T) {
 	}
 }
 
+func TestOnlyInternalPlayerMetadataStaysDirect(t *testing.T) {
+	pool, err := NewProxyPool("http://first,http://second", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := pool.NewYouTubeHTTPClient(time.Second)
+	transport := client.Transport.(*observedRoundTripper)
+	for _, tc := range []struct{ method, target, want string }{
+		{"GET", "https://www.googleapis.com/youtube/v3/playlistItems", "first"},
+		{"POST", "https://www.youtube.com/youtubei/v1/player", ""},
+		{"POST", "https://www.youtube.com/youtubei/v1/player?prettyPrint=false", ""},
+		{"GET", "https://www.youtube.com/watch", "second"},
+		{"POST", "https://www.youtube.com/youtubei/v1/browse", "first"},
+		{"POST", "https://example.org/youtubei/v1/player", "second"},
+		{"GET", "https://www.youtube.com/youtubei/v1/player", "first"},
+		{"POST", "https://www.youtube.com/api/lounge", "second"},
+	} {
+		r, err := http.NewRequest(tc.method, tc.target, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proxy, err := transport.Proxy(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got string
+		if proxy != nil {
+			got = proxy.Host
+		}
+		if got != tc.want {
+			t.Fatalf("%s %s: proxy %q, want %q", tc.method, tc.target, got, tc.want)
+		}
+	}
+}
+
 func TestSharedProxyRouting(t *testing.T) {
 	pool, err := NewProxyPool("http://first,http://second", nil)
 	if err != nil {
