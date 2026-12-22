@@ -15,11 +15,14 @@ import { useWatchLater } from "@/lib/api/queries";
 import type { MediaDetail } from "@/lib/api/types";
 import type { VideoSnapshot } from "./adapters/runtime";
 import { useFullscreenElement } from "./adapters/usePlayback";
-import { useClosePlayer } from "./useClosePlayer";
 
-export interface PlayerToolbarProps {
+export interface PlayerProps {
   detail: MediaDetail;
   returnTo?: string;
+  onClose: () => void;
+}
+
+export interface PlayerToolbarProps extends PlayerProps {
   saved: boolean;
   saving?: boolean;
   onSave: () => void;
@@ -32,6 +35,7 @@ export interface PlayerToolbarProps {
 export function PlayerToolbarView({
   detail,
   returnTo = "/app",
+  onClose,
   saved,
   saving = false,
   onSave,
@@ -42,7 +46,6 @@ export function PlayerToolbarView({
   portalTarget,
 }: PlayerToolbarProps) {
   const { item, authenticated } = detail;
-  const close = useClosePlayer(returnTo);
   const items: MenuAction[] = [
     {
       id: "watch-later",
@@ -86,7 +89,7 @@ export function PlayerToolbarView({
               return;
             }
             event.preventDefault();
-            close();
+            onClose();
           }}
         >
           <ArrowLeftIcon aria-hidden="true" />
@@ -122,9 +125,10 @@ export function PlayerToolbarView({
 export function PlayerToolbar({
   detail,
   returnTo,
+  onClose,
   tv,
   onSendToTV,
-}: Pick<PlayerToolbarProps, "detail" | "returnTo" | "tv" | "onSendToTV">) {
+}: PlayerProps & Pick<PlayerToolbarProps, "tv" | "onSendToTV">) {
   const [playlistsOpen, setPlaylistsOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const [copyError, setCopyError] = useState("");
@@ -162,6 +166,7 @@ export function PlayerToolbar({
       <PlayerToolbarView
         detail={detail}
         returnTo={returnTo}
+        onClose={onClose}
         saved={detail.item.inWatchLater}
         saving={membership.pending}
         onSave={() => {

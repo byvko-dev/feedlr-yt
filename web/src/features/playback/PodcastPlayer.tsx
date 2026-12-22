@@ -4,7 +4,7 @@ import { Badge, Button, IconButton, Select, Tabs } from "@/components/ui";
 import type { MediaDetail } from "@/lib/api/types";
 import type { PodcastActions, PodcastSnapshot } from "./adapters/runtime";
 import { usePodcastPlayback } from "./adapters/usePlayback";
-import { PlayerToolbar } from "./PlayerToolbar";
+import { type PlayerProps, PlayerToolbar } from "./PlayerToolbar";
 import "./playback.css";
 
 export function formatPlaybackTime(seconds: number) {
@@ -285,13 +285,13 @@ export function PodcastPlayerView({
   );
 }
 
-export function PodcastPlayer({ detail, returnTo }: { detail: MediaDetail; returnTo?: string }) {
-  const playback = usePodcastPlayback(detail);
+export function PodcastPlayer(props: PlayerProps) {
+  const playback = usePodcastPlayback(props.detail);
   return (
     <article className="playback-page playback-podcast">
-      <PlayerToolbar detail={detail} returnTo={returnTo} />
+      <PlayerToolbar {...props} />
       <PodcastPlayerView
-        detail={detail}
+        detail={props.detail}
         snapshot={playback.snapshot}
         actions={playback.actions}
         rootRef={playback.root}

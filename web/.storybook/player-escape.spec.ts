@@ -85,6 +85,23 @@ test("Close player and Escape restore the scrolled feed", async ({ page }) => {
   }
 });
 
+test("two close requests before unmount go back only one page", async ({ page }) => {
+  await ready(page, "podcast", "playback-screens--podcast-return-to-history");
+  await page.keyboard.press("Escape");
+  await expect(page).toHaveTitle("Recently played · Feedlr");
+  await page.locator('nav a[href="/app"]').click();
+  await expect(page).toHaveTitle("Your feed · Feedlr");
+  await page.locator(".media-artwork-link").first().click();
+  await page.getByRole("link", { name: "Close player" }).evaluate((link: HTMLElement) => {
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+    );
+    link.click();
+  });
+  await expect(page.getByRole("status", { name: "Preview route" })).toHaveText("/app");
+  await expect(page).toHaveTitle("Your feed · Feedlr");
+});
+
 test("Escape rejects an external return destination", async ({ page }) => {
   const requests: string[] = [];
   page.on("request", (request) => requests.push(request.url()));

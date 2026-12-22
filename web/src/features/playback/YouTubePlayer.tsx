@@ -1,11 +1,10 @@
 import { PlayIcon } from "@heroicons/react/24/solid";
 import type { Ref } from "react";
 import { Button } from "@/components/ui";
-import type { MediaDetail } from "@/lib/api/types";
 import { usePlaybackNotifications } from "@/lib/browser/usePlaybackNotifications";
 import type { VideoActions, VideoSnapshot } from "./adapters/runtime";
 import { useVideoPlayback } from "./adapters/usePlayback";
-import { PlayerToolbar } from "./PlayerToolbar";
+import { type PlayerProps, PlayerToolbar } from "./PlayerToolbar";
 import "./playback.css";
 
 export function YouTubePlayerView({
@@ -82,19 +81,14 @@ export function YouTubePlayerView({
   );
 }
 
-export function YouTubePlayer({ detail, returnTo }: { detail: MediaDetail; returnTo?: string }) {
-  const playback = useVideoPlayback(detail);
+export function YouTubePlayer(props: PlayerProps) {
+  const playback = useVideoPlayback(props.detail);
   return (
     <article className="playback-page playback-video">
-      <PlayerToolbar
-        detail={detail}
-        returnTo={returnTo}
-        tv={playback.snapshot}
-        onSendToTV={playback.actions.sendToTV}
-      />
+      <PlayerToolbar {...props} tv={playback.snapshot} onSendToTV={playback.actions.sendToTV} />
       <YouTubePlayerView
-        title={detail.item.title}
-        artworkUrl={detail.item.artworkUrl}
+        title={props.detail.item.title}
+        artworkUrl={props.detail.item.artworkUrl}
         snapshot={playback.snapshot}
         actions={playback.actions}
         rootRef={playback.root}

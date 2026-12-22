@@ -83,6 +83,7 @@ function PlaybackScenario({
       >
         <PlayerToolbarView
           detail={detail}
+          onClose={() => router.history.back()}
           saved={saved}
           onSave={() => setSaved(!saved)}
           onPlaylists={() => undefined}
