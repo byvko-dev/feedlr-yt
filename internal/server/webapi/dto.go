@@ -2,6 +2,7 @@ package webapi
 
 import (
 	"fmt"
+	"net/url"
 	"time"
 
 	"github.com/cufee/feedlr-yt/internal/api/sponsorblock"
@@ -175,6 +176,8 @@ func mediaDTO(p types.VideoProps) MediaItem {
 	if p.IsPodcast() {
 		m.ArtworkURL = m.Channel.ArtworkURL
 		m.DescriptionHTML = shared.SanitizePodcastHTML(p.Description)
+	} else if p.Title == "" && p.Channel.ID == "" {
+		m.ArtworkURL = "/api/videos/" + url.PathEscape(p.ID) + "/history-thumbnail"
 	}
 	return m
 }

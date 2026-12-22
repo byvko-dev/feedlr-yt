@@ -65,8 +65,21 @@ export const useHistory = (source: MediaSource) =>
   useQuery({
     queryKey: keys.history(source),
     placeholderData: keepPreviousData,
-    queryFn: ({ signal }) =>
-      api.get<PageResult>(`/history?source=${source}&limit=24&offset=0`, signal),
+    // TV playback updates history without a mutation in this browser.
+    staleTime: 0,
+    refetchInterval: source === "podcasts" ? false : 15_000,
+    queryFn: async ({ signal, client }) => {
+      try {
+        return await api.get<PageResult>(`/history?source=${source}&limit=24&offset=0`, signal);
+      } catch (error) {
+        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+          // A later network failure must not bring back a revoked viewer's history.
+          client.setQueriesData({ queryKey: ["feedlr", "history"] }, null);
+          void client.invalidateQueries({ queryKey: keys.session });
+        }
+        throw error;
+      }
+    },
   });
 export const useWatchLaterPage = (page: number) =>
   useQuery({

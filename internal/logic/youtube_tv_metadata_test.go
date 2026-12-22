@@ -20,6 +20,7 @@ type tvMetadataTestStore struct {
 	*mockTVSyncStore
 	database.VideosClient
 	database.ChannelsClient
+	database.TVProgressClient
 	metadataMu sync.Mutex
 	videos     map[string]*models.Video
 	channels   map[string]*models.Channel
@@ -101,53 +102,11 @@ func testTVVideo(id string) *youtube.VideoDetails {
 	return &youtube.VideoDetails{Video: youtube.Video{ID: id, Title: "Video title", Type: youtube.VideoTypeVideo}, ChannelID: "UCYO_jab_esuFRV4b17AJtAw", ChannelTitle: "Channel name", Duration: 300}
 }
 
-func TestTVMetadataImportPreservesLatestProgressAndFinalEvent(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		is := is.New(t)
-		h := newTVPlaybackHarness(t, 0)
-		delete(h.store.videos, tvVideo)
-		delete(h.store.views, "user:"+tvVideo)
-		m := newTVMetadataImporter(h.store, nil, h.service.persistTVProgress)
-		h.service.metadata = m
-		defer h.service.Shutdown()
-		release := make(chan struct{})
-		var calls atomic.Int32
-		m.fetchVideo = func(ctx context.Context, id string) (*youtube.VideoDetails, error) {
-			calls.Add(1)
-			select {
-			case <-release:
-				return testTVVideo(id), nil
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-		}
-		m.fetchChannel = func(_ context.Context, id string) (*youtube.Channel, error) {
-			return &youtube.Channel{ID: id, Title: "Public channel", Thumbnail: "avatar"}, nil
-		}
-		h.playing(120)
-		synctest.Wait()
-		is.Equal(calls.Load(), int32(1))
-		h.playing(30)
-		is.True(m.queue(h.ctx, "second-user", tvVideo, 80, false))
-		h.event("onStateChange", map[string]any{"currentTime": 35, "state": "0"})
-		is.Equal(h.runtime.currentVideo(), "")
-		h.cancel() // The final observation must outlive the Lounge session.
-		close(release)
-		m.tasks.Wait()
-		is.Equal(calls.Load(), int32(1))
-		h.expectProgress(35)
-		is.Equal(h.store.views["second-user:"+tvVideo].Progress, int64(80))
-		channel := h.store.channels[testTVVideo(tvVideo).ChannelID]
-		is.Equal(channel.Title, "Public channel")
-		is.Equal(channel.Thumbnail, "avatar")
-	})
-}
-
 func TestTVMetadataChannelFailureFallsBackAndBacksOff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		is := is.New(t)
 		store := newTVMetadataTestStore()
-		m := newTVMetadataImporter(store, nil, nil)
+		m := newTVMetadataImporter(store, nil)
 		var channelCalls int
 		m.fetchVideo = func(_ context.Context, id string) (*youtube.VideoDetails, error) { return testTVVideo(id), nil }
 		m.fetchChannel = func(context.Context, string) (*youtube.Channel, error) {
@@ -177,55 +136,23 @@ func TestTVMetadataChannelFailureFallsBackAndBacksOff(t *testing.T) {
 	})
 }
 
-func TestTVMetadataVideoRetriesAndCooldown(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		is := is.New(t)
-		store := newTVMetadataTestStore()
-		s := &YouTubeTVSyncService{db: store}
-		var writes []int
-		m := newTVMetadataImporter(store, nil, func(ctx context.Context, user, id string, second int) error {
-			writes = append(writes, second)
-			if len(writes) == 1 {
-				return errors.New("database unavailable")
-			}
-			return s.persistTVProgress(ctx, user, id, second)
-		})
-		defer m.shutdown()
-		start := time.Now()
-		var attempts []time.Duration
-		m.fetchVideo = func(_ context.Context, id string) (*youtube.VideoDetails, error) {
-			attempts = append(attempts, time.Since(start))
-			switch len(attempts) {
-			case 1:
-				return nil, errors.New("player unavailable")
-			case 2:
-				return testTVVideo("wrong-id"), nil
-			case 3:
-				v := testTVVideo(id)
-				v.Type = youtube.VideoTypePrivate
-				return v, nil
-			}
-			return testTVVideo(id), nil
+func TestTVMetadataRejectsPrivateOrMismatchedVideo(t *testing.T) {
+	store := newTVMetadataTestStore()
+	m := newTVMetadataImporter(store, nil)
+	private := testTVVideo(tvVideo)
+	private.Type = youtube.VideoTypePrivate
+	for _, video := range []*youtube.VideoDetails{private, testTVVideo("wrong-id")} {
+		m.fetchVideo = func(context.Context, string) (*youtube.VideoDetails, error) { return video, nil }
+		if m.ensureVideo(t.Context(), tvVideo) == nil || len(store.videos)+len(store.channels) != 0 {
+			t.Fatal("unexpected metadata import")
 		}
-		m.fetchChannel = func(context.Context, string) (*youtube.Channel, error) { return nil, errors.New("unavailable") }
-		is.True(m.queue(t.Context(), "user", "video", 20, false))
-		m.tasks.Wait()
-		is.Equal(attempts, []time.Duration{0, 2 * time.Second, 12 * time.Second})
-		is.True(len(writes) == 0 && len(store.videos) == 0 && len(store.channels) == 0)
-		time.Sleep(59 * time.Second)
-		is.True(!m.queue(t.Context(), "user", "video", 30, false))
-		time.Sleep(time.Second)
-		is.True(m.queue(t.Context(), "user", "video", 42, false))
-		m.tasks.Wait()
-		is.Equal(writes, []int{42, 42})
-		is.Equal(store.views["user:video"].Progress, int64(42))
-	})
+	}
 }
 
 func TestTVMetadataSharesChannelFetchAcrossVideos(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		store := newTVMetadataTestStore()
-		m := newTVMetadataImporter(store, nil, nil)
+		m := newTVMetadataImporter(store, nil)
 		var videos, channels atomic.Int32
 		m.fetchVideo = func(_ context.Context, id string) (*youtube.VideoDetails, error) {
 			videos.Add(1)
@@ -251,25 +178,5 @@ func TestTVMetadataSharesChannelFetchAcrossVideos(t *testing.T) {
 		is.Equal(videos.Load(), int32(4))
 		is.Equal(channels.Load(), int32(1))
 		is.Equal(len(store.videos), 4)
-	})
-}
-
-func TestTVMetadataShutdownCancelsAndJoinsImports(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		store := newTVMetadataTestStore()
-		s := &YouTubeTVSyncService{db: store}
-		s.metadata = newTVMetadataImporter(store, nil, s.persistTVProgress)
-		started := make(chan struct{})
-		s.metadata.fetchVideo = func(ctx context.Context, id string) (*youtube.VideoDetails, error) {
-			close(started)
-			<-ctx.Done()
-			return nil, ctx.Err()
-		}
-		is.New(t).True(s.metadata.queue(t.Context(), "viewer", "video", 10, false))
-		<-started
-		s.Shutdown()
-		if len(s.metadata.jobs) != 0 || s.metadata.queue(t.Context(), "viewer", "another-video", 10, false) {
-			t.Fatal("shutdown left imports running or accepted new work")
-		}
 	})
 }

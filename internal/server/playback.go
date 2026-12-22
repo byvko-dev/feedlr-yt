@@ -84,6 +84,7 @@ func (m *Media) Register(route *routing.Router) {
 	requests := playbackLimit(30)
 	private.Get("/api/videos/{id}/chapters", m.chapters).Middleware(requests)
 	thumbnails := private.Middleware(playbackLimit(120))
+	thumbnails.Get("/api/videos/{id}/history-thumbnail", m.historyThumbnail)
 	thumbnails.Get("/api/videos/{id}/chapters/{index}/thumbnail", m.thumbnail)
 	thumbnails.Get("/api/videos/{id}/storyboards/{index}/thumbnail", m.storyboardThumbnail)
 

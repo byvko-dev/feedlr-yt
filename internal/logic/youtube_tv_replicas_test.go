@@ -2,7 +2,9 @@ package logic
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -11,17 +13,19 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/aarondl/null/v9"
+	"github.com/cufee/feedlr-yt/internal/api/youtube"
 	"github.com/cufee/feedlr-yt/internal/api/youtube/lounge"
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/database/dbtest"
+	"github.com/cufee/feedlr-yt/internal/types"
 	"github.com/matryer/is"
 )
 
 // tvReplicas returns two services sharing one database, as two replicas would.
-func tvReplicas(t *testing.T, loungeURL string, client *http.Client) (a, b *YouTubeTVSyncService, db database.Client) {
+func tvReplicas(t *testing.T, url, loungeURL string, client *http.Client) (a, b *YouTubeTVSyncService, db database.Client) {
 	t.Helper()
 	t.Setenv("YOUTUBE_SYNC_ENCRYPTION_SECRET", "secret")
-	url := dbtest.URL(t)
 	services := make([]*YouTubeTVSyncService, 2)
 	clients := make([]database.Client, 2)
 	for i, id := range []string{"replica-a", "replica-b"} {
@@ -53,6 +57,128 @@ func hasWorker(s *YouTubeTVSyncService, userID string) bool {
 	defer s.workersMu.Unlock()
 	_, ok := s.workers[userID]
 	return ok
+}
+
+func TestTVHistorySurvivesMetadataOutageAndReplicaShutdown(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/bc/bind" {
+			t.Error("unexpected request outside Lounge")
+			http.NotFound(w, r)
+			return
+		}
+		chunk := `[[1,["c","sid"]],[2,["S","gsid"]],[3,["nowPlaying",{"videoId":"abc-DEF_123","state":"1","currentTime":"0.000"}]]]`
+		if r.Method == http.MethodGet {
+			chunk = `[[4,["onStateChange",{"state":"1","currentTime":"120.812"}]],[5,["onStateChange",{"state":"1","currentTime":"30.250"}]],[6,["onStateChange",{"state":"0","currentTime":"37.250"}]]]`
+		}
+		fmt.Fprintf(w, "%d\n%s\n", len(chunk)+1, chunk)
+	}))
+	defer server.Close()
+	url := dbtest.URL(t)
+	owner, reader, db := tvReplicas(t, url, server.URL, server.Client())
+	ctx, is := t.Context(), is.New(t)
+	conn, err := sql.Open("pgx", url)
+	is.NoErr(err)
+	defer conn.Close()
+	account, err := db.GetYouTubeTVSyncAccountByUserID(ctx, "viewer")
+	is.NoErr(err)
+	account.LoungeTokenEnc, err = owner.crypto.Encrypt([]byte("fixture"), account.UserID)
+	is.NoErr(err)
+	account.EncSecretHash = owner.crypto.secretHash
+	owner.metadata = newTVMetadataImporter(db, nil)
+	var attempts atomic.Int32
+	blocked := func(context.Context, string) (*youtube.VideoDetails, error) {
+		attempts.Add(1)
+		return nil, youtube.ErrLoginRequired
+	}
+	owner.metadata.fetchVideo = blocked
+	is.NoErr(owner.connectAndRunOnce(ctx, account))
+	owner.metadata.tasks.Wait()
+	// The immediate claim can skip a row locked by the next progress tick.
+	// Run the periodic drain after the terminal write has committed.
+	owner.metadata.dispatch()
+	owner.metadata.tasks.Wait()
+	is.Equal(attempts.Load(), int32(1))
+	owner.Shutdown()
+	// No more Lounge events. Advance only the disposable database's retry clock.
+	is.NoErr(db.SetYouTubeTVSyncAccountEnabled(ctx, "viewer", false))
+	library := Library{DB: reader.db.(database.Client)}
+	reader.metadata = newTVMetadataImporter(library.DB, nil)
+	reader.metadata.fetchVideo = blocked
+	tick := func() {
+		is.NoErr(reader.RunConnectionTick(ctx))
+		reader.metadata.tasks.Wait()
+	}
+	tick()
+	is.Equal(attempts.Load(), int32(1)) // Backoff survives shutdown.
+	for n := 1; n <= 3; n++ {
+		var progress int
+		is.NoErr(conn.QueryRowContext(ctx, `UPDATE pending_tv_progress SET retry_at=now() WHERE user_id='viewer' AND attempts=$1 RETURNING progress`, n).Scan(&progress))
+		is.Equal(progress, 37)
+		history, _, err := library.GetRecentVideosProps(ctx, "viewer", types.MediaSourceYouTube, 24, 0)
+		is.NoErr(err)
+		is.Equal(len(history), 1)
+		is.Equal(history[0].ID, tvVideo)
+		is.Equal(history[0].Progress, 37)
+		is.Equal(history[0].Title, "")
+		if n < 3 {
+			tick()
+		}
+	}
+	is.Equal(attempts.Load(), int32(3))
+	reader.metadata.fetchVideo = func(_ context.Context, id string) (*youtube.VideoDetails, error) { return testTVVideo(id), nil }
+	reader.metadata.fetchChannel = func(_ context.Context, id string) (*youtube.Channel, error) {
+		return &youtube.Channel{ID: id, Title: "Sample channel", Thumbnail: "avatar"}, nil
+	}
+	tick()
+	history, _, err := library.GetRecentVideosProps(ctx, "viewer", types.MediaSourceYouTube, 24, 0)
+	is.NoErr(err)
+	is.Equal(len(history), 1)
+	is.Equal(history[0].ID, tvVideo)
+	is.Equal(history[0].Progress, 37)
+	is.Equal(history[0].Title, "Video title")
+	is.Equal(history[0].Channel.Title, "Sample channel")
+	is.Equal(history[0].Duration, 300)
+}
+
+func TestTVReconnectResumesPendingProgressBeforeMetadataRecovers(t *testing.T) {
+	ctx, is := t.Context(), is.New(t)
+	owner, next, db := tvReplicas(t, dbtest.URL(t), "http://127.0.0.1:1", &http.Client{})
+	owner.metadata = newTVMetadataImporter(db, nil)
+	started := make(chan struct{})
+	owner.metadata.fetchVideo = func(ctx context.Context, _ string) (*youtube.VideoDetails, error) {
+		close(started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	v := &tvSyncVideoRuntime{}
+	v.observeProgress(1200)
+	owner.writeTVProgress(ctx, "viewer", tvVideo, v, time.Now(), false)
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("import did not start")
+	}
+	owner.Shutdown()
+	is.Equal(owner.metadata.active, 0)
+	h := newTVPlaybackHarness(t, 0)
+	next.lounge = h.service.lounge
+	next.metadata = newTVMetadataImporter(next.db.(database.Client), nil)
+	next.metadata.fetchVideo = func(context.Context, string) (*youtube.VideoDetails, error) { return nil, youtube.ErrLoginRequired }
+	h.service = next
+	h.account.UserID = "viewer"
+	h.account.LastVideoID = null.StringFrom(tvVideo)
+	h.account.LastDisconnectAt = null.TimeFrom(time.Now())
+	h.playing(1)
+	h.playing(2)
+	h.expectCommands("getNowPlaying", "seekTo 1200.000")
+	progress, err := next.getStoredProgress(ctx, "viewer", tvVideo)
+	is.NoErr(err)
+	is.Equal(progress, 1200)
+	h.playing(1201)
+	h.playing(45)
+	progress, err = next.getStoredProgress(ctx, "viewer", tvVideo)
+	is.NoErr(err)
+	is.Equal(progress, 45)
 }
 
 type testTVLease struct {
@@ -121,7 +247,7 @@ func TestTVWorkerRetriesLeaseErrorButStopsOnTakeover(t *testing.T) {
 }
 
 func TestTVSyncAccountRunsOnOneReplicaAndMovesOnShutdownOrDisable(t *testing.T) {
-	a, b, _ := tvReplicas(t, "http://127.0.0.1:1", &http.Client{})
+	a, b, _ := tvReplicas(t, dbtest.URL(t), "http://127.0.0.1:1", &http.Client{})
 	ctx := t.Context()
 	is := is.New(t)
 
@@ -158,7 +284,7 @@ func TestTVSendVideoReachesTheReplicaHoldingTheConnection(t *testing.T) {
 		commands <- r.PostForm
 	}))
 	t.Cleanup(server.Close)
-	owner, requester, db := tvReplicas(t, server.URL, server.Client())
+	owner, requester, db := tvReplicas(t, dbtest.URL(t), server.URL, server.Client())
 	ctx := context.Background()
 
 	if ok, err := db.ClaimYouTubeTVSyncLease(ctx, "viewer", owner.replicaID, time.Minute); !ok || err != nil {

@@ -143,6 +143,25 @@ func TestTVPlaybackWaitsForCompletePlayingSnapshot(t *testing.T) {
 	h.expectProgress(1200)
 }
 
+func TestTVPlaybackJoinsMidVideoWithoutGuessingIdentity(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newTVPlaybackHarness(t, 0)
+		h.account.LastVideoID = null.StringFrom(tvVideo)
+		h.event("onStateChange", map[string]any{"state": "2", "currentTime": 99})
+		h.expectCommands()
+		h.commandStatus = http.StatusServiceUnavailable // A failed poll must not end the subscription.
+		for _, second := range []int{100, 110, 120} {
+			h.event("onStateChange", map[string]any{"state": "1", "currentTime": second})
+			h.commandStatus = http.StatusOK
+			time.Sleep(10 * time.Second)
+		}
+		h.expectCommands("getNowPlaying", "getNowPlaying")
+		h.expectProgress(0)
+		h.playing(131)
+		h.expectProgress(131)
+	})
+}
+
 func TestTVPlaybackConfirmedResumeAllowsRewindAndRestart(t *testing.T) {
 	h := newTVPlaybackHarness(t, 1200)
 	h.playing(0)

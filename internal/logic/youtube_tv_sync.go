@@ -88,6 +88,7 @@ type tvSyncVideoRuntime struct {
 	observedSecond       int
 	hasObservation       bool
 	progressDirty        bool
+	metadataPending      bool
 	resumeLoaded         bool
 	resumeTarget         int
 	resumeWaitForAdvance bool
@@ -109,6 +110,7 @@ type tvSyncRuntime struct {
 
 	lastEventAt          time.Time
 	lastStatusPersistAt  time.Time
+	lastIdentityRequest  time.Time
 	currentVideoID       string
 	currentPlaybackState string
 	resumeApplied        bool
@@ -327,7 +329,7 @@ func NewYouTubeTVSyncService(db database.Client, yt *youtube.Client, sponsor *sp
 	}
 
 	if yt != nil {
-		service.metadata = newTVMetadataImporter(db, yt, service.persistTVProgress)
+		service.metadata = newTVMetadataImporter(db, yt)
 	}
 	return service, nil
 }
@@ -500,6 +502,9 @@ func (s *YouTubeTVSyncService) RunConnectionTick(ctx context.Context) error {
 		return nil
 	}
 	defer done()
+	if s.metadata != nil {
+		s.metadata.dispatch()
+	}
 	return s.reconcileConnections(ctx)
 }
 
@@ -855,24 +860,6 @@ func (s *YouTubeTVSyncService) connectAndRun(ctx context.Context, account *datab
 			return
 		}
 
-		requestNowPlaying := func() {
-			err := s.lounge.GetNowPlaying(subCtx, session)
-			if err == nil {
-				return
-			}
-			if subCtx.Err() != nil {
-				return
-			}
-
-			if stdErrors.Is(err, lounge.ErrAuthExpired) || stdErrors.Is(err, lounge.ErrUnknownSID) || stdErrors.Is(err, lounge.ErrSessionGone) {
-				log.Warn().Err(err).Str("userID", account.UserID).Msg("tv sync nowPlaying poll failed with session error")
-				cancel()
-				return
-			}
-
-			log.Debug().Err(err).Str("userID", account.UserID).Msg("tv sync nowPlaying poll failed")
-		}
-
 		ticker := time.NewTicker(pollInterval)
 		defer ticker.Stop()
 
@@ -885,7 +872,10 @@ func (s *YouTubeTVSyncService) connectAndRun(ctx context.Context, account *datab
 				if videoID == "" || playbackState != "1" || !runtime.playbackFresh(time.Now().UTC()) {
 					continue
 				}
-				requestNowPlaying()
+				if err := s.pollNowPlaying(subCtx, session); err != nil {
+					cancel()
+					return
+				}
 			}
 		}
 	}()
@@ -1018,6 +1008,19 @@ func (s *YouTubeTVSyncService) connectSession(ctx context.Context, account *data
 	return session, account, nil
 }
 
+// A transient snapshot failure must not discard later events in the stream.
+func (s *YouTubeTVSyncService) pollNowPlaying(ctx context.Context, session *lounge.Session) error {
+	err := s.lounge.GetNowPlaying(ctx, session)
+	if err == nil || ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if stdErrors.Is(err, lounge.ErrAuthExpired) || stdErrors.Is(err, lounge.ErrUnknownSID) || stdErrors.Is(err, lounge.ErrSessionGone) {
+		return err
+	}
+	log.Debug().Msg("tv sync nowPlaying poll failed; keeping subscription")
+	return nil
+}
+
 func (s *YouTubeTVSyncService) processEvent(ctx context.Context, account *database.YouTubeTVSyncAccount, session *lounge.Session, runtime *tvSyncRuntime, event lounge.Event) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -1055,6 +1058,12 @@ func (s *YouTubeTVSyncService) processEvent(ctx context.Context, account *databa
 	videoID := playback.VideoID
 	if videoID == "" {
 		if !runtime.playbackFresh(now) {
+			// Pairing or reconnecting mid-video can miss the initial nowPlaying.
+			// The TV's playing ticks omit the ID. Ask rather than guess from history.
+			if playback.State == "1" && playback.CurrentTime > 0 && now.Sub(runtime.lastIdentityRequest) >= tvSyncNowPlayingPollInterval {
+				runtime.lastIdentityRequest = now
+				return s.pollNowPlaying(ctx, session)
+			}
 			return nil
 		}
 		videoID = runtime.currentVideo()
@@ -1192,20 +1201,22 @@ func (s *YouTubeTVSyncService) writeTVProgress(ctx context.Context, userID, vide
 	}
 	// Pending imports retain every valid observation, including a backward seek
 	// or terminal event inside the ordinary write interval.
-	if s.metadata.queue(ctx, userID, videoID, v.observedSecond, true) {
-		v.progressDirty = false
-		v.lastProgressWrite = now
+	if !v.metadataPending && !force && !shouldWriteProgress("1", now, v.lastProgressWrite) {
 		return
 	}
-	if !force && !shouldWriteProgress("1", now, v.lastProgressWrite) {
+	state, err := s.db.PatchViewState(ctx, userID, videoID, database.ViewStatePatch{
+		Progress: &v.observedSecond, DeferMissingTV: s.metadata != nil,
+	})
+	if err != nil {
+		log.Warn().Err(err).Msg("failed to sync TV progress")
 		return
 	}
-	if err := s.persistTVProgress(ctx, userID, videoID, v.observedSecond); err != nil {
-		if !isUnknownVideoProgressError(err) || !s.metadata.queue(ctx, userID, videoID, v.observedSecond, false) {
-			log.Warn().Err(err).Str("userID", userID).Str("videoID", videoID).Msg("failed to sync TV progress")
-			return
-		}
+	if state.Pending && !v.metadataPending {
+		s.metadata.dispatch()
 	}
+	// Both writes durably record progress. Promotion is not a second event.
+	s.recordProgressUpdate()
+	v.metadataPending = state.Pending
 	v.progressDirty = false
 	v.lastProgressWrite = now
 }
@@ -1334,14 +1345,6 @@ func (s *YouTubeTVSyncService) getStoredProgress(ctx context.Context, userID, vi
 		}
 	}
 	return 0, nil
-}
-
-func isUnknownVideoProgressError(err error) bool {
-	if err == nil {
-		return false
-	}
-	// PatchViewState reads the video's duration before writing the view.
-	return database.IsErrNotFound(err) || strings.Contains(strings.ToLower(err.Error()), "foreign key constraint failed")
 }
 
 func (s *YouTubeTVSyncService) processSponsorSkip(ctx context.Context, userID, videoID string, state *tvSyncVideoRuntime, playback lounge.PlaybackEvent, session *lounge.Session, now time.Time, categories []sponsorblock.Category) {
@@ -1499,19 +1502,13 @@ func (s *YouTubeTVSyncService) recordReconnect(userID string, err error) {
 		Msg("tv sync reconnect scheduled")
 }
 
-func (s *YouTubeTVSyncService) recordProgressUpdate(userID, videoID string, incoming, resolved int) {
+func (s *YouTubeTVSyncService) recordProgressUpdate() {
 	if s.metrics == nil {
 		return
 	}
 	total := s.metrics.progressUpdates.Add(1)
 	s.recorder.ObserveTVSyncEvent("progress_update", nil)
-	log.Debug().
-		Str("userID", userID).
-		Str("videoID", videoID).
-		Int("incoming_progress", incoming).
-		Int("resolved_progress", resolved).
-		Uint64("progress_updates_total", total).
-		Msg("tv sync progress updated")
+	log.Debug().Uint64("progress_updates_total", total).Msg("tv sync progress updated")
 }
 
 func (s *YouTubeTVSyncService) recordSponsorSkip(userID, videoID string, start, end float64) {

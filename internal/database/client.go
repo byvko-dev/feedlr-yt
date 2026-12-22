@@ -30,6 +30,7 @@ type Client interface {
 	ConfigurationClient
 	YouTubeSyncClient
 	YouTubeTVSyncClient
+	TVProgressClient
 
 	ReplicaClient
 

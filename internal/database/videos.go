@@ -84,27 +84,37 @@ type ViewsClient interface {
 	UpsertView(ctx context.Context, view *models.View) error
 }
 
-func userViewsQuery(userID string) *model.Builder[models.View] {
-	return model.Query[models.View]().WhereEq("user_id", userID).OrderByDesc("updated_at").OrderByDesc("id")
-}
+// A single snapshot prevents a gap or duplicate when another replica promotes a TV view.
+const viewerHistory = `SELECT * FROM (
+	SELECT id, created_at, updated_at, user_id, video_id, progress, hidden FROM views
+	UNION ALL
+	SELECT '', observed_at, observed_at, user_id, video_id, progress, false FROM pending_tv_progress p
+	WHERE NOT EXISTS (SELECT 1 FROM views v WHERE v.user_id = p.user_id AND v.video_id = p.video_id)
+) history WHERE user_id = ?`
 
 func (c *postgresClient) GetUserViews(ctx context.Context, userID string, videoID ...string) ([]*models.View, error) {
-	query := userViewsQuery(userID)
-	if videoID != nil {
-		query = query.WhereIn("video_id", videoID)
+	if videoID == nil {
+		return pointers(model.Query[models.View]().WhereEq("user_id", userID).OrderByDesc("updated_at").OrderByDesc("id").Get(c.context(ctx)))
 	}
-	return pointers(query.Get(c.context(ctx)))
+	var views []models.View
+	err := db.SelectInto(c.context(ctx), &views, viewerHistory+` AND video_id = ANY(?) ORDER BY updated_at DESC, id DESC`, userID, videoID)
+	return pointers(views, err)
 }
 
 func (c *postgresClient) GetRecentUserViews(ctx context.Context, userID, source string, limit, offset int) ([]*models.View, error) {
-	query := userViewsQuery(userID).With("video.channel")
+	query := viewerHistory
 	switch source {
 	case "podcasts":
-		query = query.WhereRelationEq("video", "type", "podcast_episode")
+		query += ` AND EXISTS (SELECT 1 FROM videos WHERE id = history.video_id AND type = 'podcast_episode')`
 	case "youtube":
-		query = query.WhereRelation("video", "type", "!=", "podcast_episode")
+		query += ` AND NOT EXISTS (SELECT 1 FROM videos WHERE id = history.video_id AND type = 'podcast_episode')`
 	}
-	return pointers(query.Offset(offset).Limit(limit).Get(c.context(ctx)))
+	ctx = c.context(ctx)
+	var views []models.View
+	if err := db.SelectInto(ctx, &views, query+` ORDER BY updated_at DESC, id DESC, video_id DESC LIMIT ? OFFSET ?`, userID, limit, offset); err != nil {
+		return nil, err
+	}
+	return pointers(views, model.LoadMany(ctx, views, "video.channel"))
 }
 
 // UpsertView is one statement, so concurrent first views of a video from

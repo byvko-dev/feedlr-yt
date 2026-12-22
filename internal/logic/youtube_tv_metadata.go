@@ -2,6 +2,7 @@ package logic
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -17,41 +18,34 @@ import (
 type tvMetadataStore interface {
 	database.VideosClient
 	database.ChannelsClient
-}
-
-type tvMetadataJob struct {
-	// Keep the latest observation, including backward seeks, for each user.
-	progress map[string]int
+	database.TVProgressClient
 }
 
 // TV imports deliberately bypass GetVideoByID and CacheChannel: those helpers
 // can call Data API v3. Jobs also keep network requests off the lounge event loop.
 type tvMetadataImporter struct {
-	db              tvMetadataStore
-	fetchVideo      func(context.Context, string) (*youtube.VideoDetails, error)
-	fetchChannel    func(context.Context, string) (*youtube.Channel, error)
-	persistProgress func(context.Context, string, string, int) error
+	db           tvMetadataStore
+	fetchVideo   func(context.Context, string) (*youtube.VideoDetails, error)
+	fetchChannel func(context.Context, string) (*youtube.Channel, error)
 
-	mu          sync.Mutex
-	ctx         context.Context
-	cancel      context.CancelFunc
-	tasks       sync.WaitGroup
-	jobs        map[string]*tvMetadataJob
-	retryAfter  map[string]time.Time
-	channels    singleflight.Group
-	slots       chan struct{}
-	retryDelays []time.Duration
+	mu         sync.Mutex
+	ctx        context.Context
+	cancel     context.CancelFunc
+	tasks      sync.WaitGroup
+	claiming   bool
+	active     int
+	retryAfter map[string]time.Time
+	videos     singleflight.Group
+	channels   singleflight.Group
 }
 
-func newTVMetadataImporter(db tvMetadataStore, yt *youtube.Client, persist func(context.Context, string, string, int) error) *tvMetadataImporter {
+func newTVMetadataImporter(db tvMetadataStore, yt *youtube.Client) *tvMetadataImporter {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &tvMetadataImporter{
 		db: db, ctx: ctx, cancel: cancel,
-		persistProgress: persist,
-		fetchVideo:      yt.GetVideoPlayerDetailsContext,
-		fetchChannel:    yt.GetChannelPage,
-		jobs:            make(map[string]*tvMetadataJob), retryAfter: make(map[string]time.Time),
-		slots: make(chan struct{}, 3), retryDelays: []time.Duration{2 * time.Second, 10 * time.Second},
+		fetchVideo:   yt.GetVideoPlayerDetailsContext,
+		fetchChannel: yt.GetChannelPage,
+		retryAfter:   make(map[string]time.Time),
 	}
 }
 
@@ -62,103 +56,50 @@ func (m *tvMetadataImporter) shutdown() {
 	m.tasks.Wait()
 }
 
-// queue updates an existing import before any direct progress write can overtake
-// it. Set existingOnly=false after a missing-video foreign-key failure.
-func (m *tvMetadataImporter) queue(ctx context.Context, userID, videoID string, second int, existingOnly bool) bool {
-	if m == nil {
-		return false
-	}
+// Claim only as much work as can start now. The periodic connection tick also
+// drains observations left behind by failed imports and previous replicas.
+func (m *tvMetadataImporter) dispatch() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.ctx.Err() != nil {
-		return false
-	}
-	if job := m.jobs[videoID]; job != nil {
-		job.progress[userID] = second
-		return true
-	}
-	if existingOnly || ctx.Err() != nil || len(m.jobs) >= 128 || time.Now().Before(m.retryAfter["video:"+videoID]) {
-		return false
-	}
-	job := &tvMetadataJob{progress: map[string]int{userID: second}}
-	m.jobs[videoID] = job
-	// A final playback event must survive the lounge session disconnecting.
-	// Imports are bounded in time and count; they are not a durable job queue.
-	jobCtx, cancel := context.WithTimeout(m.ctx, 90*time.Second)
-	m.tasks.Go(func() {
-		defer cancel()
-		m.run(jobCtx, videoID, job)
-	})
-	return true
-}
-
-func (m *tvMetadataImporter) run(ctx context.Context, videoID string, job *tvMetadataJob) {
-	var err error
-	defer func() {
-		if err != nil {
-			m.cooldown("video:" + videoID)
-			m.mu.Lock()
-			delete(m.jobs, videoID)
-			m.mu.Unlock()
-			log.Warn().Err(err).Str("videoID", videoID).Msg("failed to import TV video and pending progress")
-		}
-	}()
-	select {
-	case m.slots <- struct{}{}:
-		defer func() { <-m.slots }()
-	case <-ctx.Done():
-		err = ctx.Err()
+	available := 3 - m.active
+	if m.ctx.Err() != nil || m.claiming || available == 0 {
 		return
 	}
-	for attempt := 0; ; attempt++ {
-		err = m.ensureVideo(ctx, videoID)
-		if err == nil {
-			break
-		}
-		if attempt >= len(m.retryDelays) || ctx.Err() != nil {
-			return
-		}
-		timer := time.NewTimer(m.retryDelays[attempt])
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			err = ctx.Err()
-			return
-		case <-timer.C:
-		}
-	}
-	for {
+	m.claiming = true
+	m.tasks.Go(func() {
+		ctx, cancel := context.WithTimeout(m.ctx, 10*time.Second)
+		defer cancel()
+		keys, err := m.db.ClaimPendingTVProgress(ctx, available)
 		m.mu.Lock()
-		pending := job.progress
-		if len(pending) == 0 {
-			delete(m.jobs, videoID)
-			m.mu.Unlock()
+		defer m.mu.Unlock()
+		m.claiming = false
+		if err != nil {
+			log.Warn().Err(err).Msg("failed to claim pending TV progress")
 			return
 		}
-		job.progress = make(map[string]int)
-		m.mu.Unlock()
-		for userID, second := range pending {
-			if writeErr := m.writePendingProgress(ctx, userID, videoID, second); writeErr != nil {
-				log.Warn().Err(writeErr).Str("userID", userID).Str("videoID", videoID).Msg("failed to save imported TV video progress")
-			}
+		for _, key := range keys {
+			m.active++
+			m.tasks.Go(func() { m.run(key) })
 		}
-	}
+	})
 }
 
-// Retry transient database failures without losing a final observation.
-func (m *tvMetadataImporter) writePendingProgress(ctx context.Context, userID, videoID string, second int) error {
-	for attempt := 0; ; attempt++ {
-		err := m.persistProgress(ctx, userID, videoID, second)
-		if err == nil || attempt >= len(m.retryDelays) {
-			return err
-		}
-		timer := time.NewTimer(m.retryDelays[attempt])
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
-		}
+func (m *tvMetadataImporter) run(key database.TVProgressKey) {
+	defer func() {
+		m.mu.Lock()
+		m.active--
+		m.mu.Unlock()
+	}()
+	ctx, cancel := context.WithTimeout(m.ctx, 90*time.Second)
+	defer cancel()
+	_, err, _ := m.videos.Do(key.VideoID, func() (any, error) {
+		return nil, m.ensureVideo(ctx, key.VideoID)
+	})
+	if err == nil {
+		err = m.db.ApplyPendingTVProgress(ctx, key)
+	}
+	if err != nil && !errors.Is(err, context.Canceled) {
+		log.Warn().Err(err).Msg("TV progress saved; metadata or history update still pending")
 	}
 }
 
@@ -243,15 +184,4 @@ func (m *tvMetadataImporter) cooldown(key string) {
 		}
 	}
 	m.retryAfter[key] = now.Add(time.Minute)
-}
-
-func (s *YouTubeTVSyncService) persistTVProgress(ctx context.Context, userID, videoID string, second int) error {
-	// Patch only progress. The same transaction preserves hidden state and
-	// removes completed videos from Watch Later.
-	state, err := s.db.PatchViewState(ctx, userID, videoID, database.ViewStatePatch{Progress: &second})
-	if err != nil {
-		return err
-	}
-	s.recordProgressUpdate(userID, videoID, second, state.Progress)
-	return nil
 }

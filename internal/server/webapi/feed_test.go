@@ -7,9 +7,40 @@ import (
 	"time"
 
 	"github.com/aarondl/null/v9"
+	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/database/models"
 	"github.com/cufee/feedlr-yt/internal/logic"
 )
+
+func TestHistoryShowsTVCardOnlyForItsViewerAndSource(t *testing.T) {
+	f := newFixture(t)
+	for _, second := range []int{70, 35} {
+		_, err := f.db.PatchViewState(t.Context(), "viewer", "abcdefghijk", database.ViewStatePatch{Progress: &second, DeferMissingTV: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		source, session string
+		want            int
+	}{
+		{"all", f.session, 1}, {"youtube", f.session, 1},
+		{"podcasts", f.session, 0}, {"all", f.otherSession, 0},
+	} {
+		_, data := f.request(t, "GET", "/history?source="+tc.source, "", tc.session, "")
+		f.check(t, data, "MediaList")
+		items := data.(map[string]any)["items"].([]any)
+		if len(items) != tc.want {
+			t.Fatalf("%s: got %v cards, want %v", tc.source, len(items), tc.want)
+		}
+		for _, raw := range items {
+			item := raw.(map[string]any)
+			if item["id"] != "abcdefghijk" || item["progressSeconds"] != 35.0 || item["artworkUrl"] != "/api/videos/abcdefghijk/history-thumbnail" {
+				t.Fatalf("unexpected TV card: %#v", item)
+			}
+		}
+	}
+}
 
 func TestAPIFeedPrioritizesUnwatchedAcrossPlaybackAndReset(t *testing.T) {
 	f := newFixture(t)

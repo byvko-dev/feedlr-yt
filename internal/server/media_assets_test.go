@@ -7,12 +7,19 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aarondl/null/v9"
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/database/models"
+	"github.com/cufee/feedlr-yt/internal/logic"
 	"github.com/cufee/feedlr-yt/internal/metrics"
 	"github.com/cufee/feedlr-yt/internal/netproxy"
+	"github.com/cufee/feedlr-yt/internal/server/webapi"
+	"github.com/cufee/feedlr-yt/internal/sessions"
+	"go.laravel.com/auth"
+	"go.laravel.com/routing"
+	"go.laravel.com/web"
 )
 
 type mediaAssetDB struct {
@@ -25,6 +32,49 @@ func (db mediaAssetDB) GetVideoByID(context.Context, string, ...string) (*models
 }
 func (db mediaAssetDB) GetChannel(context.Context, string, ...string) (*models.Channel, error) {
 	return &models.Channel{Thumbnail: db.artwork}, nil
+}
+
+type tvArtworkDB struct{ database.Client }
+
+func (tvArtworkDB) GetSessionReadOnly(_ context.Context, id string) (*models.Session, error) {
+	return &models.Session{ID: id, UserID: null.StringFrom(id), ExpiresAt: time.Now().Add(time.Hour)}, nil
+}
+
+func (tvArtworkDB) GetUserViews(_ context.Context, user string, ids ...string) ([]*models.View, error) {
+	if user == "viewer" && len(ids) == 1 && ids[0] == "abcdefghijk" {
+		return []*models.View{{VideoID: ids[0], Progress: 35}}, nil
+	}
+	return nil, nil
+}
+
+func TestUncachedTVArtworkIsPrivateToViewer(t *testing.T) {
+	client := &chapterTestThumbnailClient{}
+	m := &Media{db: tvArtworkDB{}, thumbnailClient: client}
+	sc, err := sessions.New(m.db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := webapi.New(&logic.Library{DB: m.db}, sc, nil, nil, nil)
+	route := routing.New()
+	m.Register(route.Middleware(auth.Via(api.Identify).Optional()))
+	handler, err := route.Handler()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for user, want := range map[string]int{"viewer": 200, "other": 404, "": 401} {
+		req := httptest.NewRequest("GET", "/api/videos/abcdefghijk/history-thumbnail", nil)
+		if user != "" {
+			req.AddCookie(&http.Cookie{Name: "session_id", Value: user})
+		}
+		res := mediaRequest(&web.Kernel{Handler: handler}, req)
+		res.Body.Close()
+		if res.StatusCode != want || (want == 200 && res.Header.Get("Cache-Control") != "private, no-store") {
+			t.Fatalf("viewer %q: %d %v", user, res.StatusCode, res.Header)
+		}
+	}
+	if len(client.urls) != 1 || client.urls[0] != "https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg" {
+		t.Fatalf("unexpected image requests: %v", client.urls)
+	}
 }
 
 func TestChannelArtworkRedirectUsesYouTubeProxy(t *testing.T) {

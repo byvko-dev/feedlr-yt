@@ -113,10 +113,13 @@ func (l *Library) GetRecentVideosProps(ctx context.Context, userID string, sourc
 	}
 	feed := make([]types.VideoProps, len(views))
 	for i, view := range views {
-		if view.Video == nil {
+		if view.Video != nil {
+			feed[i] = videoProps(view.Video)
+		} else if view.ID == "" {
+			feed[i].Video = youtube.Video{ID: view.VideoID, Type: youtube.VideoTypeVideo}
+		} else {
 			return nil, false, fmt.Errorf("missing video for view %s", view.ID)
 		}
-		feed[i] = videoProps(view.Video)
 		feed[i].Progress = int(view.Progress)
 		feed[i].Hidden = view.Hidden.Bool
 	}

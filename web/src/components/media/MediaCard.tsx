@@ -2,10 +2,12 @@ import {
   ArrowPathIcon,
   BookmarkIcon,
   CheckIcon,
+  ClockIcon,
   EyeSlashIcon,
   MusicalNoteIcon,
   PlayIcon,
   PlusIcon,
+  TvIcon,
 } from "@heroicons/react/24/outline";
 import { BookmarkIcon as BookmarkSolidIcon } from "@heroicons/react/24/solid";
 import { Link as RouterLink } from "@tanstack/react-router";
@@ -37,6 +39,29 @@ export function MediaCardView({
   onPlaylist,
   contextActions = [],
 }: MediaCardViewProps) {
+  if (!item.title && !item.channel.id) {
+    return (
+      <article className="media-card" data-media-id={item.id} aria-label="TV video">
+        <div className="media-artwork">
+          <TvIcon className="absolute inset-0 m-auto size-10 text-text-muted" aria-hidden="true" />
+          <img
+            className="relative"
+            src={item.artworkUrl}
+            alt=""
+            loading="lazy"
+            onError={(event) => {
+              event.currentTarget.hidden = true;
+            }}
+          />
+          <span className="media-duration inline-flex items-center gap-1">
+            <ClockIcon className="size-4" aria-hidden="true" />
+            <span className="sr-only">Played </span>
+            {duration(item.progressSeconds)}
+          </span>
+        </div>
+      </article>
+    );
+  }
   const watched = item.completed || item.progressSeconds > 0;
   const progress = item.completed
     ? 100

@@ -23,13 +23,15 @@ type FrontendStateClient interface {
 }
 
 type ViewStatePatch struct {
-	Progress *int
-	Hidden   *bool
+	Progress       *int
+	Hidden         *bool
+	DeferMissingTV bool
 }
 
 type ViewState struct {
 	Progress int
 	Hidden   bool
+	Pending  bool
 }
 
 type SettingsPatch struct {
@@ -233,6 +235,13 @@ func (c *postgresClient) PatchViewState(ctx context.Context, userID, mediaID str
 	err = c.immediate(ctx, "user:"+userID, func(conn *stateConn) error {
 		duration, err := db.Table("videos").On(conn).WhereEq("id", mediaID).Value[int](ctx, "duration")
 		if IsErrNotFound(err) {
+			if patch.DeferMissingTV && patch.Progress != nil {
+				state.Pending = true
+				_, err = conn.Exec(ctx, `INSERT INTO pending_tv_progress (user_id, video_id, progress)
+					VALUES (?, ?, ?) ON CONFLICT (user_id, video_id) DO UPDATE
+					SET progress = excluded.progress, observed_at = excluded.observed_at`, userID, mediaID, *patch.Progress)
+				return err
+			}
 			return sql.ErrNoRows
 		}
 		if err != nil {
@@ -243,6 +252,17 @@ func (c *postgresClient) PatchViewState(ctx context.Context, userID, mediaID str
 			Select("progress").SelectRaw("COALESCE(hidden, false) AS hidden").FirstInto(ctx, &state)
 		if err != nil && !IsErrNotFound(err) {
 			return err
+		}
+		// The cache can fill before the importer finishes. A new progress
+		// write supersedes the pending position; a hide alone must retain it.
+		if IsErrNotFound(err) {
+			pending, err := takeTVProgress(ctx, conn, userID, mediaID)
+			if err != nil && !IsErrNotFound(err) {
+				return err
+			}
+			if err == nil && patch.Progress == nil {
+				patch.Progress = &pending.Progress
+			}
 		}
 		if patch.Progress != nil {
 			state.Progress = max(0, *patch.Progress)
@@ -257,11 +277,19 @@ func (c *postgresClient) PatchViewState(ctx context.Context, userID, mediaID str
 		if err != nil {
 			return err
 		}
-		if patch.Progress != nil && watchstate.IsCompleted(state.Progress, duration) {
-			watchLater := db.Table("playlists").Select("id").WhereEq("user_id", userID).WhereEq("slug", "watch-later")
-			_, err = db.Table("playlist_items").On(conn).WhereEq("video_id", mediaID).WhereIn("playlist_id", watchLater).Delete(ctx)
+		if patch.Progress != nil {
+			return removeCompletedWatchLater(ctx, conn, userID, mediaID, state.Progress, duration)
 		}
-		return err
+		return nil
 	})
 	return
+}
+
+func removeCompletedWatchLater(ctx context.Context, conn *stateConn, userID, mediaID string, progress, duration int) error {
+	if !watchstate.IsCompleted(progress, duration) {
+		return nil
+	}
+	watchLater := db.Table("playlists").Select("id").WhereEq("user_id", userID).WhereEq("slug", "watch-later")
+	_, err := db.Table("playlist_items").On(conn).WhereEq("video_id", mediaID).WhereIn("playlist_id", watchLater).Delete(ctx)
+	return err
 }

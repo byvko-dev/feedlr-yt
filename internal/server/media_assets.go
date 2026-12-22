@@ -8,6 +8,7 @@ import (
 
 	"github.com/cufee/feedlr-yt/internal/api/youtube"
 	"github.com/cufee/feedlr-yt/internal/database"
+	"github.com/cufee/feedlr-yt/internal/playback"
 	"go.laravel.com/web"
 )
 
@@ -53,6 +54,21 @@ func videoThumbnailFile(variant string) (string, bool) {
 	default:
 		return "", false
 	}
+}
+
+func (m *Media) historyThumbnail(r *web.Request) *web.Response {
+	id := r.PathValue("id")
+	if !playback.ValidVideoID(id) {
+		return mediaStatus(http.StatusBadRequest)
+	}
+	views, err := m.db.GetUserViews(r.Context(), viewer(r), id)
+	if err != nil {
+		return mediaStatus(http.StatusInternalServerError)
+	}
+	if len(views) == 0 {
+		return mediaStatus(http.StatusNotFound)
+	}
+	return m.sendThumbnail(r, "https://i.ytimg.com/vi/"+id+"/hqdefault.jpg").WithHeader("Cache-Control", "private, no-store")
 }
 
 func (m *Media) videoThumbnail(r *web.Request) *web.Response {

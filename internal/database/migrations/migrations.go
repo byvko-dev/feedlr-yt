@@ -17,10 +17,16 @@ var baselineSQL string
 //go:embed 20261213000100_multi_replica.sql
 var replicaSQL string
 
+//go:embed 20261222000000_pending_tv_progress.sql
+var pendingTVSQL string
+
 // All runs in migration name order.
 var All = []db.Migration{
 	{Name: "20261213000000_postgres_baseline", Run: baseline},
 	{Name: "20261213000100_multi_replica", Run: multiReplica},
+	{Name: "20261222000000_pending_tv_progress", Run: func(ctx context.Context) error {
+		return apply(ctx, pendingTVSQL, "pending_tv_progress")
+	}},
 }
 
 func baseline(ctx context.Context) error {
