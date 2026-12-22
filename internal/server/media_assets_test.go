@@ -11,6 +11,8 @@ import (
 	"github.com/aarondl/null/v9"
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/database/models"
+	"github.com/cufee/feedlr-yt/internal/metrics"
+	"github.com/cufee/feedlr-yt/internal/netproxy"
 )
 
 type mediaAssetDB struct {
@@ -23,6 +25,37 @@ func (db mediaAssetDB) GetVideoByID(context.Context, string, ...string) (*models
 }
 func (db mediaAssetDB) GetChannel(context.Context, string, ...string) (*models.Channel, error) {
 	return &models.Channel{Thumbnail: db.artwork}, nil
+}
+
+func TestChannelArtworkRedirectUsesYouTubeProxy(t *testing.T) {
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect || r.Host != "i.ytimg.com:443" {
+			t.Errorf("unexpected proxy request: %s %s", r.Method, r.Host)
+		}
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer proxy.Close()
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://i.ytimg.com/avatar", http.StatusFound)
+	}))
+	defer origin.Close()
+	recorder := metrics.New()
+	pool, err := netproxy.NewProxyPool(proxy.URL, recorder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := NewMedia(mediaAssetDB{artwork: origin.URL}, nil, recorder, pool)
+	defer m.Close()
+	response := mediaRequest(mediaTestApp(t, m, ""), httptest.NewRequest("GET", "/thumb/channel/creator", nil))
+	response.Body.Close()
+	if response.StatusCode != http.StatusBadGateway {
+		t.Fatalf("unexpected artwork status: %d", response.StatusCode)
+	}
+	w := httptest.NewRecorder()
+	recorder.Handler().ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
+	if !strings.Contains(w.Body.String(), `event="select_proxy"`) || !strings.Contains(w.Body.String(), `feedlr_proxy_errors_total{`) {
+		t.Fatal("expected proxy selection and transport failure")
+	}
 }
 
 func TestMediaAssetsPreserveImageHEADAndCacheHeaders(t *testing.T) {

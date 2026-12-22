@@ -26,7 +26,7 @@ func productionApp(t *testing.T, host string) *laravel.App {
 	t.Cleanup(func() { _ = store.Close() })
 	library := &logic.Library{DB: store, Podcasts: logic.NewPodcasts(nil, nil, nil)}
 	t.Cleanup(library.Podcasts.Close)
-	media := server.NewMedia(store, nil, nil)
+	media := server.NewMedia(store, nil, nil, nil)
 	t.Cleanup(media.Close)
 	opts := laravel.Options{Env: config.NewEnv(map[string]string{"APP_ENV": "production", "COOKIE_DOMAIN": host})}
 	if err := routes(&opts, library, commands.Tasks{}, media); err != nil {

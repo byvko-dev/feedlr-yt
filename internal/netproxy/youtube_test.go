@@ -98,6 +98,30 @@ func TestProxyPool_RoundRobin(t *testing.T) {
 	}
 }
 
+func TestSharedProxyRouting(t *testing.T) {
+	pool, err := NewProxyPool("http://first,http://second", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := pool.NewSharedTransport()
+	for _, host := range []string{"i.ytimg.com", "yt3.ggpht.com", "yt3.googleusercontent.com", "YouTube.com.", "youtube.googleapis.com"} {
+		r, err := http.NewRequest("GET", "https://"+host, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p, err := transport.Proxy(r); err != nil || p == nil || (p.Host != "first" && p.Host != "second") {
+			t.Fatalf("unproxied %s", host)
+		}
+	}
+	for _, host := range []string{"notyoutube.com", "youtube.com.example.org", "podcast.example.org", "rr1.googlevideo.com", "doc-1.docs.googleusercontent.com"} {
+		r, _ := http.NewRequest("GET", "https://"+host, nil)
+		want, _ := http.ProxyFromEnvironment(r)
+		if got, _ := transport.Proxy(r); fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Fatalf("unexpected routing for %s", host)
+		}
+	}
+}
+
 func TestNewProxyPool_EmptyInput(t *testing.T) {
 	pool, err := NewProxyPool(" \n\t ", nil)
 	if err != nil {

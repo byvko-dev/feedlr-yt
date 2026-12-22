@@ -18,6 +18,7 @@ import (
 	"github.com/cufee/feedlr-yt/internal/api/youtube"
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/metrics"
+	"github.com/cufee/feedlr-yt/internal/netproxy"
 	"github.com/cufee/feedlr-yt/internal/playback"
 	"github.com/rs/zerolog/log"
 	"go.laravel.com/routing"
@@ -44,7 +45,7 @@ type Media struct {
 	cancel          context.CancelFunc
 }
 
-func NewMedia(db database.Client, yt *youtube.Client, recorder *metrics.Recorder) *Media {
+func NewMedia(db database.Client, yt *youtube.Client, recorder *metrics.Recorder, pool *netproxy.ProxyPool) *Media {
 	cfg := playback.Config{ForceIframe: strings.EqualFold(os.Getenv("NATIVE_PLAYBACK_ENABLED"), "false"), Observe: recorder.ObservePlayback, Store: db}
 	service, err := playback.New(cfg)
 	if err != nil {
@@ -56,7 +57,7 @@ func NewMedia(db database.Client, yt *youtube.Client, recorder *metrics.Recorder
 	m := &Media{
 		db: db, recorder: recorder, service: service, cache: newChapterCache(ctx, yt), cancel: cancel,
 		http: &http.Client{
-			Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: true, IdleConnTimeout: 90 * time.Second},
+			Transport: pool.NewSharedTransport(),
 			Timeout:   10 * time.Second,
 		},
 	}

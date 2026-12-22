@@ -71,6 +71,32 @@ func (p *ProxyPool) Proxy(_ *http.Request) (*url.URL, error) {
 	return p.proxies[idx%uint64(len(p.proxies))], nil
 }
 
+// Shared transports also serve unrelated podcast feeds and images. Recheck
+// the destination on redirects without changing unrelated provider traffic.
+func youtubeHost(r *http.Request) bool {
+	host := strings.TrimSuffix(strings.ToLower(r.URL.Hostname()), ".")
+	for _, domain := range []string{"ytimg.com", "yt3.ggpht.com", "yt3.googleusercontent.com", "youtube.com", "youtu.be", "youtube-nocookie.com", "youtube.googleapis.com", "youtubei.googleapis.com"} {
+		if host == domain || strings.HasSuffix(host, "."+domain) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *ProxyPool) NewSharedTransport() *observedRoundTripper {
+	rt := &observedRoundTripper{Transport: NewTransport(), shared: true}
+	if p.Len() > 0 {
+		rt.recorder = p.recorder
+		rt.Proxy = func(r *http.Request) (*url.URL, error) {
+			if youtubeHost(r) {
+				return p.Proxy(r)
+			}
+			return http.ProxyFromEnvironment(r)
+		}
+	}
+	return rt
+}
+
 func splitProxyList(raw string) []string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -126,12 +152,22 @@ func (p *ProxyPool) NewYouTubeHTTPClient(timeout time.Duration) *http.Client {
 type observedRoundTripper struct {
 	*http.Transport
 	recorder *metrics.Recorder
+	shared   bool
 }
 
 func (rt *observedRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, err := rt.Transport.RoundTrip(req)
+	if rt.recorder == nil || (rt.shared && !youtubeHost(req)) {
+		return resp, err
+	}
 	if err != nil {
 		rt.recorder.ObserveProxyError(youtubeProxyScope, "request", classifyRequestError(err))
+	} else if rt.shared && resp.StatusCode >= 400 {
+		kind := "http_4xx"
+		if resp.StatusCode >= 500 {
+			kind = "http_5xx"
+		}
+		rt.recorder.ObserveProxyError(youtubeProxyScope, "upstream", kind)
 	}
 	return resp, err
 }

@@ -97,7 +97,7 @@ func start(ctx context.Context, options laravel.Options) error {
 	if err != nil {
 		return err
 	}
-	transport := netproxy.NewTransport()
+	transport := pool.NewSharedTransport()
 	defer transport.CloseIdleConnections()
 	index := podcastindex.NewClient(env.String("PODCASTINDEX_API_KEY"), env.String("PODCASTINDEX_API_SECRET"), recorder, transport)
 	library := &logic.Library{
@@ -135,7 +135,7 @@ func start(ctx context.Context, options laravel.Options) error {
 	}
 	options.Services = laravel.BuildServices(func(*config.Env, *laravel.App) commands.Tasks { return tasks })
 	options.Schedule = commands.Schedule
-	media := server.NewMedia(store, library.YouTube, recorder)
+	media := server.NewMedia(store, library.YouTube, recorder, pool)
 	defer media.Close()
 	if err := routes(&options, library, tasks, media); err != nil {
 		return err
