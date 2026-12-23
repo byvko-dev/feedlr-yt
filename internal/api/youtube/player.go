@@ -72,7 +72,7 @@ func (c *Client) video(ctx context.Context, id string) (core.Video, error) {
 			return ctx.Err()
 		}
 		var failure *core.Error
-		if errors.As(err, &failure) && (failure.Code == "network" || (failure.Status != nil && *failure.Status >= 500)) {
+		if errors.As(err, &failure) && failure.Retryable() {
 			return retry.RetryableError(err)
 		}
 		return err
@@ -88,13 +88,7 @@ func (c *Client) video(ctx context.Context, id string) (core.Video, error) {
 	if video.IsPrivate {
 		return core.Video{ID: id, IsPrivate: true}, nil
 	}
-	switch video.Availability.Status {
-	case "OK", "UNPLAYABLE":
-	case "LIVE_STREAM_OFFLINE":
-		if !video.IsUpcoming && !video.IsLive && !video.IsLiveContent && video.ContentKind.Kind != "stream" {
-			return core.Video{}, errUnavailable
-		}
-	case "LOGIN_REQUIRED":
+	if video.Availability.Status == "LOGIN_REQUIRED" {
 		// A bot check can clear on a later refresh. Age restrictions cannot.
 		for _, message := range append([]string{video.Availability.Reason}, video.Availability.Messages...) {
 			if strings.Contains(strings.ToLower(message), "not a bot") {
@@ -102,8 +96,6 @@ func (c *Client) video(ctx context.Context, id string) (core.Video, error) {
 				return core.Video{}, ErrLoginRequired
 			}
 		}
-	default:
-		return core.Video{}, errUnavailable
 	}
 	return video, nil
 }
@@ -118,7 +110,9 @@ func (c *Client) GetVideoPlayerDetailsContext(ctx context.Context, id string) (d
 	if v.IsPrivate {
 		return &VideoDetails{Video: Video{ID: id, Type: VideoTypePrivate}}, nil
 	}
-	restricted := v.Availability.Status == "UNPLAYABLE" || v.Availability.Status == "LOGIN_REQUIRED"
+	stream := v.IsLiveContent || v.ContentKind.Kind == "stream"
+	offline := v.Availability.Status == "LIVE_STREAM_OFFLINE" && (v.IsUpcoming || v.IsLive || stream)
+	restricted := v.Availability.Status != "OK" && !offline
 	if strings.TrimSpace(v.Title) == "" || !channelIDPattern.MatchString(v.ChannelID) {
 		if restricted {
 			return nil, errUnavailable
@@ -134,7 +128,7 @@ func (c *Client) GetVideoPlayerDetailsContext(ctx context.Context, id string) (d
 		kind = VideoTypeLiveStream
 	case v.IsUpcoming:
 		kind = VideoTypeUpcomingStream
-	case v.IsLiveContent || v.ContentKind.Kind == "stream":
+	case stream:
 		kind = VideoTypeStreamRecording
 	case v.ContentKind.Kind == "short":
 		kind = VideoTypeShort

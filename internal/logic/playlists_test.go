@@ -2,6 +2,7 @@ package logic
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -100,17 +101,29 @@ func TestRestrictedMetadataStaysInPlaylistsAndHistoryOnly(t *testing.T) {
 	_, err = db.CreateUser(ctx, "viewer", "viewer")
 	is.NoErr(err)
 	is.NoErr(db.UpsertChannel(ctx, &models.Channel{ID: cacheTestChannelID, Title: "Channel", Thumbnail: "avatar", UploadsPlaylistID: uploadsID}))
+	public := false
 	metadata := mock.Metadata{GetVideo: func(_ context.Context, id string) (core.Video, error) {
 		v := core.Video{ID: id, Title: "Public title", ChannelID: cacheTestChannelID}
-		v.Availability.Status = "UNPLAYABLE"
-		if id == "age00000000" {
+		switch id {
+		case "age00000000":
 			v.Availability.Status = "LOGIN_REQUIRED"
 			v.Availability.Reason = "Sign in to confirm your age"
+		case "check000000":
+			v.Availability.Status = "CONTENT_CHECK_REQUIRED"
+		case "members0000":
+			v.Availability.Status = "UNPLAYABLE"
+			if public {
+				v.Availability.Status = "OK"
+			}
 		}
 		return v, nil
 	}}
-	h := &http.Client{Transport: mock.Transport(func(*http.Request) (*http.Response, error) {
-		return mock.Response(200, `{"items":[{"snippet":{"resourceId":{"videoId":"age00000000"}}}]}`), nil
+	published := time.Now().Add(-48 * time.Hour).Format(time.RFC3339)
+	h := &http.Client{Transport: mock.Transport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Query().Get("playlistId") == uploadsID {
+			return mock.Response(200, fmt.Sprintf(`{"items":[{"snippet":{"publishedAt":%q,"resourceId":{"videoId":"members0000"}}}]}`, published)), nil
+		}
+		return mock.Response(200, `{"items":[{"snippet":{"resourceId":{"videoId":"age00000000"}}},{"snippet":{"resourceId":{"videoId":"check000000"}}}]}`), nil
 	})}
 	yt, err := youtube.NewClientWithHTTPClient("key", metadata, h, nil)
 	is.NoErr(err)
@@ -119,7 +132,7 @@ func TestRestrictedMetadataStaysInPlaylistsAndHistoryOnly(t *testing.T) {
 	is.NoErr(err)
 	added, err := l.SyncYouTubePlaylist(ctx, playlist)
 	is.NoErr(err)
-	is.Equal(added, 1)
+	is.Equal(added, 2)
 	_, err = db.PatchViewState(ctx, "viewer", "members0000", database.ViewStatePatch{Progress: new(57), DeferMissingTV: true})
 	is.NoErr(err)
 	m := newTVMetadataImporter(db, yt)
@@ -136,6 +149,15 @@ func TestRestrictedMetadataStaysInPlaylistsAndHistoryOnly(t *testing.T) {
 	ids, err := db.GetCachedVideoIDs(ctx, cacheTestChannelID, 24)
 	is.NoErr(err)
 	is.Equal(len(ids), 0)
+	updated, err := l.RefreshChannelFeed(ctx, cacheTestChannelID)
+	is.NoErr(err)
+	is.True(!updated.IsZero())
+	public = true
+	imports, err := l.CacheChannelVideos(ctx, 3, cacheTestChannelID)
+	is.NoErr(err)
+	is.Equal(len(imports), 1)
+	is.Equal(imports[0].ID, "members0000")
+	is.Equal(imports[0].Type, "video")
 }
 
 func TestSyncYouTubePlaylistPreservesEditsDuringFetch(t *testing.T) {

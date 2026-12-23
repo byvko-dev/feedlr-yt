@@ -28,17 +28,18 @@ func (l *Library) CacheChannelVideos(ctx context.Context, limit int, channelIDs 
 			return nil, err
 		}
 
-		// Exclude successful imports, but retry failed videos from an overlapping window.
+		// Skip successful imports across the whole 50-item uploads page.
 		queryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		skip, err := l.DB.GetCachedVideoIDs(queryCtx, channelID, 24)
+		skip, err := l.DB.GetCachedVideoIDs(queryCtx, channelID, 50)
 		cancel()
 		if err != nil {
 			return nil, fmt.Errorf("find cached videos: %w", err)
 		}
-		// A new channel has no cutoff; doubling the age of a zero time overflows.
+		// Members-first uploads can open to everyone days after publication.
 		var since time.Time
 		if !channel.FeedUpdatedAt.IsZero() {
-			since = time.Now().Add(-2 * (time.Since(channel.FeedUpdatedAt) + time.Hour))
+			lookback := max(72*time.Hour, 2*(time.Since(channel.FeedUpdatedAt)+time.Hour))
+			since = time.Now().Add(-lookback)
 		}
 		videos, err := l.YouTube.GetPlaylistVideosContext(ctx, channel.UploadsPlaylistID, since, limit, skip...)
 		if err != nil && len(videos) == 0 {

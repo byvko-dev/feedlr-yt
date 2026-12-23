@@ -21,12 +21,25 @@ import (
 
 // Error is a stable failure returned by the core.
 type Error struct {
-	Code   string `json:"code"`
-	Status *int   `json:"status"`
+	Code           string `json:"code"`
+	Status         *int   `json:"status"`
+	alternateProxy bool
 }
 
 // Only report stable fields. Provider messages can contain request URLs.
 func (e *Error) Error() string { return "youtube core: " + e.Code }
+
+func (e *Error) Retryable() bool {
+	if e.Status == nil {
+		return e.Code == "network"
+	}
+	switch *e.Status {
+	case 403, 407, 429:
+		return e.alternateProxy
+	default:
+		return *e.Status >= 500
+	}
+}
 
 // Client bounds in-flight network calls. A canceled caller
 // cannot interrupt a synchronous call, which holds its slot until it exits.
@@ -69,6 +82,9 @@ func call[T any](ctx context.Context, c *Client, request map[string]any) (T, err
 	go func() {
 		defer func() { <-c.calls }()
 		data, err := invoke[T](request)
+		if failure, ok := err.(*Error); ok {
+			failure.alternateProxy = request["type"] != "player" && c.proxies.Len() > 1
+		}
 		done <- result{data, err}
 	}()
 
