@@ -57,7 +57,7 @@ func (c *Client) GetChannelUploads(ctx context.Context, playlistId string, uploa
 			}
 			group.Go(func() error {
 				details, err := c.GetVideoPlayerDetailsContext(ctx, id)
-				if errors.Is(err, errUnavailable) {
+				if errors.Is(err, ErrUnavailable) {
 					// A members-first upload can have a playlist title before the player supplies one.
 					if title := strings.TrimSpace(item.Snippet.Title); title != "" && !recheck {
 						cacheOnly <- Video{ID: id, Type: VideoTypeFailed, Title: title, PublishedAt: publishedAt}
@@ -88,7 +88,8 @@ func (c *Client) GetChannelUploads(ctx context.Context, playlistId string, uploa
 	err = load(batch, false)
 	c.recorder.ObserveYouTubeAPICall("data_v3", "playlist_video_details_batch", err)
 	// Rechecks stay eligible regardless of the cutoff. Give new uploads priority.
-	if len(retry) > 0 && len(videoDetails) < limit && batch.Err() == nil {
+	fresh := len(videoDetails)
+	if len(retry) > 0 && fresh < limit && batch.Err() == nil {
 		recheck, cancel := context.WithTimeout(batch, 5*time.Second)
 		recheckErr := load(recheck, true)
 		cancel()
@@ -108,10 +109,15 @@ func (c *Client) GetChannelUploads(ctx context.Context, playlistId string, uploa
 		hidden = append(hidden, item)
 	}
 
-	// Keep the latest entries and return them oldest first for the cache.
-	slices.SortFunc(videos, func(a, b Video) int {
+	byDate := func(a, b Video) int {
 		return cmp.Or(a.PublishedAt.Compare(b.PublishedAt), cmp.Compare(a.ID, b.ID))
-	})
+	}
+	if fresh < limit && len(videos) > limit {
+		// Only trim rechecks: the cutoff can make a dropped first-pass item unreachable.
+		slices.SortFunc(videos[fresh:], byDate)
+		videos = slices.Delete(videos, fresh, fresh+len(videos)-limit)
+	}
+	slices.SortFunc(videos, byDate)
 	if len(videos) > limit {
 		videos = videos[len(videos)-limit:]
 	}

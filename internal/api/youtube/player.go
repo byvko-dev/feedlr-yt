@@ -12,7 +12,7 @@ import (
 )
 
 var ErrLoginRequired = errors.New("login required")
-var errUnavailable = errors.New("youtube video unavailable")
+var ErrUnavailable = errors.New("youtube video unavailable")
 
 type VideoType string
 
@@ -116,7 +116,7 @@ func (c *Client) GetVideoPlayerDetailsContext(ctx context.Context, id string) (d
 	restricted := v.Availability.Status != "OK" && !offline
 	if strings.TrimSpace(v.Title) == "" || !channelIDPattern.MatchString(v.ChannelID) {
 		if restricted {
-			return nil, errUnavailable
+			return nil, ErrUnavailable
 		}
 		return nil, errors.New("incomplete youtube video metadata")
 	}

@@ -77,11 +77,11 @@ func TestRestrictedDetailsRemainUsableForHistory(t *testing.T) {
 	if err != nil || details.Title != v.Title || details.ChannelID != v.ChannelID || details.Duration != 77 {
 		t.Fatalf("missing history metadata: %+v, %v", details, err)
 	}
-	if timeline, err := c.GetVideoTimeline(t.Context(), v.ID, 77); !errors.Is(err, errUnavailable) || len(timeline.Chapters) != 0 {
+	if timeline, err := c.GetVideoTimeline(t.Context(), v.ID, 77); !errors.Is(err, ErrUnavailable) || len(timeline.Chapters) != 0 {
 		t.Fatalf("restricted timeline: %+v, %v", timeline, err)
 	}
 	v.Title = ""
-	if got, err := c.GetVideoPlayerDetailsContext(t.Context(), v.ID); got != nil || !errors.Is(err, errUnavailable) {
+	if got, err := c.GetVideoPlayerDetailsContext(t.Context(), v.ID); got != nil || !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("incomplete refusal: %+v, %v", got, err)
 	}
 }
@@ -155,6 +155,12 @@ func TestPlaylistKeepsGoodVideosAcrossFailuresAndRefusals(t *testing.T) {
 	got, err := c.GetPlaylistVideosContext(t.Context(), "uploads", time.Time{}, 2, "skip0000000")
 	if !errors.Is(err, failed) || len(got) != 2 || got[0].ID != "brief000000" || got[0].Duration != 42 || got[1].ID != "newer000000" {
 		t.Fatalf("partial batch: %+v, %v", got, err)
+	}
+	// Only the rechecks remain eligible once the cutoff advances.
+	got, _, err = c.GetChannelUploads(t.Context(), "uploads", time.Time{}, 2,
+		[]string{"skip0000000", "failed00000"}, []string{"newer000000", "brief000000"})
+	if err != nil || len(got) != 2 || got[0].ID != "older000000" || got[1].ID != "newer000000" {
+		t.Fatalf("rechecks displaced a new upload: %+v, %v", got, err)
 	}
 }
 

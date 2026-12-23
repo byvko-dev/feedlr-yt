@@ -14,6 +14,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 	"unsafe"
 
 	"github.com/cufee/feedlr-yt/internal/netproxy"
@@ -78,12 +79,21 @@ func call[T any](ctx context.Context, c *Client, request map[string]any) (T, err
 		<-c.calls
 		return zero, err
 	}
+	alternateProxy := request["type"] != "player" && c.proxies.Len() > 1
+	if deadline, ok := ctx.Deadline(); ok {
+		budget := time.Until(deadline)
+		if request["type"] == "video" && alternateProxy {
+			// Leave time to rotate away from a stalled watch-page proxy.
+			budget = min(budget, 5*time.Second)
+		}
+		request["timeout_ms"] = max(1, budget.Milliseconds())
+	}
 	done := make(chan result, 1)
 	go func() {
 		defer func() { <-c.calls }()
 		data, err := invoke[T](request)
 		if failure, ok := err.(*Error); ok {
-			failure.alternateProxy = request["type"] != "player" && c.proxies.Len() > 1
+			failure.alternateProxy = alternateProxy
 		}
 		done <- result{data, err}
 	}()

@@ -162,6 +162,32 @@ func TestChapterCachePreservesStoryboardsWithoutChapters(t *testing.T) {
 	})
 }
 
+func TestChapterRetriesKeepExistingPreviewSheetsUntilExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache := newChapterCache(t.Context(), nil)
+		calls := 0
+		cache.load = func(context.Context, string, float64, string) (youtube.VideoTimeline, error) {
+			calls++
+			if calls == 1 {
+				return youtube.VideoTimeline{Storyboard: &youtube.Storyboard{Sheets: []string{"sheet"}}}, errors.New("missing watch page")
+			}
+			return youtube.VideoTimeline{}, context.DeadlineExceeded
+		}
+		cache.get(t.Context(), "video", 60, "")
+		time.Sleep(time.Minute)
+		if cache.peek("video").Storyboard == nil {
+			t.Fatal("a viewer still scrubbing lost the preview sheets")
+		}
+		if cache.get(t.Context(), "video", 60, "").Storyboard == nil || calls != 2 {
+			t.Fatal("expected to retry missing chapters without losing the previews")
+		}
+		time.Sleep(6*time.Hour - time.Minute)
+		if cache.peek("video").Storyboard != nil {
+			t.Fatal("retry extended the life of expired sheets")
+		}
+	})
+}
+
 func TestChapterRouteReturnsCachedStoryboardWithoutChapters(t *testing.T) {
 	cache := newChapterCache(t.Context(), nil)
 	var calls int

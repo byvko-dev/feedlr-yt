@@ -47,7 +47,7 @@ func (c *Client) GetVideoTimeline(ctx context.Context, videoID string, duration 
 		return timeline, err
 	}
 	if v.IsPrivate || v.Availability.Status != "OK" {
-		return timeline, errUnavailable
+		return timeline, ErrUnavailable
 	}
 	timeline.Chapters = chapters(v.Chapters, duration)
 	if v.Storyboard != nil {
