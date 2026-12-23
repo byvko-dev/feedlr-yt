@@ -1,4 +1,4 @@
-// Package core calls youtube-tv-core's public player and metadata APIs.
+// Package core calls youtube-tv-core's public player API.
 package core
 
 /*
@@ -14,43 +14,32 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"time"
 	"unsafe"
-
-	"github.com/cufee/feedlr-yt/internal/netproxy"
 )
 
 // Error is a stable failure returned by the core.
 type Error struct {
-	Code           string `json:"code"`
-	Status         *int   `json:"status"`
-	alternateProxy bool
+	Code    string `json:"code"`
+	Message string `json:"message"`
+	Status  *int   `json:"status"`
 }
 
-// Only report stable fields. Provider messages can contain request URLs.
-func (e *Error) Error() string { return "youtube core: " + e.Code }
+func (e *Error) Error() string { return e.Message }
 
-func (e *Error) Retryable() bool {
-	if e.Status == nil {
-		return e.Code == "network"
-	}
-	switch *e.Status {
-	case 403, 407, 429:
-		return e.alternateProxy
-	default:
-		return *e.Status >= 500
-	}
+type answer struct {
+	OK     bool            `json:"ok"`
+	Result json.RawMessage `json:"result"`
+	Error  *Error          `json:"error"`
 }
 
-// Client bounds in-flight network calls. A canceled caller
+// Client bounds actual C calls per playback service. A canceled caller
 // cannot interrupt a synchronous call, which holds its slot until it exits.
 type Client struct {
-	calls   chan struct{}
-	proxies *netproxy.ProxyPool
+	calls chan struct{}
 }
 
-func NewClient(proxies *netproxy.ProxyPool) *Client {
-	return &Client{calls: make(chan struct{}, 10), proxies: proxies}
+func NewClient() *Client {
+	return &Client{calls: make(chan struct{}, 10)}
 }
 
 // Player resolves one video anonymously. baseURL is intended for loopback tests and is empty in
@@ -61,81 +50,51 @@ func (c *Client) Player(ctx context.Context, videoID, baseURL string) (json.RawM
 	if baseURL != "" {
 		request["config"] = map[string]any{"auth_base_url": baseURL}
 	}
-	return call[json.RawMessage](ctx, c, request)
-}
+	encoded, err := json.Marshal(request)
+	if err != nil {
+		return nil, err
+	}
 
-func call[T any](ctx context.Context, c *Client, request map[string]any) (T, error) {
-	var zero T
 	type result struct {
-		data T
+		data json.RawMessage
 		err  error
 	}
+	done := make(chan result, 1)
 	select {
 	case c.calls <- struct{}{}:
 	case <-ctx.Done():
-		return zero, ctx.Err()
+		return nil, ctx.Err()
 	}
-	if err := ctx.Err(); err != nil {
-		<-c.calls
-		return zero, err
-	}
-	alternateProxy := request["type"] != "player" && c.proxies.Len() > 1
-	if deadline, ok := ctx.Deadline(); ok {
-		budget := time.Until(deadline)
-		if request["type"] == "video" && alternateProxy {
-			// Leave time to rotate away from a stalled watch-page proxy.
-			budget = min(budget, 5*time.Second)
-		}
-		request["timeout_ms"] = max(1, budget.Milliseconds())
-	}
-	done := make(chan result, 1)
 	go func() {
 		defer func() { <-c.calls }()
-		data, err := invoke[T](request)
-		if failure, ok := err.(*Error); ok {
-			failure.alternateProxy = alternateProxy
+		input := C.CString(string(encoded))
+		defer C.free(unsafe.Pointer(input))
+		output := C.yttv_player_call(input)
+		if output == nil {
+			done <- result{err: fmt.Errorf("youtube core returned no response")}
+			return
 		}
-		done <- result{data, err}
+		defer C.yttv_string_free(output)
+		var response answer
+		if err := json.Unmarshal([]byte(C.GoString(output)), &response); err != nil {
+			done <- result{err: err}
+			return
+		}
+		if !response.OK {
+			if response.Error != nil {
+				done <- result{err: response.Error}
+			} else {
+				done <- result{err: fmt.Errorf("youtube core refused the request")}
+			}
+			return
+		}
+		done <- result{data: response.Result}
 	}()
 
 	select {
 	case <-ctx.Done():
-		return zero, ctx.Err()
+		return nil, ctx.Err()
 	case result := <-done:
 		return result.data, result.err
 	}
-}
-
-func invoke[T any](request map[string]any) (T, error) {
-	var response struct {
-		OK     bool   `json:"ok"`
-		Result T      `json:"result"`
-		Error  *Error `json:"error"`
-	}
-	encoded, err := json.Marshal(request)
-	if err != nil {
-		return response.Result, err
-	}
-	input := C.CString(string(encoded))
-	defer C.free(unsafe.Pointer(input))
-	var output *C.char
-	if request["type"] == "player" {
-		output = C.yttv_player_call(input)
-	} else {
-		output = C.yttv_control_call(input)
-	}
-	if output == nil {
-		return response.Result, fmt.Errorf("youtube core returned no response")
-	}
-	defer C.yttv_string_free(output)
-	if err := json.Unmarshal([]byte(C.GoString(output)), &response); err != nil {
-		return response.Result, err
-	}
-	if !response.OK {
-		if response.Error != nil {
-			return response.Result, response.Error
-		}
-		return response.Result, fmt.Errorf("youtube core refused the request")
-	}
-	return response.Result, nil
 }

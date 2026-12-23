@@ -15,7 +15,6 @@ type VideosClient interface {
 	GetVideoByID(ctx context.Context, id string, relations ...string) (*models.Video, error)
 	GetChannelVideos(ctx context.Context, channelIDs []string, filter string, limit int) ([]*models.Video, error)
 	GetCachedVideoIDs(ctx context.Context, channelID string, limit int) ([]string, error)
-	GetRestrictedVideoIDs(ctx context.Context, channelID string, limit int) ([]string, error)
 	UpsertVideos(ctx context.Context, videos ...*models.Video) error
 }
 
@@ -38,7 +37,7 @@ func (c *postgresClient) GetChannelVideos(ctx context.Context, channelIDs []stri
 	case "streams":
 		query = query.WhereIn("type", []string{"live_stream", "upcoming_stream", "stream_recording"})
 	default:
-		query = query.WhereNotIn("type", []string{"private", "short", "failed"})
+		query = query.WhereNotIn("type", []string{"private", "short"})
 	}
 	if limit > 0 {
 		query = query.Limit(limit)
@@ -48,12 +47,6 @@ func (c *postgresClient) GetChannelVideos(ctx context.Context, channelIDs []stri
 
 func (c *postgresClient) GetCachedVideoIDs(ctx context.Context, channelID string, limit int) ([]string, error) {
 	return newestVideos().WhereEq("channel_id", channelID).WhereNe("type", "failed").
-		WhereRaw("(published_at <> ? OR type = 'short')", time.Time{}).
-		Limit(limit).Pluck[string](c.context(ctx), "id")
-}
-
-func (c *postgresClient) GetRestrictedVideoIDs(ctx context.Context, channelID string, limit int) ([]string, error) {
-	return newestVideos().WhereEq("channel_id", channelID).WhereEq("type", "failed").
 		Limit(limit).Pluck[string](c.context(ctx), "id")
 }
 
@@ -68,24 +61,16 @@ func (c *postgresClient) UpsertVideos(ctx context.Context, videos ...*models.Vid
 		if v.CreatedAt.IsZero() {
 			v.CreatedAt = v.UpdatedAt
 		}
-		// TV and channel imports can supply complementary metadata on different replicas.
+		// A refresh must keep the original creation time, including on the caller's model.
 		err := db.SelectOneInto(ctx, v, `
 			INSERT INTO videos (id, created_at, updated_at, title, description, duration, published_at, private, type, media_url, channel_id)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT (id) DO UPDATE SET
 				updated_at = excluded.updated_at, title = excluded.title, description = excluded.description,
-				duration = CASE WHEN excluded.type <> 'podcast_episode' AND excluded.duration = 0
-					THEN videos.duration ELSE excluded.duration END,
-				published_at = CASE WHEN excluded.type <> 'podcast_episode' AND excluded.published_at = ?
-					THEN videos.published_at ELSE excluded.published_at END,
-				type = CASE WHEN videos.type = 'short' AND excluded.type = 'video' THEN 'short' ELSE excluded.type END,
-				private = excluded.private, media_url = excluded.media_url, channel_id = excluded.channel_id
-			WHERE excluded.type <> 'failed' OR videos.type = 'failed'
-			RETURNING created_at, duration, published_at, type`, v.ID, v.CreatedAt, v.UpdatedAt, v.Title, v.Description,
-			v.Duration, v.PublishedAt, v.Private, v.Type, v.MediaURL, v.ChannelID, time.Time{})
-		if v.Type == "failed" && IsErrNotFound(err) {
-			continue // Another importer already stored usable metadata.
-		}
+				duration = excluded.duration, published_at = excluded.published_at, private = excluded.private,
+				type = excluded.type, media_url = excluded.media_url, channel_id = excluded.channel_id
+			RETURNING created_at`, v.ID, v.CreatedAt, v.UpdatedAt, v.Title, v.Description, v.Duration,
+			v.PublishedAt, v.Private, v.Type, v.MediaURL, v.ChannelID)
 		if err != nil {
 			return err
 		}

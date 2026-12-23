@@ -17,7 +17,7 @@ import (
 	"github.com/cufee/feedlr-yt/internal/api/podcastindex"
 	"github.com/cufee/feedlr-yt/internal/api/sponsorblock"
 	"github.com/cufee/feedlr-yt/internal/api/youtube"
-	"github.com/cufee/feedlr-yt/internal/api/youtube/core"
+	"github.com/cufee/feedlr-yt/internal/api/youtube/auth"
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/database/migrations"
 	"github.com/cufee/feedlr-yt/internal/logic"
@@ -105,9 +105,15 @@ func start(ctx context.Context, options laravel.Options) error {
 		Sponsor:  sponsorblock.NewClient(env.String("SPONSORBLOCK_API_URL"), transport),
 		Podcasts: logic.NewPodcastsWithTransport(index, openrouter.NewFromEnvironment(transport), recorder, transport),
 	}
+	var device *auth.Client
 	if key := env.String("YOUTUBE_API_KEY"); key != "" {
 		client := pool.NewYouTubeHTTPClient(15 * time.Second)
-		library.YouTube, err = youtube.NewClientWithHTTPClient(key, core.NewClient(pool), client, recorder)
+		device, err = auth.NewClientWithHTTPClient(store, client, recorder)
+		if err != nil {
+			return err
+		}
+		defer device.Close()
+		library.YouTube, err = youtube.NewClientWithHTTPClient(key, device, client, recorder)
 		if err != nil {
 			return err
 		}
@@ -153,6 +159,18 @@ func start(ctx context.Context, options laravel.Options) error {
 	}
 	if err := conn.Pool().PingContext(ctx); err != nil {
 		return err
+	}
+	if device != nil {
+		done, err := device.Authenticate(ctx, env.Bool("YOUTUBE_API_SKIP_AUTH_CACHE", false))
+		if err != nil {
+			return err
+		}
+		go func() {
+			<-done
+			if ctx.Err() == nil && device.AuthStatus() != auth.AuthStatusAuthenticated {
+				slog.Warn("YouTube device authorization expired")
+			}
+		}()
 	}
 	if tasks.Standalone {
 		return app.Run(ctx)

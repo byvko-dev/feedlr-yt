@@ -43,10 +43,9 @@ share those instances. Laravel's request guard reads Feedlr's existing
 Copy `.env.example` to `.env` and fill in the API credentials. Feedlr stores
 its data in Postgres; `docker compose up -d db` starts one that matches the
 example `DATABASE_URL`.
-Feedlr uses youtube-tv-core through cgo for anonymous video and channel
-metadata, chapter markers, scrub previews and playback. Set
-`NATIVE_PLAYBACK_ENABLED="true"` to play videos natively. Feedlr proxies
-playlists and media to hls.js under the viewer's session.
+Set `NATIVE_PLAYBACK_ENABLED="true"` to play videos natively. Feedlr links
+youtube-tv-core through cgo to resolve public YouTube HLS streams without an
+account. It proxies playlists and media to hls.js under the viewer's session.
 Install Rust and a C compiler locally. `task core` builds the pinned library
 before standalone Go commands. The Docker build includes both toolchains.
 
@@ -66,8 +65,7 @@ Notes:
 
 - YouTube playlist sync starts only when `YOUTUBE_OAUTH_CLIENT_ID`, `YOUTUBE_OAUTH_CLIENT_SECRET`, `YOUTUBE_OAUTH_REDIRECT_URL`, and `YOUTUBE_SYNC_ENCRYPTION_SECRET` are all set.
 - PodcastIndex credentials enable catalog search. Users can subscribe to a direct RSS feed URL without them.
-- Set `YOUTUBE_API_KEY` for YouTube imports and search. Only Data API requests use the key. Leave it empty to use podcasts and cached data.
-- Set `YOUTUBE_PROXY_URLS` to a comma-separated list of HTTP proxies for channel lookups, watch pages, artwork, Data API and TV remote requests. Player requests and playback stay direct.
+- Leave `YOUTUBE_API_KEY` empty to use podcasts and cached data. With a key, check the server logs for device authorization on first run.
 - Set `COOKIE_DOMAIN` to the public host, including any nonstandard port. It determines the passkey origin and the default `APP_URL`. `DB_MAX_CONNECTIONS` defaults to 10. Playlist sync needs at least two connections.
 
 ### 2. Production-style local run

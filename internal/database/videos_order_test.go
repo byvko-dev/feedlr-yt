@@ -51,26 +51,6 @@ func TestGetChannelVideosFiltersBeforeGlobalLimit(t *testing.T) {
 	ids, err := c.GetCachedVideoIDs(ctx, "one", 2)
 	is.NoErr(err)
 	is.Equal(ids, []string{"private", "c"})
-	// TV history can arrive before the watch page provides a date.
-	is.NoErr(c.UpsertVideos(ctx,
-		&models.Video{ID: "undated", ChannelID: "two", Type: "stream_recording", Duration: 3600},
-		&models.Video{ID: "undated-private", ChannelID: "two", Type: "private"},
-		&models.Video{ID: "undated-short", ChannelID: "two", Type: "short"},
-	))
-	ids, err = c.GetCachedVideoIDs(ctx, "two", 50)
-	is.NoErr(err)
-	is.Equal(ids, []string{"short", "stream", "undated-short"})
-	degraded := &models.Video{ID: "undated-short", ChannelID: "two", Type: "video"}
-	is.NoErr(c.UpsertVideos(ctx, degraded))
-	is.Equal(degraded.Type, "short")
-	refresh := &models.Video{ID: "undated", ChannelID: "two", Type: "stream_recording", PublishedAt: later}
-	is.NoErr(c.UpsertVideos(ctx, refresh))
-	is.Equal(refresh.Duration, int64(3600))
-	is.NoErr(c.UpsertVideos(ctx, &models.Video{ID: "undated", ChannelID: "two", Type: "stream_recording"}))
-	stored, err := c.GetVideoByID(ctx, "undated")
-	is.NoErr(err)
-	is.True(stored.PublishedAt.Equal(later))
-	is.Equal(stored.Duration, int64(3600))
 }
 
 func TestVideoAndViewUpsertsKeepOriginalIdentityAndCreationTime(t *testing.T) {
@@ -82,11 +62,8 @@ func TestVideoAndViewUpsertsKeepOriginalIdentityAndCreationTime(t *testing.T) {
 	refresh := &models.Video{ID: "video", ChannelID: "channel", Type: "video", Title: "refreshed"}
 	is.NoErr(c.UpsertVideos(ctx, refresh))
 	is.True(refresh.CreatedAt.Equal(created))
-	// A slower import on another replica can still be seeing a refusal.
-	is.NoErr(c.UpsertVideos(ctx, &models.Video{ID: "video", ChannelID: "channel", Type: "failed", Title: "restricted"}))
 	video, err := c.GetVideoByID(ctx, "video", "channel")
 	is.NoErr(err)
-	is.Equal(video.Type, "video")
 	is.Equal(video.Title, "refreshed")
 	is.Equal(video.Channel.ID, "channel")
 	is.True(video.CreatedAt.Equal(created))

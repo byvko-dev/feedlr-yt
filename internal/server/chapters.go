@@ -15,7 +15,6 @@ import (
 
 type chapterCacheEntry struct {
 	timeline youtube.VideoTimeline
-	retryAt  time.Time
 	expires  time.Time
 }
 
@@ -50,23 +49,15 @@ func newChapterCache(ctx context.Context, yt *youtube.Client) *chapterCache {
 
 func (cache *chapterCache) get(ctx context.Context, id string, duration float64, description string) youtube.VideoTimeline {
 	cache.mu.Lock()
-	now := time.Now()
-	if entry := cache.entries[id]; entry.expires.After(now) && (entry.retryAt.IsZero() || entry.retryAt.After(now)) {
+	if entry, ok := cache.entries[id]; ok && entry.expires.After(time.Now()) {
 		cache.mu.Unlock()
 		return entry.timeline
-	}
-	fallback := func() youtube.VideoTimeline {
-		cached := cache.peek(id)
-		if len(cached.Chapters) == 0 {
-			cached.Chapters = youtube.ChaptersFromDescription(id, description, duration)
-		}
-		return cached
 	}
 	flight, ok := cache.flights[id]
 	if !ok {
 		if len(cache.flights) >= 8 {
 			cache.mu.Unlock()
-			return fallback()
+			return youtube.VideoTimeline{Chapters: youtube.ChaptersFromDescription(description, duration)}
 		}
 		flight = &chapterFlight{done: make(chan struct{})}
 		cache.flights[id] = flight
@@ -75,7 +66,7 @@ func (cache *chapterCache) get(ctx context.Context, id string, duration float64,
 	cache.mu.Unlock()
 	select {
 	case <-ctx.Done():
-		return fallback()
+		return youtube.VideoTimeline{Chapters: youtube.ChaptersFromDescription(description, duration)}
 	case <-flight.done:
 		return flight.timeline
 	}
@@ -86,27 +77,17 @@ func (cache *chapterCache) fetch(id string, duration float64, description string
 	defer cancel()
 	timeline, err := cache.load(ctx, id, duration, description)
 	if len(timeline.Chapters) == 0 {
-		timeline.Chapters = youtube.ChaptersFromDescription(id, description, duration)
+		timeline.Chapters = youtube.ChaptersFromDescription(description, duration)
+	}
+	ttl := 6 * time.Hour
+	if err != nil {
+		ttl = time.Minute
+	} else if len(timeline.Chapters) == 0 && timeline.Storyboard == nil {
+		ttl = time.Hour
 	}
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
-	now := time.Now()
-	previous, cached := cache.entries[id]
-	entry := chapterCacheEntry{timeline: timeline, expires: now.Add(6 * time.Hour)}
-	if err != nil {
-		// Retry missing chapters without breaking previews in an open player.
-		entry.retryAt = now.Add(time.Minute)
-		if timeline.Storyboard == nil {
-			entry.expires = entry.retryAt
-			if !errors.Is(err, youtube.ErrUnavailable) && previous.expires.After(now) && previous.timeline.Storyboard != nil {
-				entry.timeline.Storyboard = previous.timeline.Storyboard
-				entry.expires = previous.expires
-			}
-		}
-	} else if len(timeline.Chapters) == 0 && timeline.Storyboard == nil {
-		entry.expires = now.Add(time.Hour)
-	}
-	if !cached && len(cache.entries) >= 256 {
+	if len(cache.entries) >= 256 {
 		var oldestID string
 		var oldest time.Time
 		for key, entry := range cache.entries {
@@ -116,8 +97,8 @@ func (cache *chapterCache) fetch(id string, duration float64, description string
 		}
 		delete(cache.entries, oldestID)
 	}
-	cache.entries[id] = entry
-	flight.timeline = entry.timeline
+	cache.entries[id] = chapterCacheEntry{timeline: timeline, expires: time.Now().Add(ttl)}
+	flight.timeline = timeline
 	delete(cache.flights, id)
 	close(flight.done)
 }

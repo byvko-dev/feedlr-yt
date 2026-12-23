@@ -3,6 +3,7 @@ package youtube
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -22,6 +23,30 @@ type Video struct {
 	Thumbnail   string
 	PublishedAt time.Time
 	Description string
+}
+
+func (v Video) isShort() bool {
+	if v.Type == VideoTypeShort {
+		return true
+	}
+	if v.Type != VideoTypeVideo || v.Duration <= 0 {
+		return false
+	}
+	if v.Duration <= 60 {
+		return true
+	}
+	// Shorts can be longer now; use explicit metadata markers to avoid false positives.
+	return v.Duration <= 180 && looksLikeShortsMetadata(v.Title, v.Description)
+}
+
+func looksLikeShortsMetadata(values ...string) bool {
+	for _, value := range values {
+		lower := strings.ToLower(value)
+		if strings.Contains(lower, "#shorts") || strings.Contains(lower, "#short") || strings.Contains(lower, "/shorts/") {
+			return true
+		}
+	}
+	return false
 }
 
 func channelURL(id string) string {

@@ -2,6 +2,7 @@ package logic
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -12,7 +13,7 @@ import (
 
 	"github.com/cufee/feedlr-yt/internal/api/rss"
 	"github.com/cufee/feedlr-yt/internal/api/youtube"
-	"github.com/cufee/feedlr-yt/internal/api/youtube/core"
+	"github.com/cufee/feedlr-yt/internal/api/youtube/auth"
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/database/models"
 	"github.com/cufee/feedlr-yt/tests/mock"
@@ -116,33 +117,35 @@ func TestCacheChannelVideosInterruptedRefreshRetriesFirstImport(t *testing.T) {
 	l := podcastLogicFixture(t)
 	db, ctx := l.DB, t.Context()
 	is.NoErr(db.UpsertChannel(ctx, &models.Channel{ID: cacheTestChannelID}))
+	err := db.UpsertConfiguration(ctx, models.AppConfiguration{ID: "youtube-oauth-store", Version: 1, Data: []byte(`{"token":{"Refresh":"refresh"}}`)})
+	is.NoErr(err)
 	httpClient := &http.Client{Transport: mock.Transport(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Path != "/youtube/v3/playlistItems" {
+		var body string
+		switch r.URL.Path {
+		case "/o/oauth2/token":
+			body = `{"access_token":"token","expires_in":3600}`
+		case "/youtube/v3/playlistItems":
+			// A never-refreshed channel must include uploads older than the overlap window.
+			body = `{"items":[{"snippet":{"title":"Video","publishedAt":"2020-01-01T00:00:00Z","resourceId":{"videoId":"first"}}}]}`
+		case "/sw.js_data":
+			device := make([]any, 17)
+			device[16] = "version"
+			data, _ := json.Marshal([]any{[]any{nil, nil, []any{[]any{device}, "web-key"}}})
+			body = ")]}'" + string(data)
+		case "/youtubei/v1/player":
+			body = `{"streamingData":{"formats":[{"approxDurationMs":"600000"}]}}`
+		default:
 			return nil, fmt.Errorf("unexpected request: %s", r.URL.Path)
 		}
-		// All uploads predate the overlap window after a successful refresh.
-		return mock.Response(http.StatusOK, `{"items":[
-			{"snippet":{"publishedAt":"2020-01-01T00:00:00Z","resourceId":{"videoId":"first000000"}}},
-			{"snippet":{"publishedAt":"2019-12-21T00:00:00Z","resourceId":{"videoId":"age00000000"}}},
-			{"snippet":{"publishedAt":"2019-12-01T00:00:00Z","resourceId":{"videoId":"older000000"}}}
-		]}`), nil
+		return mock.Response(http.StatusOK, body), nil
 	})}
-	var attempts atomic.Int32
-	metadata := mock.Metadata{GetVideo: func(_ context.Context, id string) (core.Video, error) {
-		v := core.Video{ID: id, Title: "Video", ChannelID: cacheTestChannelID}
-		v.Availability.Status = "OK"
-		if id == "age00000000" {
-			v.Availability.Status = "LOGIN_REQUIRED"
-			v.Availability.Reason = "Sign in to confirm your age"
-		}
-		if id == "older000000" && attempts.Add(1) <= 2 {
-			v.Availability.Status = "LOGIN_REQUIRED"
-			v.Availability.Messages = []string{"Sign in to confirm you’re not a bot"}
-		}
-		return v, nil
-	}}
-	var err error
-	l.YouTube, err = youtube.NewClientWithHTTPClient("key", metadata, httpClient, nil)
+	session, err := auth.NewClientWithHTTPClient(db, httpClient, nil)
+	is.NoErr(err)
+	defer session.Close()
+	done, err := session.Authenticate(ctx, false)
+	is.NoErr(err)
+	<-done
+	l.YouTube, err = youtube.NewClientWithHTTPClient("key", session, httpClient, nil)
 	is.NoErr(err)
 
 	l.DB = interruptedVideoRefresh{db}
@@ -153,20 +156,10 @@ func TestCacheChannelVideosInterruptedRefreshRetriesFirstImport(t *testing.T) {
 	is.True(channel.FeedUpdatedAt.IsZero())
 
 	l.DB = db
-	updated, err := l.RefreshChannelFeed(ctx, cacheTestChannelID)
-	is.NoErr(err)
-	is.True(updated.IsZero())
-	ids, err := db.GetCachedVideoIDs(ctx, cacheTestChannelID, 3)
-	is.NoErr(err)
-	is.Equal(ids, []string{"first000000"})
-	channel, err = db.GetChannel(ctx, cacheTestChannelID)
-	is.NoErr(err)
-	is.True(channel.FeedUpdatedAt.IsZero())
-
 	videos, err := l.CacheChannelVideos(ctx, 3, cacheTestChannelID)
 	is.NoErr(err)
 	is.Equal(len(videos), 1)
-	is.Equal(videos[0].ID, "older000000")
+	is.Equal(videos[0].ID, "first")
 	channel, err = db.GetChannel(ctx, cacheTestChannelID)
 	is.NoErr(err)
 	is.True(!channel.FeedUpdatedAt.IsZero())

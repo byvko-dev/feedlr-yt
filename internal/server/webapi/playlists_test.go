@@ -9,9 +9,9 @@ import (
 	"testing"
 
 	"github.com/cufee/feedlr-yt/internal/api/youtube"
+	"github.com/cufee/feedlr-yt/internal/api/youtube/auth"
 	"github.com/cufee/feedlr-yt/internal/database/models"
 	"github.com/cufee/feedlr-yt/internal/logic"
-	"github.com/cufee/feedlr-yt/tests/mock"
 	"go.laravel.com/db"
 )
 
@@ -50,7 +50,7 @@ func TestAPIPlaylistImportAndSyncMissingDestination(t *testing.T) {
 				}
 				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
 			})
-			yt, err := youtube.NewClientWithHTTPClient("test", mock.Metadata{}, &http.Client{Transport: transport}, nil)
+			yt, err := youtube.NewClientWithHTTPClient("test", &auth.Client{}, &http.Client{Transport: transport}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

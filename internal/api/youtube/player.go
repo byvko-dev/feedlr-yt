@@ -3,16 +3,12 @@ package youtube
 import (
 	"context"
 	"errors"
-	"slices"
-	"strings"
 	"time"
 
-	"github.com/cufee/feedlr-yt/internal/api/youtube/core"
 	"github.com/sethvargo/go-retry"
 )
 
 var ErrLoginRequired = errors.New("login required")
-var ErrUnavailable = errors.New("youtube video unavailable")
 
 type VideoType string
 
@@ -29,10 +25,45 @@ const (
 
 type VideoDetails struct {
 	Video
-	ChannelID         string `json:"channelId"`
-	ChannelTitle      string `json:"channelTitle"`
-	Duration          int    `json:"duration"`
-	PublishedDateOnly bool   `json:"-"`
+	ChannelID    string `json:"channelId"`
+	ChannelTitle string `json:"channelTitle"`
+	Duration     int    `json:"duration"`
+}
+
+type Microformat struct {
+	PlayerMicroformatRenderer PlayerMicroformatRenderer `json:"playerMicroformatRenderer"`
+}
+type PlayerMicroformatRenderer struct {
+	LengthSeconds     string `json:"lengthSeconds"`
+	ExternalChannelID string `json:"externalChannelId"`
+	PublishDate       string `json:"publishDate"`
+	OwnerChannelName  string `json:"ownerChannelName"`
+}
+type StreamingData struct {
+	Formats         []playerFormat `json:"formats"`
+	AdaptiveFormats []playerFormat `json:"adaptiveFormats"`
+}
+
+type playerFormat struct {
+	Width            int    `json:"width"`
+	Height           int    `json:"height"`
+	ApproxDurationMs string `json:"approxDurationMs"`
+}
+
+type Thumbnail struct {
+	Thumbnails []struct {
+		URL string `json:"url"`
+	} `json:"thumbnails"`
+}
+type PlayerVideoDetails struct {
+	Title            string `json:"title"`
+	LengthSeconds    string `json:"lengthSeconds"`
+	ChannelID        string `json:"channelId"`
+	ShortDescription string `json:"shortDescription"`
+	Author           string `json:"author"`
+	IsPrivate        bool   `json:"isPrivate"`
+	IsLive           bool   `json:"isLive"`
+	IsLiveContent    bool   `json:"isLiveContent"`
 }
 
 // Pace starts, not in-flight requests. The per-client gate is idle when there
@@ -58,104 +89,27 @@ func (c *Client) waitForPlayer(ctx context.Context) error {
 	return nil
 }
 
-func (c *Client) video(ctx context.Context, id string) (core.Video, error) {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	var video core.Video
+// GetVideoPlayerDetailsContext fetches player metadata without using Data API v3.
+func (c *Client) GetVideoPlayerDetailsContext(ctx context.Context, videoId string) (*VideoDetails, error) {
+	var result *VideoDetails
 	b := retry.WithMaxRetries(3, retry.NewConstant(500*time.Millisecond))
 	err := retry.Do(ctx, b, func(ctx context.Context) error {
 		if err := c.waitForPlayer(ctx); err != nil {
 			return err
 		}
-		var err error
-		video, err = c.metadata.Video(ctx, id)
+		details, err := c.getDesktopPlayerDetailsContext(ctx, videoId)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		var failure *core.Error
-		if errors.As(err, &failure) && failure.Retryable() {
+		if err != nil {
+			if errors.Is(err, ErrLoginRequired) {
+				c.recorder.ObserveYouTubeAPICall("player", "bot_detection", err)
+			}
 			return retry.RetryableError(err)
 		}
-		return err
+		result = details
+		return nil
 	})
-	if err != nil {
-		return core.Video{}, err
-	}
-	if video.ID != id || video.Authenticated {
-		return core.Video{}, errors.New("unexpected youtube metadata response")
-	}
-	// The core returns a successful envelope even when YouTube refuses a video.
-	// Preserve explicit private state for refreshes, never its restricted details.
-	if video.IsPrivate {
-		return core.Video{ID: id, IsPrivate: true}, nil
-	}
-	if video.Availability.Status == "LOGIN_REQUIRED" {
-		// A bot check can clear on a later refresh. Age restrictions cannot.
-		for _, message := range append([]string{video.Availability.Reason}, video.Availability.Messages...) {
-			if strings.Contains(strings.ToLower(message), "not a bot") {
-				c.recorder.ObserveYouTubeAPICall("player", "bot_detection", ErrLoginRequired)
-				return core.Video{}, ErrLoginRequired
-			}
-		}
-	}
-	return video, nil
-}
-
-// GetVideoPlayerDetailsContext fetches player metadata without using Data API v3.
-func (c *Client) GetVideoPlayerDetailsContext(ctx context.Context, id string) (details *VideoDetails, err error) {
-	defer func() { c.recorder.ObserveYouTubeAPICall("player", "get_video_player_details", err) }()
-	v, err := c.video(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	if v.IsPrivate {
-		return &VideoDetails{Video: Video{ID: id, Type: VideoTypePrivate}}, nil
-	}
-	stream := v.IsLiveContent || v.ContentKind.Kind == "stream"
-	offline := v.Availability.Status == "LIVE_STREAM_OFFLINE" && (v.IsUpcoming || v.IsLive || stream)
-	restricted := v.Availability.Status != "OK" && !offline
-	if strings.TrimSpace(v.Title) == "" || !channelIDPattern.MatchString(v.ChannelID) {
-		if restricted {
-			return nil, ErrUnavailable
-		}
-		return nil, errors.New("incomplete youtube video metadata")
-	}
-	kind := VideoTypeVideo
-	switch {
-	case restricted:
-		// Keep public identity for playlists and history, not channel uploads.
-		kind = VideoTypeFailed
-	case v.IsLive:
-		kind = VideoTypeLiveStream
-	case v.IsUpcoming:
-		kind = VideoTypeUpcomingStream
-	case stream:
-		kind = VideoTypeStreamRecording
-	case v.ContentKind.Kind == "short":
-		kind = VideoTypeShort
-	case v.ContentKind.Kind == "unknown" && !slices.Contains(v.Sources, "watch_page"):
-		// A mismatched watch page can leave a Short with only its player data.
-		kind = VideoTypeFailed
-	}
-	var published time.Time
-	if v.PublishedAt != nil {
-		published = time.Unix(*v.PublishedAt, 0).UTC()
-	} else if v.PublishedDate != "" {
-		published, _ = time.Parse(time.DateOnly, v.PublishedDate)
-	}
-	// Feedlr uses zero for an unknown duration. Never use it to infer a kind.
-	var duration int
-	if v.DurationSeconds != nil {
-		duration = int(*v.DurationSeconds)
-	}
-	return &VideoDetails{
-		ChannelID: v.ChannelID, ChannelTitle: v.ChannelTitle, Duration: duration,
-		PublishedDateOnly: v.PublishedAt == nil && !published.IsZero(),
-		Video: Video{
-			ID: id, Type: kind, Title: v.Title, Description: v.Description,
-			PublishedAt: published, Duration: duration,
-			Thumbnail: "https://i.ytimg.com/vi/" + id + "/hqdefault.jpg",
-			URL:       "https://www.youtube.com/embed/" + id,
-		},
-	}, nil
+	c.recorder.ObserveYouTubeAPICall("player", "get_video_player_details", err)
+	return result, err
 }

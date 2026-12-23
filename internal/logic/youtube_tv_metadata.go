@@ -115,7 +115,7 @@ func (m *tvMetadataImporter) ensureVideo(ctx context.Context, videoID string) er
 	if err != nil {
 		return err
 	}
-	if details == nil || details.ID != videoID || strings.TrimSpace(details.ChannelID) == "" || strings.TrimSpace(details.Title) == "" || details.Type == youtube.VideoTypePrivate {
+	if details == nil || details.ID != videoID || strings.TrimSpace(details.ChannelID) == "" || strings.TrimSpace(details.Title) == "" || details.Type == youtube.VideoTypeFailed || details.Type == youtube.VideoTypePrivate {
 		return fmt.Errorf("player returned unavailable or incomplete video metadata")
 	}
 	if err := m.ensureChannel(ctx, details.ChannelID, details.ChannelTitle); err != nil {

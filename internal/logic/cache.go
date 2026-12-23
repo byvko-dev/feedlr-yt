@@ -10,7 +10,6 @@ import (
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/database/models"
 	"github.com/cufee/feedlr-yt/internal/metrics"
-	"github.com/cufee/feedlr-yt/internal/types"
 	"github.com/rs/zerolog/log"
 )
 
@@ -20,34 +19,33 @@ func (l *Library) CacheChannelVideos(ctx context.Context, limit int, channelIDs 
 		return nil, errors.New("at least 1 channel id is required")
 	}
 
+	var refreshed []string
 	for _, channelID := range channelIDs {
 		channelCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		channel, _, err := l.CacheChannel(channelCtx, channelID)
 		cancel()
 		if err != nil {
-			return updates, err
+			return nil, err
 		}
 
-		// A members-first upload can open to everyone weeks after publication.
+		// Exclude successful imports, but retry failed videos from an overlapping window.
 		queryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		skip, err := l.DB.GetCachedVideoIDs(queryCtx, channelID, 50)
-		var retry []string
-		if err == nil {
-			retry, err = l.DB.GetRestrictedVideoIDs(queryCtx, channelID, 50)
-		}
+		skip, err := l.DB.GetCachedVideoIDs(queryCtx, channelID, 24)
 		cancel()
 		if err != nil {
-			return updates, fmt.Errorf("find cached videos: %w", err)
+			return nil, fmt.Errorf("find cached videos: %w", err)
 		}
+		// A new channel has no cutoff; doubling the age of a zero time overflows.
 		var since time.Time
 		if !channel.FeedUpdatedAt.IsZero() {
-			lookback := max(72*time.Hour, 2*(time.Since(channel.FeedUpdatedAt)+time.Hour))
-			since = time.Now().Add(-lookback)
+			since = time.Now().Add(-2 * (time.Since(channel.FeedUpdatedAt) + time.Hour))
 		}
-		videos, hidden, fetchErr := l.YouTube.GetChannelUploads(ctx, channel.UploadsPlaylistID, since, limit, skip, retry)
-		var rows []*models.Video
-		for _, video := range append(videos, hidden...) {
-			rows = append(rows, &models.Video{
+		videos, err := l.YouTube.GetPlaylistVideosContext(ctx, channel.UploadsPlaylistID, since, limit, skip...)
+		if err != nil {
+			return nil, fmt.Errorf("get playlist videos: %w", err)
+		}
+		for _, video := range videos {
+			updates = append(updates, &models.Video{
 				ChannelID:   channelID,
 				ID:          video.ID,
 				Type:        string(video.Type),
@@ -55,36 +53,30 @@ func (l *Library) CacheChannelVideos(ctx context.Context, limit int, channelIDs 
 				Duration:    int64(video.Duration),
 				Description: video.Description,
 				PublishedAt: video.PublishedAt,
+				Private:     video.Type == youtube.VideoTypePrivate,
 			})
 		}
-		added := 0
-		if len(rows) > 0 {
-			writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			err = l.DB.UpsertVideos(writeCtx, rows...)
-			cancel()
-			if err != nil {
-				return updates, fmt.Errorf("cache channel videos: %w", err)
-			}
-			for _, row := range rows {
-				if matchesFilter(youtube.VideoType(row.Type), types.VideoFilterAll) {
-					updates = append(updates, row)
-					added++
-				}
-			}
-			l.Metrics.AddVideoRefreshItems("cache_channel_videos", added)
+		if len(videos) > 0 {
+			refreshed = append(refreshed, channelID)
 		}
-		// Keep the old cutoff after a partial failure so we retry older uploads.
-		if fetchErr != nil && added == 0 {
-			return updates, fmt.Errorf("get playlist videos: %w", fetchErr)
-		}
-		if fetchErr != nil || added == 0 {
-			continue
-		}
+	}
+	if len(updates) == 0 {
+		return nil, nil
+	}
+
+	writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	err = l.DB.UpsertVideos(writeCtx, updates...)
+	cancel()
+	if err != nil {
+		return nil, fmt.Errorf("cache channel videos: %w", err)
+	}
+	l.Metrics.AddVideoRefreshItems("cache_channel_videos", len(updates))
+	for _, channelID := range refreshed {
 		updateCtx, cancel := context.WithTimeout(ctx, time.Second)
 		err = l.DB.SetChannelFeedUpdatedAt(updateCtx, channelID, time.Now())
 		cancel()
 		if err != nil {
-			return updates, err
+			return nil, err
 		}
 	}
 	return updates, nil

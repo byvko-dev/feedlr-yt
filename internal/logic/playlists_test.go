@@ -2,7 +2,6 @@ package logic
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -11,11 +10,10 @@ import (
 
 	"github.com/aarondl/null/v9"
 	"github.com/cufee/feedlr-yt/internal/api/youtube"
-	"github.com/cufee/feedlr-yt/internal/api/youtube/core"
+	"github.com/cufee/feedlr-yt/internal/api/youtube/auth"
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/database/dbtest"
 	"github.com/cufee/feedlr-yt/internal/database/models"
-	"github.com/cufee/feedlr-yt/tests/mock"
 	"github.com/matryer/is"
 	"go.laravel.com/db"
 	"go.laravel.com/db/postgres"
@@ -93,92 +91,6 @@ type playlistTransport func(*http.Request) (*http.Response, error)
 
 func (f playlistTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestRestrictedMetadataStaysInPlaylistsAndHistoryOnly(t *testing.T) {
-	is, ctx := is.New(t), t.Context()
-	db, err := database.NewPostgresClient(dbtest.URL(t))
-	is.NoErr(err)
-	defer db.Close()
-	_, err = db.CreateUser(ctx, "viewer", "viewer")
-	is.NoErr(err)
-	is.NoErr(db.UpsertChannel(ctx, &models.Channel{ID: cacheTestChannelID, Title: "Channel", Thumbnail: "avatar", UploadsPlaylistID: uploadsID}))
-	public := false
-	shortLookups := 0
-	metadata := mock.Metadata{GetVideo: func(_ context.Context, id string) (core.Video, error) {
-		v := core.Video{ID: id, Title: "Public title", ChannelID: cacheTestChannelID}
-		switch id {
-		case "age00000000":
-			v.Availability.Status = "LOGIN_REQUIRED"
-			v.Availability.Reason = "Sign in to confirm your age"
-		case "check000000":
-			v.Availability.Status = "CONTENT_CHECK_REQUIRED"
-		case "short000000":
-			shortLookups++
-			v.Availability.Status = "OK"
-			v.ContentKind.Kind = "short"
-		case "members0000", "members0001":
-			v.Availability.Status = "UNPLAYABLE"
-			if public {
-				v.Availability.Status = "OK"
-			} else if id == "members0001" {
-				v.Title, v.ChannelID = "", ""
-			}
-		}
-		return v, nil
-	}}
-	published := time.Now().Add(-7 * 24 * time.Hour).Format(time.RFC3339)
-	h := &http.Client{Transport: mock.Transport(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Query().Get("playlistId") == uploadsID {
-			return mock.Response(200, fmt.Sprintf(`{"items":[
-				{"snippet":{"publishedAt":%q,"resourceId":{"videoId":"short000000"}}},
-				{"snippet":{"publishedAt":%q,"resourceId":{"videoId":"members0000"}}},
-				{"snippet":{"publishedAt":%q,"title":"Early access","resourceId":{"videoId":"members0001"}}}
-			]}`, time.Now().Format(time.RFC3339), published, published)), nil
-		}
-		return mock.Response(200, `{"items":[{"snippet":{"resourceId":{"videoId":"age00000000"}}},{"snippet":{"resourceId":{"videoId":"check000000"}}}]}`), nil
-	})}
-	yt, err := youtube.NewClientWithHTTPClient("key", metadata, h, nil)
-	is.NoErr(err)
-	l := &Library{DB: db, YouTube: yt}
-	playlist, err := l.CreateImportedPlaylist(ctx, "viewer", "Playlist", "", "remote")
-	is.NoErr(err)
-	added, err := l.SyncYouTubePlaylist(ctx, playlist)
-	is.NoErr(err)
-	is.Equal(added, 2)
-	_, err = db.PatchViewState(ctx, "viewer", "members0000", database.ViewStatePatch{Progress: new(57), DeferMissingTV: true})
-	is.NoErr(err)
-	m := newTVMetadataImporter(db, yt)
-	defer m.shutdown()
-	m.dispatch()
-	m.tasks.Wait()
-	views, err := db.GetRecentUserViews(ctx, "viewer", "youtube", 1, 0)
-	is.NoErr(err)
-	is.Equal(len(views), 1)
-	is.True(views[0].Video != nil && views[0].Video.Title == "Public title" && views[0].Progress == 57)
-	page, err := l.GetChannelPageProps(ctx, "viewer", cacheTestChannelID)
-	is.NoErr(err)
-	is.Equal(len(page.Videos), 0)
-	ids, err := db.GetCachedVideoIDs(ctx, cacheTestChannelID, 24)
-	is.NoErr(err)
-	is.Equal(len(ids), 0)
-	updated, err := l.RefreshChannelFeed(ctx, cacheTestChannelID)
-	is.NoErr(err)
-	is.True(!updated.IsZero())
-	page, err = l.GetChannelPageProps(ctx, "viewer", cacheTestChannelID)
-	is.NoErr(err)
-	is.Equal(len(page.Videos), 0)
-	public = true
-	imports, err := l.CacheChannelVideos(ctx, 3, cacheTestChannelID)
-	is.NoErr(err)
-	is.Equal(shortLookups, 1)
-	is.Equal(len(imports), 2)
-	is.Equal(imports[0].ID, "members0000")
-	is.Equal(imports[1].ID, "members0001")
-	for _, video := range imports {
-		is.Equal(video.Type, "video")
-		is.Equal(video.Title, "Public title")
-	}
-}
-
 func TestSyncYouTubePlaylistPreservesEditsDuringFetch(t *testing.T) {
 	is := is.New(t)
 	db, err := database.NewPostgresClient(dbtest.URL(t))
@@ -215,7 +127,7 @@ func TestSyncYouTubePlaylistPreservesEditsDuringFetch(t *testing.T) {
 		]}`
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})}
-	library.YouTube, err = youtube.NewClientWithHTTPClient("test", mock.Metadata{}, httpClient, nil)
+	library.YouTube, err = youtube.NewClientWithHTTPClient("test", &auth.Client{}, httpClient, nil)
 	is.NoErr(err)
 
 	added, err := library.SyncYouTubePlaylist(ctx, playlist)

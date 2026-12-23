@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"net/http/httptest"
 	"sync"
 	"sync/atomic"
@@ -14,9 +13,7 @@ import (
 
 	"github.com/aarondl/null/v9"
 	"github.com/cufee/feedlr-yt/internal/api/youtube"
-	"github.com/cufee/feedlr-yt/internal/api/youtube/core"
 	"github.com/cufee/feedlr-yt/internal/database/models"
-	"github.com/cufee/feedlr-yt/tests/mock"
 	"go.laravel.com/db"
 )
 
@@ -262,26 +259,6 @@ func TestMediaMetadataRefreshPreservesCachedData(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestMediaRefreshKeepsPrecisePublishTime(t *testing.T) {
-	f := newFixture(t)
-	cached := cacheRefreshVideo(t, f, "video000001", "video", 7*time.Hour, 120)
-	metadata := mock.Metadata{GetVideo: func(_ context.Context, id string) (core.Video, error) {
-		v := core.Video{ID: id, Title: "New title", ChannelID: "UCYO_jab_esuFRV4b17AJtAw", PublishedDate: cached.PublishedAt.UTC().Format(time.DateOnly)}
-		v.Availability.Status = "OK"
-		return v, nil
-	}}
-	client, err := youtube.NewClientWithHTTPClient("test", metadata, &http.Client{}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.api.library.YouTube = client
-	f.request(t, "GET", "/media/"+cached.ID, "", "", "")
-	stored, err := f.db.GetVideoByID(t.Context(), cached.ID)
-	if err != nil || stored.Title != "New title" || !stored.PublishedAt.Equal(cached.PublishedAt) {
-		t.Fatalf("date-only refresh changed the upload time: %+v, %v", stored, err)
 	}
 }
 

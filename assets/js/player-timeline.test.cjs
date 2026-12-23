@@ -67,14 +67,6 @@ test('only sponsor timelines fill unchaptered gaps, including the tail after the
   ]);
 });
 
-test('an open final chapter uses the media duration when metadata had none', () => {
-  const chapters = [chapter(0, 42, 'Intro'), chapter(42, 42, 'Main')];
-  assert.deepEqual(blendTimeline(chapters, [], NaN), []);
-  assert.deepEqual(blendTimeline(chapters, [], 95).at(-1), {
-    start: 42, end: 95, title: 'Main', sponsor: false, chapterIndex: 1,
-  });
-});
-
 test('sponsor-only timelines wait for a finite duration, then clip the last interval', () => {
   const segments = [sponsor(5, 12)];
   for (const duration of [0, NaN, Infinity]) assert.deepEqual(blendTimeline([], segments, duration), []);

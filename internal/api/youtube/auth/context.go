@@ -1,0 +1,228 @@
+package auth
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math/rand"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/pkg/errors"
+)
+
+func (c *Client) GetContext(ctx context.Context) (*WebPlayerRequestContext, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if cached := c.webContext.Load(); cached != nil {
+		c.recorder.ObserveYouTubeOAuthCall("get_web_player_context_cache", nil)
+		return cached, nil
+	}
+	webContext, err := c.newWebPlayerRequestContext(ctx)
+	c.recorder.ObserveYouTubeOAuthCall("get_web_player_context", err)
+	if err != nil {
+		return nil, err
+	}
+	c.webContext.CompareAndSwap(nil, webContext)
+	return c.webContext.Load(), nil
+}
+
+func (c *Client) newWebPlayerRequestContext(ctx context.Context) (*WebPlayerRequestContext, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", youtubeBaseURL+"/sw.js_data", nil)
+	if err != nil {
+		return nil, err
+	}
+
+	tz, tzOffset := time.Now().Zone()
+	context := WebPlayerRequestContext{
+		VisitorID: randomString(11),
+		UserAgent: userAgents[rand.Intn(len(userAgents))],
+	}
+
+	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Accept-Language", "en-US")
+	req.Header.Set("Referer", youtubeBaseURL+"/sw.js")
+	req.Header.Set("User-Agent", context.UserAgent)
+	req.Header.Set("Cookie", fmt.Sprintf("PREF=tz=%s;VISITOR_INFO1_LIVE=%s;CONSENT=PENDING+%d",
+		strings.ReplaceAll(tz, "/", "."), context.VisitorID, 100+rand.Intn(900)))
+
+	res, err := c.http.Do(req)
+	c.recorder.ObserveYouTubeOAuthCall("fetch_sw_js_data", err)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+
+	if res.StatusCode != 200 {
+		return nil, errors.New("bad status code returned from /sw.js_data")
+	}
+
+	body, err := io.ReadAll(io.LimitReader(res.Body, 8<<20))
+	if err != nil {
+		return nil, err
+	}
+	if !strings.HasPrefix(string(body), ")]}'") {
+		return nil, errors.New("invalid JSPB response")
+	}
+	cleanBody := strings.TrimSpace(strings.TrimPrefix(string(body), ")]}'"))
+
+	var bodyData [][]any
+	err = json.Unmarshal([]byte(cleanBody), &bodyData)
+	c.recorder.ObserveYouTubeOAuthCall("decode_sw_js_data", err)
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to parse /sw.js_data body")
+	}
+
+	if len(bodyData) < 1 || len(bodyData[0]) < 3 {
+		return nil, errors.New("invalid body data received from /sw.js_data")
+	}
+	config, ok := bodyData[0][2].([]any)
+	if !ok || len(config) < 2 {
+		return nil, errors.New("invalid config received from /sw.js_data")
+	}
+
+	// get api key
+	context.ApiKey, ok = config[1].(string)
+	if !ok {
+		return nil, errors.New("invalid api key received from /sw.js_data")
+	}
+
+	// get device info
+	deviceInfoSlice, ok := config[0].([]any)
+	if !ok || len(deviceInfoSlice) < 1 {
+		return nil, errors.New("invalid deviceInfoSlice received from /sw.js_data")
+	}
+
+	deviceInfo, ok := deviceInfoSlice[0].([]any)
+	if !ok || len(deviceInfo) <= 16 {
+		return nil, errors.New("invalid deviceInfo received from /sw.js_data")
+	}
+
+	clientOverwrites := map[string]any{
+		"timeZone":         tz,
+		"browserVersion":   extractChromeVersion(context.UserAgent),
+		"remoteHost":       deviceInfo[3],
+		"visitorData":      deviceInfo[13],
+		"clientVersion":    deviceInfo[16],
+		"utcOffsetMinutes": int64(-tzOffset / 60),
+	}
+
+	if len(deviceInfo) > 61 {
+		if configInfo, ok := deviceInfo[61].([]any); ok && len(configInfo) > 0 {
+			clientOverwrites["configInfo"] = map[string]any{
+				"appInstallData": configInfo[len(configInfo)-1],
+			}
+		}
+	}
+
+	context.data = newWebPlayerClient(clientOverwrites)
+	return &context, nil
+}
+
+type WebPlayerRequestContext struct {
+	ApiKey    string
+	VisitorID string
+	UserAgent string
+	data      map[string]any
+}
+
+// SetHeaders sets common YouTube browser request headers.
+func (c WebPlayerRequestContext) SetHeaders(req *http.Request) {
+	req.Header.Set("User-Agent", c.UserAgent)
+	req.Header.Set("Origin", "https://www.youtube.com")
+	req.Header.Set("Referer", "https://www.youtube.com/")
+}
+
+func (c WebPlayerRequestContext) ForVideo(token string, id string) (io.Reader, error) {
+	body := newWebPlayerRequest(c.data, id)
+	body["continuation"] = token
+
+	encoded, err := json.MarshalIndent(body, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return bytes.NewReader(encoded), nil
+}
+
+func newWebPlayerClient(overwrites map[string]any) map[string]any {
+	base := map[string]any{
+		"hl":                 "en",
+		"gl":                 "US",
+		"clientName":         "WEB",
+		"platform":           "DESKTOP",
+		"browserName":        "Chrome",
+		"browserVersion":     "144.0.0.0",
+		"screenDensityFloat": 1,
+		"screenHeightPoints": 1440,
+		"screenPixelDensity": 1,
+		"screenWidthPoints":  2560,
+		"clientFormFactor":   "UNKNOWN_FORM_FACTOR",
+		"userInterfaceTheme": "USER_INTERFACE_THEME_LIGHT",
+		"memoryTotalKbytes":  "8000000",
+		"originalUrl":        "https://youtube.com",
+		"mainAppWebInfo": map[string]any{
+			"graftUrl":                  "https://youtube.com",
+			"pwaInstallabilityStatus":   "PWA_INSTALLABILITY_STATUS_UNKNOWN",
+			"webDisplayMode":            "WEB_DISPLAY_MODE_BROWSER",
+			"isWebNativeShareAvailable": true,
+		},
+	}
+	for key, value := range overwrites {
+		base[key] = value
+	}
+	return base
+}
+
+func newWebPlayerRequest(client map[string]any, videoID string) map[string]any {
+	return map[string]any{
+		"videoId": videoID,
+		"context": map[string]any{
+			"client": client,
+			"user": map[string]any{
+				"enableSafetyMode": false,
+				"lockedSafetyMode": false,
+			},
+			"request": map[string]any{
+				"useSsl":                  true,
+				"internalExperimentFlags": []any{},
+			},
+		},
+	}
+}
+
+var randomStringRunes = []rune("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+
+func randomString(length int) string {
+	b := make([]rune, length)
+	for i := range b {
+		b[i] = randomStringRunes[rand.Intn(len(randomStringRunes))]
+	}
+	return string(b)
+}
+
+// https://www.whatismybrowser.com/guides/the-latest-user-agent/chrome
+var userAgents = []string{
+	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+	"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+	"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36",
+	"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36",
+	"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36",
+}
+
+func extractChromeVersion(ua string) string {
+	const prefix = "Chrome/"
+	idx := strings.Index(ua, prefix)
+	if idx == -1 {
+		return "144.0.0.0"
+	}
+	rest := ua[idx+len(prefix):]
+	if end := strings.IndexByte(rest, ' '); end != -1 {
+		return rest[:end]
+	}
+	return rest
+}
