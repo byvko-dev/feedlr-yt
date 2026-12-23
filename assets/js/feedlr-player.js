@@ -793,7 +793,6 @@
         let destroyed = false;
         const pending = { ...this.state };
         let startPosition = pending.position;
-        let pauseOnBuffer = !pending.playing && startPosition > 0;
         const timer = global.setTimeout(() => reject(new Error("iframe_timeout")), 15000);
         const player = new global.YT.Player(frame, {
           height: "100%", width: "100%", videoId: this.options.video,
@@ -807,8 +806,12 @@
               const rates = player.getAvailablePlaybackRates();
               if (rates.includes(this.state.rate)) player.setPlaybackRate(this.state.rate);
               else pending.rate = 1;
-              if (this.state.playing) player.playVideo(); else player.pauseVideo();
-              if (startPosition) player.seekTo(startPosition, true);
+              if (this.state.playing) {
+                player.playVideo();
+                if (startPosition) player.seekTo(startPosition, true);
+              } else {
+                player.cueVideoById({ videoId: this.options.video, startSeconds: startPosition });
+              }
               try { player.unloadModule("captions"); } catch (_) {}
               this.ready = true;
               this.flushSeeks();
@@ -817,11 +820,7 @@
             },
             onStateChange: (event) => {
               if (!current() || destroyed || !this.ready) return;
-              // Pausing immediately after seekTo cancels the load in an uncued iframe.
-              if (pauseOnBuffer && (event.data === 3 || event.data === 1)) {
-                pauseOnBuffer = false;
-                player.pauseVideo();
-              }
+              // The iframe can report the requested start before it loads at zero.
               if (event.data === 1 && startPosition) {
                 const target = startPosition;
                 startPosition = 0;
@@ -842,7 +841,7 @@
         this.adapter = {
           duration: () => player.getDuration?.() || 0,
           snapshot: () => restoredState({ position: player.getCurrentTime(), playing: [1, 3].includes(player.getPlayerState()), volume: player.getVolume(), muted: player.isMuted(), rate: player.getPlaybackRate() }, pending, player.getPlayerState() === 3),
-          play: () => { pauseOnBuffer = false; pending.playing = true; player.playVideo(); }, pause: () => { pending.playing = false; player.pauseVideo(); },
+          play: () => { pending.playing = true; player.playVideo(); }, pause: () => { pending.playing = false; player.pauseVideo(); },
           seek: (time) => { startPosition = 0; pending.position = Math.max(0, time); player.seekTo(pending.position, true); }, volume: (value) => { pending.volume = this.deviceVolume ? 100 : clamp(value, 0, 100); player.setVolume(pending.volume); },
           destroy: async () => { destroyed = true; global.clearTimeout(timer); player.destroy(); resolve(); },
         };

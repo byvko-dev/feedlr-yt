@@ -175,6 +175,7 @@ function harness({
     mute() { this.muted = true; } unMute() { this.muted = false; } isMuted() { return this.muted; }
     getAvailablePlaybackRates() { return [0.5, 1, 1.5, 2]; }
     setPlaybackRate(value) { this.rate = value; } getPlaybackRate() { return this.rate; }
+    cueVideoById({ startSeconds }) { this.position = startSeconds; this.state = 5; }
     seekTo(value) { this.position = value; } getCurrentTime() { return this.position; }
     playVideo() { if (blocked === 'iframe') { this.options.events.onAutoplayBlocked(); return; } this.state = 1; this.options.events.onStateChange({ data: 1 }); }
     pauseVideo() { this.state = 2; this.options.events.onStateChange({ data: 2 }); }
