@@ -190,9 +190,10 @@
     const at = seconds => items.find(item => item.start <= seconds && seconds < item.end);
     function preview(node, seconds) {
       const board = controller.storyboard;
+      const interval = board && (board.interval || (board.duration || video.duration) / board.count);
       node.hidden = true;
-      if (board?.interval > 0 && board.count && board.rows && board.columns) {
-        const frame = Math.min(board.count - 1, Math.floor(seconds / board.interval));
+      if (Number.isFinite(interval) && interval > 0 && board.count && board.rows && board.columns) {
+        const frame = Math.min(board.count - 1, Math.floor(seconds / interval));
         const sheet = Math.floor(frame / (board.rows * board.columns));
         const x = frame % board.columns, y = Math.floor(frame / board.columns) % board.rows;
         node.style.backgroundImage = `url(${api}/storyboards/${sheet}/thumbnail)`;
