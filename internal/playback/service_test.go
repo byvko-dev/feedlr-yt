@@ -170,6 +170,18 @@ func (f *fakeYouTube) player(w http.ResponseWriter, r *http.Request) {
 	if f.expired.Load() {
 		exp -= 4000
 	}
+	if body.VideoID == "vodformats1" {
+		// This AVC/AAC pair is eligible for Core's process-local HLS delivery.
+		// Feedlr needs the upstream master, including its 4K VP9 rendition.
+		fmt.Fprintf(w, `{"playabilityStatus":{"status":"OK"},"videoDetails":{"lengthSeconds":"60"},
+			"streamingData":{"hlsManifestUrl":"https://%s/master?expire=%d","adaptiveFormats":[
+				{"itag":137,"mimeType":"video/mp4; codecs=\"avc1.640028\"","height":1080,"width":1920,
+				 "url":%q,"contentLength":"1048576","initRange":{"start":"0","end":"99"},"indexRange":{"start":"100","end":"200"}},
+				{"itag":140,"mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","audioSampleRate":"44100",
+				 "url":%q,"contentLength":"1048576","initRange":{"start":"0","end":"99"},"indexRange":{"start":"100","end":"200"}}
+			]}}`, testHost, exp, mediaFixtureURL(exp, "video/mp4", "137"), mediaFixtureURL(exp, "audio/mp4", "140"))
+		return
+	}
 	fmt.Fprintf(w, `{"playabilityStatus":{"status":"OK"},"videoDetails":{"isLive":%t},"streamingData":{"hlsManifestUrl":"https://%s/master?expire=%d"}}`, !f.replay.Load(), testHost, exp)
 }
 
@@ -206,6 +218,27 @@ func resolvedSession(t *testing.T, s *Service) string {
 		t.Fatalf("resolve: %+v", r)
 	}
 	return strings.Split(r.ManifestURL, "/")[3]
+}
+
+func TestVODKeepsUpstreamHLSWhenCoreCanServeLocalDelivery(t *testing.T) {
+	s := newService(t, newFake(t))
+	r := s.Resolve(t.Context(), "user", "vodformats1")
+	if r.Mode != "native" || r.IsLive || !strings.HasPrefix(r.ManifestURL, "/api/playback/") {
+		t.Fatalf("VOD resolution: %+v", r)
+	}
+	if len(r.Qualities) != 1 || r.Qualities[0] != (Quality{Width: 3840, Height: 2160}) {
+		t.Fatalf("lost upstream qualities: %+v", r.Qualities)
+	}
+	id := strings.Split(r.ManifestURL, "/")[3]
+	master, err := s.Manifest("user", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(master), "://") || !strings.Contains(string(master), `CODECS="vp09.00.51.08,mp4a.40.2"`) {
+		t.Fatalf("expected rewritten upstream master: %s", master)
+	}
+	childSegment(t, s, id, "0.m3u8")
+	childSegment(t, s, id, "1.m3u8")
 }
 
 func TestManifestRewriteAuthorizationAndRanges(t *testing.T) {

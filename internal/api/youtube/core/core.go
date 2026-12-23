@@ -60,7 +60,9 @@ func NewClient(proxies *netproxy.ProxyPool) *Client {
 // production. The returned JSON is the public player response, including direct formats and the
 // media request headers.
 func (c *Client) Player(ctx context.Context, videoID, baseURL string) (json.RawMessage, error) {
-	request := map[string]any{"type": "player", "video_id": videoID}
+	// Every Feedlr replica must be able to fetch the original YouTube master.
+	// A delivery URL on the resolving process's loopback interface cannot be shared.
+	request := map[string]any{"type": "player", "video_id": videoID, "signed_in": false, "delivery": false}
 	if baseURL != "" {
 		request["config"] = map[string]any{"auth_base_url": baseURL}
 	}
