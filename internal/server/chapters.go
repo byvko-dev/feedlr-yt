@@ -57,7 +57,7 @@ func (cache *chapterCache) get(ctx context.Context, id string, duration float64,
 	if !ok {
 		if len(cache.flights) >= 8 {
 			cache.mu.Unlock()
-			return youtube.VideoTimeline{Chapters: youtube.ChaptersFromDescription(description, duration)}
+			return youtube.VideoTimeline{Chapters: youtube.ChaptersFromDescription(id, description, duration)}
 		}
 		flight = &chapterFlight{done: make(chan struct{})}
 		cache.flights[id] = flight
@@ -66,7 +66,7 @@ func (cache *chapterCache) get(ctx context.Context, id string, duration float64,
 	cache.mu.Unlock()
 	select {
 	case <-ctx.Done():
-		return youtube.VideoTimeline{Chapters: youtube.ChaptersFromDescription(description, duration)}
+		return youtube.VideoTimeline{Chapters: youtube.ChaptersFromDescription(id, description, duration)}
 	case <-flight.done:
 		return flight.timeline
 	}
@@ -77,7 +77,7 @@ func (cache *chapterCache) fetch(id string, duration float64, description string
 	defer cancel()
 	timeline, err := cache.load(ctx, id, duration, description)
 	if len(timeline.Chapters) == 0 {
-		timeline.Chapters = youtube.ChaptersFromDescription(description, duration)
+		timeline.Chapters = youtube.ChaptersFromDescription(id, description, duration)
 	}
 	ttl := 6 * time.Hour
 	if err != nil {

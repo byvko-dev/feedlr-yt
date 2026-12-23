@@ -98,7 +98,7 @@ type Service struct {
 
 func New(config Config) (*Service, error) {
 	s := &Service{config: config, now: time.Now, sessions: map[string]*session{}, extracted: map[string]*resolved{}, resolving: map[string]int{}, media: map[string]int{}, extractions: make(chan struct{}, 8)}
-	s.core = core.NewClient()
+	s.core = core.NewClient(nil)
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	if config.HTTPClient != nil {
 		c := *config.HTTPClient

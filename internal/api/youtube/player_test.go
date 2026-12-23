@@ -4,125 +4,54 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/cufee/feedlr-yt/internal/api/youtube/core"
 	"github.com/cufee/feedlr-yt/tests/mock"
 )
 
-func playerClient(t *testing.T, respond mock.Transport) *Client {
+func playerClient(t *testing.T, fetch func(context.Context, string) (core.Video, error)) *Client {
 	t.Helper()
-	return authenticatedClient(t, t.Context(), "key", func(r *http.Request) (*http.Response, error) {
-		switch r.URL.Path {
-		case "/o/oauth2/token":
-			return mock.Response(200, `{"access_token":"access","expires_in":3600}`), nil
-		case "/sw.js_data":
-			return webContextResponse("version"), nil
-		case "/youtube/v3/playlistItems", "/youtubei/v1/player", "/shorts/video":
-			return respond(r)
-		default:
-			t.Errorf("unexpected request: %s", r.URL)
-			return nil, errors.New("unexpected request")
-		}
-	})
+	c, err := NewClientWithHTTPClient("key", mock.Metadata{GetVideo: fetch}, &http.Client{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func publicVideo(id string) core.Video {
+	v := core.Video{ID: id, Title: "Video", ChannelID: testPageChannelID}
+	v.Availability.Status = "OK"
+	return v
 }
 
 func TestPlayerClassification(t *testing.T) {
 	for _, tc := range []struct {
-		name, body string
-		want       VideoType
+		name string
+		set  func(*core.Video)
+		want VideoType
 	}{
-		{"live", `{"videoDetails":{"isLiveContent":true,"isLive":true}}`, VideoTypeLiveStream},
-		{"upcoming", `{"videoDetails":{"isLiveContent":true}}`, VideoTypeUpcomingStream},
-		{"recording", `{"videoDetails":{"isLiveContent":true,"lengthSeconds":"45"}}`, VideoTypeStreamRecording},
-		{"private", `{"playabilityStatus":{"status":"LOGIN_REQUIRED","messages":["This is a private video"]}}`, VideoTypePrivate},
-		{"restricted", `{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Age restricted"}}`, VideoTypeFailed},
-		{"vertical", `{"streamingData":{"adaptiveFormats":[{"width":405,"height":720}]}}`, VideoTypeShort},
+		{"live", func(v *core.Video) { v.IsLive = true }, VideoTypeLiveStream},
+		{"upcoming", func(v *core.Video) { v.IsUpcoming = true; v.Availability.Status = "LIVE_STREAM_OFFLINE" }, VideoTypeUpcomingStream},
+		{"recording without duration", func(v *core.Video) { v.IsLiveContent = true }, VideoTypeStreamRecording},
+		{"short", func(v *core.Video) { v.ContentKind.Kind = "short" }, VideoTypeShort},
+		{"unknown", func(v *core.Video) { v.ContentKind.Kind = "unknown"; v.Title = "#shorts" }, VideoTypeVideo},
+		{"private", func(v *core.Video) { v.IsPrivate = true; v.Availability.Status = "LOGIN_REQUIRED" }, VideoTypePrivate},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := playerClient(t, func(r *http.Request) (*http.Response, error) {
-				if r.Method != http.MethodPost {
-					t.Fatalf("unexpected probe %s", r.URL)
-				}
-				return mock.Response(200, tc.body), nil
+			c := playerClient(t, func(_ context.Context, id string) (core.Video, error) {
+				v := publicVideo(id)
+				tc.set(&v)
+				return v, nil
 			})
-			if got, err := c.GetVideoPlayerDetailsContext(t.Context(), "video"); err != nil || got.Type != tc.want {
+			got, err := c.GetVideoPlayerDetailsContext(t.Context(), "abcdefghijk")
+			if err != nil || got.Type != tc.want || got.Duration != 0 || got.Video.Duration != 0 {
 				t.Fatalf("player returned %+v, %v; want %s", got, err, tc.want)
 			}
-		})
-	}
-}
-
-func TestPlayerShortsProbe(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		head, get int
-		want      VideoType
-	}{
-		{"direct", 200, 0, VideoTypeShort},
-		{"watch redirect", 303, 0, VideoTypeVideo},
-		{"HEAD unsupported", 405, 200, VideoTypeShort},
-		{"both probes unavailable", 503, 503, VideoTypeVideo},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var agent string
-			var probes []string
-			c := playerClient(t, func(r *http.Request) (*http.Response, error) {
-				if r.URL.Path == "/youtubei/v1/player" {
-					agent = r.UserAgent()
-					return mock.Response(200, `{"videoDetails":{"lengthSeconds":"bad"},"microformat":{"playerMicroformatRenderer":{"lengthSeconds":"170","externalChannelId":"channel","ownerChannelName":"owner"}}}`), nil
-				}
-				if agent == "" || r.UserAgent() != agent {
-					t.Error("lost player user agent")
-				}
-				probes = append(probes, r.Method)
-				if r.Method == http.MethodHead {
-					resp := mock.Response(tc.head, "")
-					if tc.head == 303 {
-						resp.Header.Set("Location", "/watch?v=video")
-					}
-					return resp, nil
-				}
-				if r.Header.Get("Range") != "bytes=0-0" {
-					t.Error("unbounded GET probe")
-				}
-				return mock.Response(tc.get, ""), nil
-			})
-			got, err := c.GetVideoPlayerDetailsContext(t.Context(), "video")
-			if err != nil || got.Type != tc.want || got.Duration != 170 || got.ChannelID != "channel" || got.ChannelTitle != "owner" {
-				t.Fatalf("player: %+v, %v", got, err)
-			}
-			want := []string{"HEAD"}
-			if tc.get != 0 {
-				want = append(want, "GET")
-			}
-			if !slices.Equal(probes, want) {
-				t.Fatalf("unexpected probes %v", probes)
-			}
-		})
-	}
-}
-
-func TestPlaylistUsesPlayerTagsWhenShortsProbeFails(t *testing.T) {
-	for title, want := range map[string]int{"Clip #shorts": 0, "Clip": 1} {
-		t.Run(title, func(t *testing.T) {
-			probes := 0
-			c := playerClient(t, func(r *http.Request) (*http.Response, error) {
-				switch r.URL.Path {
-				case "/youtube/v3/playlistItems":
-					return mock.Response(200, `{"items":[{"snippet":{"title":"Clip","resourceId":{"videoId":"video"}}}]}`), nil
-				case "/youtubei/v1/player":
-					return mock.Response(200, `{"videoDetails":{"title":"`+title+`","lengthSeconds":"170"}}`), nil
-				default:
-					probes++
-					return mock.Response(503, ""), nil
-				}
-			})
-			videos, err := c.GetPlaylistVideosContext(t.Context(), "uploads", time.Time{}, 1)
-			if err != nil || probes != 2 || len(videos) != want {
-				t.Fatalf("uploads: %v, %v, probes=%d; want %d videos", videos, err, probes, want)
+			if tc.want == VideoTypePrivate && (got.ChannelID != "" || got.Title != "") {
+				t.Fatal("refusal exposed private metadata")
 			}
 		})
 	}
@@ -131,28 +60,70 @@ func TestPlaylistUsesPlayerTagsWhenShortsProbeFails(t *testing.T) {
 func TestPlayerRetryAndDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		calls := 0
-		c := playerClient(t, func(r *http.Request) (*http.Response, error) {
+		c := playerClient(t, func(ctx context.Context, id string) (core.Video, error) {
 			calls++
 			switch calls {
 			case 1:
-				return mock.Response(503, `{}`), nil
+				return core.Video{}, &core.Error{Code: "network"}
 			case 2:
-				return mock.Response(200, `{"videoDetails":`), nil
-			case 3:
-				return mock.Response(200, `{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you’re not a bot"}}`), nil
-			case 4:
-				return mock.Response(200, `{"playabilityStatus":{"status":"LOGIN_REQUIRED","messages":["Confirm you are not a bot"]}}`), nil
+				v := publicVideo(id)
+				v.Availability.Status = "LOGIN_REQUIRED"
+				return v, nil
 			default:
-				return mock.Stall(r)
+				<-ctx.Done()
+				return core.Video{}, ctx.Err()
 			}
 		})
-		if got, err := c.GetVideoPlayerDetailsContext(t.Context(), "video"); got != nil || !errors.Is(err, ErrLoginRequired) || calls != 4 {
-			t.Fatalf("exhausted retries: %+v, %v, calls=%d", got, err, calls)
+		if got, err := c.GetVideoPlayerDetailsContext(t.Context(), "abcdefghijk"); got != nil || !errors.Is(err, ErrLoginRequired) || calls != 2 {
+			t.Fatalf("retry network failure but not refusal: %+v, %v, calls=%d", got, err, calls)
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
-		if _, err := c.GetVideoPlayerDetailsContext(ctx, "video"); !errors.Is(err, context.DeadlineExceeded) || calls != 5 {
+		if _, err := c.GetVideoPlayerDetailsContext(ctx, "abcdefghijk"); !errors.Is(err, context.DeadlineExceeded) || calls != 3 {
 			t.Fatalf("stalled player: %v, calls=%d", err, calls)
 		}
 	})
+}
+
+func TestPlaylistKeepsGoodVideosAcrossFailuresAndRefusals(t *testing.T) {
+	failed := errors.New("metadata failed")
+	metadata := mock.Metadata{GetVideo: func(_ context.Context, id string) (core.Video, error) {
+		v := publicVideo(id)
+		switch id {
+		case "failed00000":
+			return core.Video{}, failed
+		case "denied00000":
+			v.Availability.Status = "UNPLAYABLE"
+		case "short000000":
+			v.ContentKind.Kind = "short"
+		case "brief000000":
+			v.ContentKind.Kind = "video"
+			v.DurationSeconds = new(42.0)
+		case "older000000", "newer000000":
+		default:
+			t.Errorf("unexpected lookup %s", id)
+		}
+		return v, nil
+	}}
+	h := &http.Client{Transport: mock.Transport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != "/youtube/v3/playlistItems" || r.URL.Query().Get("playlistId") != "uploads" {
+			t.Fatalf("unexpected request: %s", r.URL.Path)
+		}
+		return mock.Response(200, `{"items":[null,{},{"snippet":{}},
+			{"snippet":{"resourceId":{"videoId":"skip0000000"}}},
+			{"snippet":{"resourceId":{"videoId":"failed00000"}}},
+			{"snippet":{"resourceId":{"videoId":"denied00000"}}},
+			{"snippet":{"resourceId":{"videoId":"short000000"}}},
+			{"snippet":{"publishedAt":"2026-01-03T01:00:00Z","resourceId":{"videoId":"newer000000"}}},
+			{"snippet":{"title":"#shorts","publishedAt":"2026-01-02T01:00:00Z","resourceId":{"videoId":"brief000000"}}},
+			{"snippet":{"publishedAt":"2026-01-01T01:00:00Z","resourceId":{"videoId":"older000000"}}}]}`), nil
+	})}
+	c, err := NewClientWithHTTPClient("key", metadata, h, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.GetPlaylistVideosContext(t.Context(), "uploads", time.Time{}, 2, "skip0000000")
+	if !errors.Is(err, failed) || len(got) != 2 || got[0].ID != "brief000000" || got[0].Duration != 42 || got[1].ID != "newer000000" {
+		t.Fatalf("partial batch: %+v, %v", got, err)
+	}
 }

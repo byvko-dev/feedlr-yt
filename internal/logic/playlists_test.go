@@ -10,10 +10,10 @@ import (
 
 	"github.com/aarondl/null/v9"
 	"github.com/cufee/feedlr-yt/internal/api/youtube"
-	"github.com/cufee/feedlr-yt/internal/api/youtube/auth"
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/database/dbtest"
 	"github.com/cufee/feedlr-yt/internal/database/models"
+	"github.com/cufee/feedlr-yt/tests/mock"
 	"github.com/matryer/is"
 	"go.laravel.com/db"
 	"go.laravel.com/db/postgres"
@@ -127,7 +127,7 @@ func TestSyncYouTubePlaylistPreservesEditsDuringFetch(t *testing.T) {
 		]}`
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})}
-	library.YouTube, err = youtube.NewClientWithHTTPClient("test", &auth.Client{}, httpClient, nil)
+	library.YouTube, err = youtube.NewClientWithHTTPClient("test", mock.Metadata{}, httpClient, nil)
 	is.NoErr(err)
 
 	added, err := library.SyncYouTubePlaylist(ctx, playlist)

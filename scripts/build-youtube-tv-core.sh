@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 
-VERSION=v0.8.0
-REVISION=818ded4f47b7718414ce944bb67b99ca4e3cb2eb
+VERSION=v0.9.4
+REVISION=08f0ef58a72d786fe1b7eceee6054399c46345a6
 DEST="third_party/youtube-tv-core"
 
 if [ ! -d "$DEST/.git" ]; then

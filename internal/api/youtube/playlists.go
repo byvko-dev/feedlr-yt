@@ -1,13 +1,13 @@
 package youtube
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"time"
 
 	"github.com/pkg/errors"
 	"golang.org/x/sync/errgroup"
-	"google.golang.org/api/youtube/v3"
 )
 
 func (c *Client) GetPlaylistVideosContext(ctx context.Context, playlistId string, uploadedAfter time.Time, limit int, skipVideoIds ...string) ([]Video, error) {
@@ -32,7 +32,7 @@ func (c *Client) GetPlaylistVideosContext(ctx context.Context, playlistId string
 		if ctx.Err() != nil || len(videoDetails) > limit+1 {
 			break
 		}
-		if item == nil || item.Snippet == nil || item.Snippet.ResourceId == nil || playlistItemLikelyShort(item) {
+		if item == nil || item.Snippet == nil || item.Snippet.ResourceId == nil {
 			continue
 		}
 		id := item.Snippet.ResourceId.VideoId
@@ -43,27 +43,30 @@ func (c *Client) GetPlaylistVideosContext(ctx context.Context, playlistId string
 
 		group.Go(func() error {
 			details, err := c.GetVideoPlayerDetailsContext(ctx, id)
+			if errors.Is(err, errUnavailable) {
+				return nil
+			}
 			if err != nil {
 				return err
 			}
-			if details == nil || details.isShort() || details.Type == VideoTypeFailed || details.Type == VideoTypePrivate {
+			if details.Type == VideoTypeShort || details.Type == VideoTypePrivate {
 				return nil
 			}
 
-			details.Title = item.Snippet.Title
-			details.Description = item.Snippet.Description
-			details.PublishedAt = publishedAt
+			details.Description = cmp.Or(details.Description, item.Snippet.Description)
+			if !publishedAt.IsZero() {
+				details.PublishedAt = publishedAt
+			}
 			videoDetails <- details.Video
 			return nil
 		})
 	}
 
-	err = group.Wait()
+	err = cmp.Or(group.Wait(), ctx.Err())
+	c.recorder.ObserveYouTubeAPICall("data_v3", "playlist_video_details_batch", err)
 	if ctx.Err() != nil {
-		c.recorder.ObserveYouTubeAPICall("data_v3", "playlist_video_details_batch", ctx.Err())
 		return nil, ctx.Err()
 	}
-	c.recorder.ObserveYouTubeAPICall("data_v3", "playlist_video_details_batch", err)
 	close(videoDetails)
 
 	var videos []Video
@@ -73,7 +76,7 @@ func (c *Client) GetPlaylistVideosContext(ctx context.Context, playlistId string
 
 	// Keep the latest entries and return them oldest first for the cache.
 	slices.SortFunc(videos, func(a, b Video) int {
-		return a.PublishedAt.Compare(b.PublishedAt)
+		return cmp.Or(a.PublishedAt.Compare(b.PublishedAt), cmp.Compare(a.ID, b.ID))
 	})
 	if len(videos) > limit {
 		videos = videos[len(videos)-limit:]
@@ -137,36 +140,4 @@ func (c *Client) GetAllPlaylistVideoIDsContext(ctx context.Context, playlistID s
 	}
 
 	return videoIDs, nil
-}
-
-func playlistItemLikelyShort(item *youtube.PlaylistItem) bool {
-	if item == nil || item.Snippet == nil {
-		return false
-	}
-	if looksLikeShortsMetadata(item.Snippet.Title, item.Snippet.Description) {
-		return true
-	}
-	return thumbnailDetailsPortrait(item.Snippet.Thumbnails)
-}
-
-func thumbnailDetailsPortrait(details *youtube.ThumbnailDetails) bool {
-	if details == nil {
-		return false
-	}
-	thumbnails := []*youtube.Thumbnail{
-		details.Default,
-		details.Medium,
-		details.High,
-		details.Standard,
-		details.Maxres,
-	}
-	for _, thumbnail := range thumbnails {
-		if thumbnail == nil {
-			continue
-		}
-		if thumbnail.Width > 0 && thumbnail.Height > 0 && thumbnail.Width < thumbnail.Height {
-			return true
-		}
-	}
-	return false
 }

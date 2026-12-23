@@ -1,67 +1,31 @@
 package youtube
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
 
+	"github.com/cufee/feedlr-yt/internal/api/youtube/core"
 	"github.com/cufee/feedlr-yt/tests/mock"
 )
 
-func parseChapterPage(page io.Reader, videoID string, duration float64) ([]Chapter, error) {
-	timeline, err := parseTimelinePage(page, videoID, duration)
-	return timeline.Chapters, err
-}
-
-// Mirrors the watch-page player marker path without retaining tracking data.
-func chapterWatchFixture(markers string) string {
-	return `<script>var ytInitialData = {"playerOverlays":{"playerOverlayRenderer":{"decoratedPlayerBarRenderer":{"decoratedPlayerBarRenderer":{"playerBar":{"multiMarkersPlayerBarRenderer":{"markersMap":` + markers + `}}}}}}}; afterData();</script>`
-}
-
-func TestParseChapterPagePrefersStructuredAndNormalizes(t *testing.T) {
-	page := chapterWatchFixture(`[{"key":"DESCRIPTION_CHAPTERS","value":{"chapters":[
-		{"chapterRenderer":{"title":{"simpleText":" Intro "},"timeRangeStartMillis":0,"thumbnail":{"thumbnails":[{"url":"//i.ytimg.com/vi/abcdefghijk/0.jpg","width":168,"height":94}]}}},
-		{"chapterRenderer":{"title":{"runs":[{"text":"Part "},{"text":"two"}]},"timeRangeStartMillis":12500}},
-		{"chapterRenderer":{"title":{"simpleText":"Duplicate"},"timeRangeStartMillis":12500}},
-		{"chapterRenderer":{"title":{"simpleText":"Reverse"},"timeRangeStartMillis":10000}},
-		{"chapterRenderer":{"title":{"simpleText":"Final"},"timeRangeStartMillis":30000}},
-		{"chapterRenderer":{"title":{"simpleText":"Beyond duration"},"timeRangeStartMillis":99000}}
-	]}}]`) + `<script>var ytInitialPlayerResponse = {"videoDetails":{"videoId":"abcdefghijk","lengthSeconds":"60","shortDescription":"0:00 Wrong\n0:20 Fallback\n0:40 Titles"}};</script>`
-	chapters, err := parseChapterPage(strings.NewReader(page), "abcdefghijk", 100)
-	if err != nil {
-		t.Fatal(err)
+func TestTimelinePreservesPreviewsWithoutDuration(t *testing.T) {
+	v := publicVideo("abcdefghijk")
+	v.Storyboard = &core.Storyboard{Count: 6, Interval: 10, Width: 160, Height: 90, Columns: 3, Rows: 2, Sheets: []string{"https://i.ytimg.com/sb/sheet.jpg"}}
+	c := playerClient(t, func(context.Context, string) (core.Video, error) { return v, nil })
+	timeline, err := c.GetVideoTimeline(t.Context(), v.ID, 0)
+	if err != nil || len(timeline.Chapters) != 0 || timeline.Storyboard == nil || timeline.Storyboard.Interval != 10 || len(timeline.Storyboard.Sheets) != 1 {
+		t.Fatalf("missing scrub previews: %+v, %v", timeline, err)
 	}
-	if len(chapters) != 3 || chapters[0].Title != "Intro" || chapters[0].End != 12.5 || chapters[1].Title != "Part two" || chapters[2].End != 60 || chapters[0].Thumbnails[0].URL != "https://i.ytimg.com/vi/abcdefghijk/0.jpg" {
-		t.Fatalf("unexpected chapters: %+v", chapters)
+	v.Chapters = []core.Chapter{
+		{Start: 0, End: 12.5, Title: "Intro"},
+		{Start: 12.5, End: 12.5, Title: "Next", Thumbnails: []core.Thumbnail{{URL: v.Storyboard.Sheets[0], Sprite: &core.Crop{X: 160, Width: 160, Height: 90}}}},
 	}
-}
-
-func TestParseChapterPageAutomaticAndPanelFallback(t *testing.T) {
-	for _, page := range []string{
-		chapterWatchFixture(`[{"key":"AUTO_CHAPTERS","value":{"chapters":[{"chapterRenderer":{"title":{"simpleText":"Automatic"},"timeRangeStartMillis":0}}]}}]`),
-		`<script>window["ytInitialData"] = {"engagementPanels":[{"engagementPanelSectionListRenderer":{"targetId":"engagement-panel-macro-markers-auto-chapters","content":{"macroMarkersListRenderer":{"contents":[{"macroMarkersListItemRenderer":{"title":{"simpleText":"Automatic"},"onTap":{"watchEndpoint":{"videoId":"abcdefghijk","startTimeSeconds":0}}}},{"macroMarkersListItemRenderer":{"title":{"simpleText":"Another video"},"onTap":{"watchEndpoint":{"videoId":"another_id_","startTimeSeconds":20}}}}]}}}}]};</script>`,
-	} {
-		chapters, err := parseChapterPage(strings.NewReader(page), "abcdefghijk", 60)
-		if err != nil || len(chapters) != 1 || chapters[0].Title != "Automatic" || chapters[0].End != 60 {
-			t.Fatalf("unexpected chapters: %+v, %v", chapters, err)
-		}
-	}
-}
-
-func TestChapterPageRejectsMismatchAndMissingMetadata(t *testing.T) {
-	for _, page := range []string{
-		`<html>Before you continue</html>`,
-		`<script>var ytInitialData = {broken};</script>`,
-		`<script>var ytInitialPlayerResponse = {"videoDetails":{"videoId":"another_id_","lengthSeconds":"60"}};</script>`,
-	} {
-		if _, err := parseChapterPage(strings.NewReader(page), "abcdefghijk", 60); err == nil {
-			t.Fatalf("accepted bad page: %s", page)
-		}
-	}
-	page := `<script>var ytInitialData = {"recommendedVideo":{"chapterRenderer":{"title":{"simpleText":"Unrelated"},"timeRangeStartMillis":0}}};</script>`
-	if chapters, err := parseChapterPage(strings.NewReader(page), "abcdefghijk", 60); err != nil || len(chapters) != 0 {
-		t.Fatalf("included unrelated chapters: %+v, %v", chapters, err)
+	timeline, err = c.GetVideoTimeline(t.Context(), v.ID, 60)
+	if err != nil || len(timeline.Chapters) != 2 || timeline.Chapters[0].End != 12.5 || timeline.Chapters[1].End != 60 || timeline.Chapters[1].Thumbnails[0].Sprite.X != 160 || timeline.Storyboard.Duration != 60 {
+		t.Fatalf("lost cached duration or chapter frame: %+v, %v", timeline, err)
 	}
 }
 
@@ -82,34 +46,10 @@ func TestChaptersFromDescriptionConservativeFallback(t *testing.T) {
 		{"See 0:00 and 0:20 references\n0:40 End", 60, 0},
 		{"0:00 Intro\nText in between\n0:20 Middle\n0:40 End", 60, 0},
 	} {
-		chapters := ChaptersFromDescription(tc.description, tc.duration)
+		chapters := ChaptersFromDescription("abcdefghijk", tc.description, tc.duration)
 		if len(chapters) != tc.count {
 			t.Fatalf("%q: got %+v, want %d", tc.description, chapters, tc.count)
 		}
-	}
-}
-
-func TestGetChaptersUsesPublicTransportAndBodyLimit(t *testing.T) {
-	calls := 0
-	c := &Client{http: &http.Client{Transport: mock.Transport(func(r *http.Request) (*http.Response, error) {
-		calls++
-		if r.Method != "GET" || r.URL.Host != "www.youtube.com" || r.URL.Path != "/watch" || r.URL.Query().Get("v") != "abcdefghijk" || r.Header.Get("Authorization") != "" || r.URL.Query().Get("key") != "" {
-			t.Fatalf("unexpected request: %s %s", r.Method, r.URL)
-		}
-		body := chapterWatchFixture(`[]`)
-		if calls > 1 {
-			body += strings.Repeat(" ", (8<<20)+1-len(body))
-		}
-		return mock.Response(200, body), nil
-	})}}
-	if _, err := c.GetVideoTimeline(t.Context(), "abcdefghijk", 60); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c.GetVideoTimeline(t.Context(), "abcdefghijk", 60); err == nil {
-		t.Fatal("accepted oversized page")
-	}
-	if _, err := c.GetVideoTimeline(t.Context(), "../../bad", 60); err == nil || calls != 2 {
-		t.Fatal("invalid video ID made request")
 	}
 }
 
@@ -166,19 +106,5 @@ func TestChapterThumbnailValidImageRedirectAndSizeLimits(t *testing.T) {
 				t.Fatalf("unexpected image: %q, %s", body, contentType)
 			}
 		})
-	}
-}
-
-func TestChapterPreviewsUseCoverOnlyAtStartAndRetainActualFrames(t *testing.T) {
-	page := chapterWatchFixture(`[{"key":"DESCRIPTION_CHAPTERS","value":{"chapters":[
-		{"chapterRenderer":{"title":{"simpleText":"Cover placeholder"},"timeRangeStartMillis":0,"thumbnail":{"thumbnails":[{"url":"https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg?size=large","width":336,"height":188}]}}},
-		{"chapterRenderer":{"title":{"simpleText":"Real frame"},"timeRangeStartMillis":20000,"thumbnail":{"thumbnails":[{"url":"https://i.ytimg.com/vi/abcdefghijk/frame.jpg","width":336,"height":188}]}}}
-	]}}]`) + `<script>var ytInitialPlayerResponse = {"videoDetails":{"videoId":"abcdefghijk","lengthSeconds":"60","thumbnail":{"thumbnails":[{"url":"https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg?size=small","width":168,"height":94}]}}};</script>`
-	chapters, err := parseChapterPage(strings.NewReader(page), "abcdefghijk", 60)
-	if err != nil || len(chapters) != 2 {
-		t.Fatalf("unexpected chapters: %+v, %v", chapters, err)
-	}
-	if len(chapters[0].Thumbnails) != 1 || chapters[0].Thumbnails[0].Width != 168 || len(chapters[1].Thumbnails) != 1 || !strings.Contains(chapters[1].Thumbnails[0].URL, "/frame.jpg") {
-		t.Fatalf("opening cover or later chapter frame missing: %+v", chapters)
 	}
 }
