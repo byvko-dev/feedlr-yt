@@ -23,18 +23,20 @@ func TestChannelUploadsPlaylistID(t *testing.T) {
 	}
 }
 
-func TestChannelRetriesTransientProxyRefusal(t *testing.T) {
+func TestChannelRetriesTransientFailures(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		calls := 0
-		c := &Client{metadata: mock.Metadata{GetChannel: func(_ context.Context, id string) (core.Channel, error) {
-			calls++
-			if calls == 1 {
-				return core.Channel{}, &core.Error{Code: "request_failed", Status: new(http.StatusProxyAuthRequired)}
+		for _, failure := range []*core.Error{{Code: "request_failed", Status: new(http.StatusProxyAuthRequired)}, {Code: "invalid_response"}} {
+			calls := 0
+			c := &Client{metadata: mock.Metadata{GetChannel: func(_ context.Context, id string) (core.Channel, error) {
+				calls++
+				if calls == 1 {
+					return core.Channel{}, failure
+				}
+				return core.Channel{ID: id, Title: "Channel"}, nil
+			}}}
+			if _, err := c.GetChannelPage(t.Context(), testPageChannelID); err != nil || calls != 2 {
+				t.Fatalf("channel lookup after %v: calls=%d, err=%v", failure, calls, err)
 			}
-			return core.Channel{ID: id, Title: "Channel"}, nil
-		}}}
-		if _, err := c.GetChannelPage(t.Context(), testPageChannelID); err != nil || calls != 2 {
-			t.Fatalf("channel lookup after a transient refusal: calls=%d, err=%v", calls, err)
 		}
 	})
 }

@@ -22,7 +22,8 @@ type Video struct {
 	Authenticated   bool     `json:"authenticated"`
 	Sources         []string `json:"sources"`
 	ContentKind     struct {
-		Kind string `json:"kind"`
+		Kind   string `json:"kind"`
+		Source string `json:"source"`
 	} `json:"content_kind"`
 	Availability struct {
 		Status   string   `json:"status"`

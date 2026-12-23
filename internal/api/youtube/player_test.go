@@ -45,6 +45,10 @@ func TestPlayerClassification(t *testing.T) {
 			v.ContentKind.Kind = "unknown"
 			v.Sources = []string{"player", "watch_page"}
 		}, VideoTypeFailed},
+		{"dated watch page misidentified a Short", func(v *core.Video) {
+			v.ContentKind.Source = "page_metadata"
+			v.PublishedDate = "2026-01-27"
+		}, VideoTypeFailed},
 		{"unknown without watch page", func(v *core.Video) {
 			v.ContentKind.Kind = "unknown"
 			v.Sources = []string{"player"}
@@ -109,15 +113,15 @@ func TestPlayerRetryAndDeadline(t *testing.T) {
 		attempts := 0
 		proxy := playerClient(t, func(_ context.Context, id string) (core.Video, error) {
 			attempts++
-			if attempts == 2 {
+			if attempts == 3 {
 				return publicVideo(id), nil
 			}
 			return core.Video{}, refusal
 		})
-		if got, err := proxy.GetVideoPlayerDetailsContext(t.Context(), "abcdefghijk"); err != nil || got == nil || attempts != 2 {
+		if got, err := proxy.GetVideoPlayerDetailsContext(t.Context(), "abcdefghijk"); err != nil || got == nil || attempts != 3 {
 			t.Fatalf("transient proxy refusal: %v, attempts=%d", err, attempts)
 		}
-		if _, err := proxy.GetVideoPlayerDetailsContext(t.Context(), "abcdefghijk"); !errors.Is(err, refusal) || attempts != 4 {
+		if _, err := proxy.GetVideoPlayerDetailsContext(t.Context(), "abcdefghijk"); !errors.Is(err, refusal) || attempts != 6 {
 			t.Fatalf("persistent proxy refusal: %v, attempts=%d", err, attempts)
 		}
 

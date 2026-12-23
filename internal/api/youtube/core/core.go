@@ -32,12 +32,12 @@ func (e *Error) Error() string { return "youtube core: " + e.Code }
 
 func (e *Error) Retryable(attempt int) bool {
 	if e.Status == nil {
-		return e.Code == "network"
+		return e.Code == "network" || (e.Code == "invalid_response" && attempt == 1)
 	}
 	switch *e.Status {
 	case 407:
-		// The production proxy sometimes refuses one tunnel with valid credentials.
-		return attempt == 1 || e.alternateProxy
+		// The production proxy can reject consecutive tunnels with valid credentials.
+		return attempt <= 2 || e.alternateProxy
 	case 403, 429:
 		return e.alternateProxy
 	default:

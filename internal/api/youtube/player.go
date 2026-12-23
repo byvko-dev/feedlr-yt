@@ -120,8 +120,8 @@ func (c *Client) GetVideoPlayerDetailsContext(ctx context.Context, id string) (d
 		kind = VideoTypeStreamRecording
 	case v.ContentKind.Kind == "short":
 		kind = VideoTypeShort
-	case v.ContentKind.Kind == "" || v.ContentKind.Kind == "unknown":
-		// Even a matching watch page can omit the Shorts signal. Recheck it before publishing.
+	case v.ContentKind.Kind == "", v.ContentKind.Kind == "unknown", v.ContentKind.Source == "page_metadata":
+		// A dated watch page alone also labels Shorts as videos. Recheck before publishing.
 		kind = VideoTypeFailed
 	}
 	// A date without a time must not replace or preempt the channel's exact timestamp.
