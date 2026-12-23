@@ -534,6 +534,24 @@ test('an expired manual rendition refreshes once, then reports Auto if it stays 
   await h.controller.cleanup();
 });
 
+test('a manual quality failure keeps buffered playback when hidden or offline', async () => {
+  for (const state of ['hidden', 'offline']) {
+    const h = harness();
+    await h.controller.start;
+    await h.controller.selectQuality('720');
+    h.doc.hidden = state === 'hidden';
+    h.win.navigator.onLine = state !== 'offline';
+    const player = h.players[0];
+    player.autoLevelEnabled = true;
+    player.trigger(h.win.Hls.Events.ERROR, { fatal: false, details: 'levelLoadError' });
+    await settle();
+    assert.equal(h.players.length, 1);
+    assert.equal(player.video.paused, false);
+    assert.equal(h.controller.quality, 'auto');
+    await h.controller.cleanup();
+  }
+});
+
 test('fatal HLS errors retain diagnostic codes without including signed media URLs', async () => {
   const h = harness();
   await h.controller.start;

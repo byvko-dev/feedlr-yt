@@ -703,7 +703,7 @@
           if (!error.fatal) {
             // HLS can silently drop a manual level when a rendition URL fails.
             if (current() && this.ready && !this.audioOnly && this.quality !== "auto" && player.autoLevelEnabled) {
-              if (this.qualityRetried) {
+              if (this.qualityRetried || document.hidden || global.navigator.onLine === false) {
                 this.quality = "auto";
                 this.notice("Selected quality unavailable. Using Auto.");
               } else {
