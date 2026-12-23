@@ -104,7 +104,16 @@ func (l *Library) RefreshChannelFeed(ctx context.Context, channelID string) (tim
 	if channel.PodcastShow != nil {
 		err = l.CachePodcastEpisodes(ctx, 25, channelID)
 	} else {
-		_, err = l.CacheChannelVideos(ctx, 12, channelID)
+		var videos []*models.Video
+		videos, err = l.CacheChannelVideos(ctx, 12, channelID)
+		if err == nil && len(videos) > 0 {
+			// A partial import saves videos but deliberately keeps the old cutoff.
+			refreshed, err := l.DB.GetChannel(ctx, channelID)
+			if err != nil {
+				return channel.FeedUpdatedAt, err
+			}
+			return refreshed.FeedUpdatedAt, nil
+		}
 	}
 	if err != nil {
 		return channel.FeedUpdatedAt, err

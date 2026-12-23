@@ -31,10 +31,17 @@ func TestChapterCacheSharesWorkAcrossCanceledRequests(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
+		cache.entries["partial"] = chapterCacheEntry{
+			timeline: youtube.VideoTimeline{Storyboard: &youtube.Storyboard{Count: 6}},
+			retryAt:  time.Now(), expires: time.Now().Add(time.Hour),
+		}
 		for i := range 8 {
 			cache.get(ctx, fmt.Sprint(i), 60, "")
 		}
 		synctest.Wait()
+		if partial := cache.get(t.Context(), "partial", 60, "0:00 Intro\n0:20 Middle\n0:40 End"); partial.Storyboard == nil || len(partial.Chapters) != 3 {
+			t.Error("saturated cache dropped valid previews or newer description chapters")
+		}
 		if got := cache.get(t.Context(), "ninth", 60, "0:00 Intro\n0:20 Middle\n0:40 End"); len(got.Chapters) != 3 {
 			t.Fatalf("saturated cache did not use description: %+v", got)
 		}
@@ -158,6 +165,32 @@ func TestChapterCachePreservesStoryboardsWithoutChapters(t *testing.T) {
 		got := cache.get(t.Context(), "video", 60, "0:00 Intro\n0:20 Middle\n0:40 End")
 		if calls != 2 || got.Storyboard == nil || len(got.Chapters) != 3 {
 			t.Fatalf("refresh lost storyboard or description: %+v, calls=%d", got, calls)
+		}
+	})
+}
+
+func TestChapterRetriesKeepExistingPreviewSheetsUntilExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache := newChapterCache(t.Context(), nil)
+		calls := 0
+		cache.load = func(context.Context, string, float64, string) (youtube.VideoTimeline, error) {
+			calls++
+			if calls == 1 {
+				return youtube.VideoTimeline{Storyboard: &youtube.Storyboard{Sheets: []string{"sheet"}}}, errors.New("missing watch page")
+			}
+			return youtube.VideoTimeline{}, context.DeadlineExceeded
+		}
+		cache.get(t.Context(), "video", 60, "")
+		time.Sleep(time.Minute)
+		if cache.peek("video").Storyboard == nil {
+			t.Fatal("a viewer still scrubbing lost the preview sheets")
+		}
+		if cache.get(t.Context(), "video", 60, "").Storyboard == nil || calls != 2 {
+			t.Fatal("expected to retry missing chapters without losing the previews")
+		}
+		time.Sleep(6*time.Hour - time.Minute)
+		if cache.peek("video").Storyboard != nil {
+			t.Fatal("retry extended the life of expired sheets")
 		}
 	})
 }

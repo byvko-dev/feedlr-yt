@@ -2,18 +2,14 @@ package youtube
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
-
-	"github.com/PuerkitoBio/goquery"
 )
 
 var channelIDPattern = regexp.MustCompile(`^UC[A-Za-z0-9_-]{22}$`)
-var initialDataAssignment = regexp.MustCompile(`(?:var\s+ytInitialData|window\["ytInitialData"\]|ytInitialData)\s*=\s*`)
 
 // ChannelUploadsPlaylistID derives the canonical uploads playlist for a
 // channel. YouTube channel IDs use a UC prefix and their uploads playlists use
@@ -31,61 +27,31 @@ func (c *Client) GetChannelPage(ctx context.Context, channelID string) (channel 
 	if !channelIDPattern.MatchString(channelID) {
 		return nil, fmt.Errorf("invalid YouTube channel ID")
 	}
-	page, err := c.publicPage(ctx, "channel", channelURL(channelID)+"?hl=en", 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	metadata, err := c.metadata.Channel(ctx, channelID)
 	if err != nil {
 		return nil, err
 	}
-	return parseChannelPage(page, channelID)
-}
-
-func parseChannelPage(page io.Reader, channelID string) (*Channel, error) {
-	doc, err := goquery.NewDocumentFromReader(page)
-	if err != nil {
-		return nil, err
+	if metadata.ID != channelID || strings.TrimSpace(metadata.Title) == "" {
+		return nil, fmt.Errorf("channel response contains no matching channel metadata")
 	}
-	var result *Channel
-	doc.Find("script").EachWithBreak(func(_ int, script *goquery.Selection) bool {
-		text := script.Text()
-		match := initialDataAssignment.FindStringIndex(text)
-		if match == nil {
-			return true
+	channel = &Channel{ID: channelID, URL: channelURL(channelID), Title: metadata.Title, Description: metadata.Description}
+	// These URLs become server-side image requests. Never store arbitrary hosts.
+	var width int
+	for _, image := range metadata.Thumbnails {
+		raw := image.URL
+		if strings.HasPrefix(raw, "//") {
+			raw = "https:" + raw
 		}
-		var data struct {
-			Metadata struct {
-				Channel struct {
-					ID          string    `json:"externalId"`
-					Title       string    `json:"title"`
-					Description string    `json:"description"`
-					Avatar      Thumbnail `json:"avatar"`
-				} `json:"channelMetadataRenderer"`
-			} `json:"metadata"`
+		u, err := url.Parse(raw)
+		if err != nil || u.Scheme != "https" || u.User != nil || image.Width < width {
+			continue
 		}
-		// Decode one JSON value: script content may include a trailing semicolon
-		// and additional JavaScript. Never execute that JavaScript.
-		if json.NewDecoder(strings.NewReader(text[match[1]:])).Decode(&data) != nil {
-			return true
+		switch u.Host {
+		case "yt3.ggpht.com", "yt3.googleusercontent.com", "i.ytimg.com":
+			channel.Thumbnail, width = raw, image.Width
 		}
-		metadata := data.Metadata.Channel
-		if metadata.ID != channelID || strings.TrimSpace(metadata.Title) == "" {
-			return true
-		}
-		thumbnail := ""
-		for _, image := range metadata.Avatar.Thumbnails {
-			if image.URL != "" {
-				thumbnail = image.URL
-			}
-		}
-		if strings.HasPrefix(thumbnail, "//") {
-			thumbnail = "https:" + thumbnail
-		}
-		result = &Channel{
-			ID: metadata.ID, Title: metadata.Title, Description: metadata.Description,
-			Thumbnail: thumbnail, URL: channelURL(channelID),
-		}
-		return false
-	})
-	if result == nil {
-		return nil, fmt.Errorf("channel page contains no matching channel metadata")
 	}
-	return result, nil
+	return channel, nil
 }

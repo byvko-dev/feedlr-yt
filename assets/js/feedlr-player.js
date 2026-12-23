@@ -54,7 +54,9 @@
     if (!Number.isFinite(duration) || duration <= 0) return [];
     const ordered = (Array.isArray(chapters) ? chapters : []).flatMap((chapter, chapterIndex) => {
       if (!chapter || !Number.isFinite(chapter.start) || !Number.isFinite(chapter.end) || typeof chapter.title !== "string" || !chapter.title.trim()) return [];
-      const start = clamp(chapter.start, 0, duration), end = clamp(chapter.end, 0, duration);
+      // A final marker has no end until the media itself reports a duration.
+      const open = chapterIndex === chapters.length - 1 && chapter.end === chapter.start;
+      const start = clamp(chapter.start, 0, duration), end = open ? duration : clamp(chapter.end, 0, duration);
       return end > start ? [{ start, end, title: chapter.title.trim(), chapterIndex }] : [];
     }).sort((a, b) => a.start - b.start);
     const normal = ordered.map((chapter, i) => ({ ...chapter, end: Math.min(chapter.end, ordered[i + 1]?.start ?? duration) })).filter((chapter) => chapter.end > chapter.start);

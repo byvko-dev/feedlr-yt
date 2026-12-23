@@ -6,8 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cufee/feedlr-yt/internal/api/youtube/auth"
-	"github.com/cufee/feedlr-yt/tests/mock"
+	"github.com/cufee/feedlr-yt/internal/api/youtube/core"
 )
 
 func TestLiveYouTube(t *testing.T) {
@@ -19,20 +18,7 @@ func TestLiveYouTube(t *testing.T) {
 	}
 
 	httpClient := &http.Client{Timeout: 15 * time.Second}
-	session, err := auth.NewClientWithHTTPClient(&mock.AuthStore{}, httpClient, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { session.Close() })
-	done, err := session.Authenticate(t.Context(), true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	<-done
-	if session.AuthStatus() != auth.AuthStatusAuthenticated {
-		t.Fatal("device authentication failed")
-	}
-	client, err := NewClientWithHTTPClient(os.Getenv("YOUTUBE_API_KEY"), session, httpClient, nil)
+	client, err := NewClientWithHTTPClient(os.Getenv("YOUTUBE_API_KEY"), core.NewClient(nil), httpClient, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,7 +34,15 @@ func TestLiveYouTube(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLiveAnonymousMetadata(t *testing.T) {
+	if os.Getenv("FEEDLR_INTEGRATION_TESTS") != "1" {
+		t.Skip("set FEEDLR_INTEGRATION_TESTS=1 to run integration tests against live services")
+	}
+	client := &Client{metadata: core.NewClient(nil), playerGate: make(chan struct{}, 1)}
 	for id, want := range map[string]VideoType{
+		"EktGMkJeTlM": VideoTypeVideo, "aPqG5OIbiJo": VideoTypeVideo,
 		"GODPh96F0M0": VideoTypeStreamRecording, "aARsNGL-Xwc": VideoTypeVideo,
 		"KeLmi62DmjU": VideoTypeShort, "H4iECWYllc4": VideoTypeShort, "1GA8AngP758": VideoTypeShort,
 	} {

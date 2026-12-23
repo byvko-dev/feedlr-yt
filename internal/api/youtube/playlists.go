@@ -1,18 +1,27 @@
 package youtube
 
 import (
+	"cmp"
 	"context"
+	"math/rand/v2"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/pkg/errors"
 	"golang.org/x/sync/errgroup"
-	"google.golang.org/api/youtube/v3"
 )
 
 func (c *Client) GetPlaylistVideosContext(ctx context.Context, playlistId string, uploadedAfter time.Time, limit int, skipVideoIds ...string) ([]Video, error) {
+	videos, _, err := c.GetChannelUploads(ctx, playlistId, uploadedAfter, limit, skipVideoIds, nil)
+	return videos, err
+}
+
+// GetChannelUploads returns feed entries and cache-only metadata separately.
+// A Short or restricted video must not consume a slot in the feed.
+func (c *Client) GetChannelUploads(ctx context.Context, playlistId string, uploadedAfter time.Time, limit int, skip, retry []string) ([]Video, []Video, error) {
 	if playlistId == "" {
-		return nil, errors.New("playlist id cannot be blank")
+		return nil, nil, errors.New("playlist id cannot be blank")
 	}
 	if limit < 1 {
 		limit = 3
@@ -21,65 +30,101 @@ func (c *Client) GetPlaylistVideosContext(ctx context.Context, playlistId string
 	res, err := c.service.PlaylistItems.List([]string{"id", "snippet"}).PlaylistId(playlistId).MaxResults(50).Context(ctx).Do()
 	c.recorder.ObserveYouTubeAPICall("data_v3", "list_playlist_items", err)
 	if err != nil {
-		return nil, errors.Wrap(err, "playlist items failed")
+		return nil, nil, errors.Wrap(err, "playlist items failed")
 	}
 
-	group, batchCtx := errgroup.WithContext(ctx)
-	group.SetLimit(5)
+	// A failed lookup must not cancel other videos in this upload batch.
+	batch, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	videoDetails := make(chan Video, len(res.Items))
-	for _, item := range res.Items {
-		if batchCtx.Err() != nil || len(videoDetails) > limit+1 {
-			break
-		}
-		if item == nil || item.Snippet == nil || item.Snippet.ResourceId == nil || playlistItemLikelyShort(item) {
-			continue
-		}
-		id := item.Snippet.ResourceId.VideoId
-		publishedAt, _ := time.Parse(time.RFC3339, item.Snippet.PublishedAt)
-		if id == "" || slices.Contains(skipVideoIds, id) || publishedAt.Before(uploadedAfter) {
-			continue
-		}
-
-		group.Go(func() error {
-			details, err := c.GetVideoPlayerDetailsContext(batchCtx, id)
-			if err != nil {
-				return err
+	cacheOnly := make(chan Video, len(res.Items))
+	load := func(ctx context.Context, recheck bool) error {
+		var group errgroup.Group
+		group.SetLimit(5)
+		for _, item := range res.Items {
+			if ctx.Err() != nil || len(videoDetails) > limit+1 {
+				break
 			}
-			if details == nil || details.isShort() {
+			if item == nil || item.Snippet == nil || item.Snippet.ResourceId == nil {
+				continue
+			}
+			id := item.Snippet.ResourceId.VideoId
+			if id == "" || slices.Contains(skip, id) || slices.Contains(retry, id) != recheck {
+				continue
+			}
+			publishedAt, _ := time.Parse(time.RFC3339, item.Snippet.PublishedAt)
+			if !recheck && publishedAt.Before(uploadedAfter) {
+				continue
+			}
+			group.Go(func() error {
+				details, err := c.GetVideoPlayerDetailsContext(ctx, id)
+				if errors.Is(err, ErrUnavailable) {
+					// A members-first upload can have a playlist title before the player supplies one.
+					if title := strings.TrimSpace(item.Snippet.Title); title != "" && !recheck {
+						cacheOnly <- Video{ID: id, Type: VideoTypeFailed, Title: title, PublishedAt: publishedAt}
+					}
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				if details.Type == VideoTypePrivate || (recheck && details.Type == VideoTypeFailed) {
+					return nil
+				}
+				details.Description = cmp.Or(details.Description, item.Snippet.Description)
+				if !publishedAt.IsZero() {
+					details.PublishedAt = publishedAt
+				}
+				if details.Type == VideoTypeFailed || details.Type == VideoTypeShort {
+					cacheOnly <- details.Video
+				} else {
+					videoDetails <- details.Video
+				}
 				return nil
-			}
-
-			details.Title = item.Snippet.Title
-			details.Description = item.Snippet.Description
-			details.PublishedAt = publishedAt
-			videoDetails <- details.Video
-			return nil
-		})
+			})
+		}
+		return cmp.Or(group.Wait(), ctx.Err())
 	}
 
-	err = group.Wait()
-	if err == nil {
-		err = ctx.Err()
-	}
+	err = load(batch, false)
 	c.recorder.ObserveYouTubeAPICall("data_v3", "playlist_video_details_batch", err)
-	if err != nil {
-		return nil, err
+	// Rechecks stay eligible regardless of the cutoff. Give new uploads priority.
+	fresh := len(videoDetails)
+	if len(retry) > 0 && fresh < limit && batch.Err() == nil {
+		// A short deadline must not always exclude the same tail of the playlist.
+		rand.Shuffle(len(res.Items), func(i, j int) { res.Items[i], res.Items[j] = res.Items[j], res.Items[i] })
+		recheck, cancel := context.WithTimeout(batch, 5*time.Second)
+		recheckErr := load(recheck, true)
+		cancel()
+		c.recorder.ObserveYouTubeAPICall("data_v3", "playlist_video_rechecks", recheckErr)
+	}
+	if ctx.Err() != nil {
+		return nil, nil, ctx.Err()
 	}
 	close(videoDetails)
+	close(cacheOnly)
 
-	var videos []Video
+	var videos, hidden []Video
 	for item := range videoDetails {
 		videos = append(videos, item)
 	}
+	for item := range cacheOnly {
+		hidden = append(hidden, item)
+	}
 
-	// Keep the latest entries and return them oldest first for the cache.
-	slices.SortFunc(videos, func(a, b Video) int {
-		return a.PublishedAt.Compare(b.PublishedAt)
-	})
+	byDate := func(a, b Video) int {
+		return cmp.Or(a.PublishedAt.Compare(b.PublishedAt), cmp.Compare(a.ID, b.ID))
+	}
+	if fresh < limit && len(videos) > limit {
+		// Only trim rechecks: the cutoff can make a dropped first-pass item unreachable.
+		slices.SortFunc(videos[fresh:], byDate)
+		videos = slices.Delete(videos, fresh, fresh+len(videos)-limit)
+	}
+	slices.SortFunc(videos, byDate)
 	if len(videos) > limit {
 		videos = videos[len(videos)-limit:]
 	}
-	return videos, nil
+	return videos, hidden, err
 }
 
 // GetPlaylistMetadataContext returns the title and description for a YouTube playlist.
@@ -138,36 +183,4 @@ func (c *Client) GetAllPlaylistVideoIDsContext(ctx context.Context, playlistID s
 	}
 
 	return videoIDs, nil
-}
-
-func playlistItemLikelyShort(item *youtube.PlaylistItem) bool {
-	if item == nil || item.Snippet == nil {
-		return false
-	}
-	if looksLikeShortsMetadata(item.Snippet.Title, item.Snippet.Description) {
-		return true
-	}
-	return thumbnailDetailsPortrait(item.Snippet.Thumbnails)
-}
-
-func thumbnailDetailsPortrait(details *youtube.ThumbnailDetails) bool {
-	if details == nil {
-		return false
-	}
-	thumbnails := []*youtube.Thumbnail{
-		details.Default,
-		details.Medium,
-		details.High,
-		details.Standard,
-		details.Maxres,
-	}
-	for _, thumbnail := range thumbnails {
-		if thumbnail == nil {
-			continue
-		}
-		if thumbnail.Width > 0 && thumbnail.Height > 0 && thumbnail.Width < thumbnail.Height {
-			return true
-		}
-	}
-	return false
 }
