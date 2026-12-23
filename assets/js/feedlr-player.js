@@ -130,19 +130,23 @@
     }
   }
 
-  function levelIndex(levels, quality) {
+  function levelIndex(levels, quality, codecSet) {
     if (quality === "auto" || quality === "audio") return -1;
     const heights = levels.map(qualityHeight).filter(Boolean);
     const below = heights.filter(height => height <= Number(quality));
     const target = below.length ? Math.max(...below) : Math.min(...heights);
-    return levels.findLastIndex(level => qualityHeight(level) === target);
+    return levels.findLastIndex(level => qualityHeight(level) === target && (!codecSet || level.codecSet === codecSet));
   }
-  function applyQuality(player, quality) {
-    const level = levelIndex(player.levels, quality);
-    if (level === player.manualLevel) return;
+  function applyQuality(player, quality, live) {
+    // Mixing AVC and VP9 timestamps in one VOD buffer can stretch the seek bar
+    // by hours. Live switches must stay in-session to preserve the DVR window.
+    const codecSet = player.levels[player.currentLevel]?.codecSet || player.loadLevelObj?.codecSet;
+    const level = levelIndex(player.levels, quality, live ? undefined : codecSet);
+    if (level < 0 && quality !== "auto") return false;
+    if (level === player.manualLevel) return true;
     if (level < 0 || (level === player.currentLevel && level === player.nextLevel)) {
       player.loadLevel = level;
-      return;
+      return true;
     }
     // Loading the last fragment can race a deferred switch: once the VOD
     // ends there is no next download to apply the requested level to.
@@ -150,6 +154,7 @@
     const atEnd = details && !details.live && player.mainForwardBufferInfo?.end >= details.edge - details.targetduration;
     if (player.bufferedToEnd || atEnd) player.currentLevel = level;
     else player.nextLevel = level;
+    return true;
   }
 
   function playbackWindow(video, hls, live) {
@@ -759,13 +764,19 @@
     }
     selectQuality(value) {
       const quality = qualityPreference(value);
+      const player = this.adapter?.player;
+      let reload = (quality === "audio") !== this.audioOnly;
+      if (!reload && !this.audioOnly && player) {
+        reload = !applyQuality(player, quality, this.live);
+        if (reload && (document.hidden || global.navigator.onLine === false)) {
+          this.notice("Selected quality unavailable. Keeping current quality.");
+          return Promise.resolve();
+        }
+      }
       this.qualityRetried = false;
       this.quality = quality;
       write(qualityKey, quality);
-      if ((quality === "audio") !== this.audioOnly) {
-        return this.switchPlayer("native", this.snapshot(), "quality_switch");
-      }
-      if (!this.audioOnly && this.adapter?.player) applyQuality(this.adapter.player, quality);
+      if (reload) return this.switchPlayer("native", this.snapshot(), "quality_switch");
       this.publish();
       return Promise.resolve();
     }

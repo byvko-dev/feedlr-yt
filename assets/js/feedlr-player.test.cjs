@@ -36,6 +36,20 @@ test('switching a fully buffered VOD replaces the old quality even without anoth
   assert.equal(player.currentLevel, 0);
 });
 
+test('manual quality keeps the playing codec when YouTube offers both at the requested height', () => {
+  const player = { currentLevel: 0, levels: [
+    { height: 240, codecSet: 'avc1,mp4a' },
+    { height: 720, codecSet: 'avc1,mp4a' },
+    { height: 720, codecSet: 'vp09,mp4a' },
+    { height: 1440, codecSet: 'vp09,mp4a' },
+  ] };
+  applyQuality(player, '720');
+  assert.equal(player.nextLevel, 1);
+  player.currentLevel = 3;
+  applyQuality(player, '720');
+  assert.equal(player.nextLevel, 2);
+});
+
 test('missing or unauthorized fragments can expire early; server errors wait for actual expiry', () => {
   for (const code of [401, 403, 404, 410]) {
     assert.equal(expirationError({ response: { code } }, 10000, 9999), true, String(code));
@@ -485,6 +499,12 @@ test('live playback starts at the live edge, clamps DVR seeks and never saves VO
   player.latestLevelDetails = {live: true, fragmentStart: 540, edge: 840};
   h.controller.seekTo(500);
   assert.equal(player.video.currentTime, 540);
+  player.levels[0].codecSet = 'avc1,mp4a';
+  player.levels[1].codecSet = 'vp09,mp4a';
+  player.currentLevel = 0;
+  await h.controller.selectQuality('1080');
+  assert.equal(player.nextLevel, 1);
+  assert.equal(h.controller.getCurrentTime(), 540);
   h.controller.seekTo(980);
   assert.equal(player.video.currentTime, 840);
   h.controller.saveProgress();
@@ -1464,6 +1484,28 @@ test('manual and automatic quality choices update the current HLS session and sa
   }
   assert.equal(h.players.length, 1);
   h.controller.cleanup();
+});
+
+test('a VOD quality that requires a new codec starts a fresh buffer at the paused seek target', async () => {
+  const h = harness();
+  await h.controller.start;
+  const player = h.players[0];
+  player.levels[0].codecSet = 'avc1,mp4a';
+  player.levels[1].codecSet = 'vp09,mp4a';
+  player.currentLevel = 0;
+  h.controller.pauseVideo();
+  h.controller.seekTo(1159.5);
+  h.win.navigator.onLine = false;
+  await h.controller.selectQuality('1080');
+  assert.equal(player.destroyed, undefined, 'an offline switch must keep the buffered video');
+  assert.equal(h.controller.quality, 'auto');
+  h.win.navigator.onLine = true;
+  await h.controller.selectQuality('1080');
+  assert.equal(h.players.length, 2);
+  assert.equal(h.players[1].loadLevel, 1);
+  assert.equal(h.players[1].startPosition, 1159.5);
+  assert.equal(h.players[1].video.paused, true);
+  await h.controller.cleanup();
 });
 
 test('quality preference survives lower-resolution videos and remounts', async () => {
