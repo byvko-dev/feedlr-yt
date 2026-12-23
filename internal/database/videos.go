@@ -37,7 +37,7 @@ func (c *postgresClient) GetChannelVideos(ctx context.Context, channelIDs []stri
 	case "streams":
 		query = query.WhereIn("type", []string{"live_stream", "upcoming_stream", "stream_recording"})
 	default:
-		query = query.WhereNotIn("type", []string{"private", "short"})
+		query = query.WhereNotIn("type", []string{"private", "short", "failed"})
 	}
 	if limit > 0 {
 		query = query.Limit(limit)

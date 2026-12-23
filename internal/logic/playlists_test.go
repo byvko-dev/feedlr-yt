@@ -10,6 +10,7 @@ import (
 
 	"github.com/aarondl/null/v9"
 	"github.com/cufee/feedlr-yt/internal/api/youtube"
+	"github.com/cufee/feedlr-yt/internal/api/youtube/core"
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/database/dbtest"
 	"github.com/cufee/feedlr-yt/internal/database/models"
@@ -90,6 +91,52 @@ func TestPlaylistSummariesAndMembershipBatchOwnedPlaylists(t *testing.T) {
 type playlistTransport func(*http.Request) (*http.Response, error)
 
 func (f playlistTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestRestrictedMetadataStaysInPlaylistsAndHistoryOnly(t *testing.T) {
+	is, ctx := is.New(t), t.Context()
+	db, err := database.NewPostgresClient(dbtest.URL(t))
+	is.NoErr(err)
+	defer db.Close()
+	_, err = db.CreateUser(ctx, "viewer", "viewer")
+	is.NoErr(err)
+	is.NoErr(db.UpsertChannel(ctx, &models.Channel{ID: cacheTestChannelID, Title: "Channel", Thumbnail: "avatar", UploadsPlaylistID: uploadsID}))
+	metadata := mock.Metadata{GetVideo: func(_ context.Context, id string) (core.Video, error) {
+		v := core.Video{ID: id, Title: "Public title", ChannelID: cacheTestChannelID}
+		v.Availability.Status = "UNPLAYABLE"
+		if id == "age00000000" {
+			v.Availability.Status = "LOGIN_REQUIRED"
+			v.Availability.Reason = "Sign in to confirm your age"
+		}
+		return v, nil
+	}}
+	h := &http.Client{Transport: mock.Transport(func(*http.Request) (*http.Response, error) {
+		return mock.Response(200, `{"items":[{"snippet":{"resourceId":{"videoId":"age00000000"}}}]}`), nil
+	})}
+	yt, err := youtube.NewClientWithHTTPClient("key", metadata, h, nil)
+	is.NoErr(err)
+	l := &Library{DB: db, YouTube: yt}
+	playlist, err := l.CreateImportedPlaylist(ctx, "viewer", "Playlist", "", "remote")
+	is.NoErr(err)
+	added, err := l.SyncYouTubePlaylist(ctx, playlist)
+	is.NoErr(err)
+	is.Equal(added, 1)
+	_, err = db.PatchViewState(ctx, "viewer", "members0000", database.ViewStatePatch{Progress: new(57), DeferMissingTV: true})
+	is.NoErr(err)
+	m := newTVMetadataImporter(db, yt)
+	defer m.shutdown()
+	m.dispatch()
+	m.tasks.Wait()
+	views, err := db.GetRecentUserViews(ctx, "viewer", "youtube", 1, 0)
+	is.NoErr(err)
+	is.Equal(len(views), 1)
+	is.True(views[0].Video != nil && views[0].Video.Title == "Public title" && views[0].Progress == 57)
+	page, err := l.GetChannelPageProps(ctx, "viewer", cacheTestChannelID)
+	is.NoErr(err)
+	is.Equal(len(page.Videos), 0)
+	ids, err := db.GetCachedVideoIDs(ctx, cacheTestChannelID, 24)
+	is.NoErr(err)
+	is.Equal(len(ids), 0)
+}
 
 func TestSyncYouTubePlaylistPreservesEditsDuringFetch(t *testing.T) {
 	is := is.New(t)

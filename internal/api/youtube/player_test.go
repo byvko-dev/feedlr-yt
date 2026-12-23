@@ -37,6 +37,7 @@ func TestPlayerClassification(t *testing.T) {
 		{"live", func(v *core.Video) { v.IsLive = true }, VideoTypeLiveStream},
 		{"upcoming", func(v *core.Video) { v.IsUpcoming = true; v.Availability.Status = "LIVE_STREAM_OFFLINE" }, VideoTypeUpcomingStream},
 		{"recording without duration", func(v *core.Video) { v.IsLiveContent = true }, VideoTypeStreamRecording},
+		{"processing recording", func(v *core.Video) { v.IsLiveContent = true; v.Availability.Status = "LIVE_STREAM_OFFLINE" }, VideoTypeStreamRecording},
 		{"short", func(v *core.Video) { v.ContentKind.Kind = "short" }, VideoTypeShort},
 		{"unknown", func(v *core.Video) { v.ContentKind.Kind = "unknown"; v.Title = "#shorts" }, VideoTypeVideo},
 		{"private", func(v *core.Video) { v.IsPrivate = true; v.Availability.Status = "LOGIN_REQUIRED" }, VideoTypePrivate},

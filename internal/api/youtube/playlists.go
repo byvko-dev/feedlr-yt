@@ -51,7 +51,7 @@ func (c *Client) GetPlaylistVideosContext(ctx context.Context, playlistId string
 			if err != nil {
 				return err
 			}
-			if details.unplayable || details.Type == VideoTypeShort || details.Type == VideoTypePrivate {
+			if details.Type == VideoTypeFailed || details.Type == VideoTypeShort || details.Type == VideoTypePrivate {
 				return nil
 			}
 

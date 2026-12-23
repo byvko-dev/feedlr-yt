@@ -90,7 +90,7 @@ func matchesFilter(kind youtube.VideoType, filter types.VideoFilter) bool {
 	case types.VideoFilterStreams:
 		return kind == youtube.VideoTypeLiveStream || kind == youtube.VideoTypeUpcomingStream || kind == youtube.VideoTypeStreamRecording
 	default:
-		return kind != youtube.VideoTypePrivate && kind != youtube.VideoTypeShort
+		return kind != youtube.VideoTypePrivate && kind != youtube.VideoTypeShort && kind != youtube.VideoTypeFailed
 	}
 }
 
