@@ -120,19 +120,25 @@ func TestCacheChannelVideosInterruptedRefreshRetriesFirstImport(t *testing.T) {
 		if r.URL.Path != "/youtube/v3/playlistItems" {
 			return nil, fmt.Errorf("unexpected request: %s", r.URL.Path)
 		}
-		// Both uploads predate the overlap window after a successful refresh.
+		// All uploads predate the overlap window after a successful refresh.
 		return mock.Response(http.StatusOK, `{"items":[
 			{"snippet":{"publishedAt":"2020-01-01T00:00:00Z","resourceId":{"videoId":"first000000"}}},
+			{"snippet":{"publishedAt":"2019-12-21T00:00:00Z","resourceId":{"videoId":"age00000000"}}},
 			{"snippet":{"publishedAt":"2019-12-01T00:00:00Z","resourceId":{"videoId":"older000000"}}}
 		]}`), nil
 	})}
 	var attempts atomic.Int32
 	metadata := mock.Metadata{GetVideo: func(_ context.Context, id string) (core.Video, error) {
-		if id == "older000000" && attempts.Add(1) <= 2 {
-			return core.Video{}, errors.New("metadata request failed")
-		}
 		v := core.Video{ID: id, Title: "Video", ChannelID: cacheTestChannelID}
 		v.Availability.Status = "OK"
+		if id == "age00000000" {
+			v.Availability.Status = "LOGIN_REQUIRED"
+			v.Availability.Reason = "Sign in to confirm your age"
+		}
+		if id == "older000000" && attempts.Add(1) <= 2 {
+			v.Availability.Status = "LOGIN_REQUIRED"
+			v.Availability.Messages = []string{"Sign in to confirm you’re not a bot"}
+		}
 		return v, nil
 	}}
 	var err error

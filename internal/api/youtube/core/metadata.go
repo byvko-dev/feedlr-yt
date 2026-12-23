@@ -24,7 +24,9 @@ type Video struct {
 		Kind string `json:"kind"`
 	} `json:"content_kind"`
 	Availability struct {
-		Status string `json:"status"`
+		Status   string   `json:"status"`
+		Reason   string   `json:"reason"`
+		Messages []string `json:"messages"`
 	} `json:"availability"`
 	Thumbnails []Thumbnail `json:"thumbnails"`
 	Chapters   []Chapter   `json:"chapters"`

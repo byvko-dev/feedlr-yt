@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -57,6 +58,25 @@ func TestPlayerClassification(t *testing.T) {
 	}
 }
 
+func TestRestrictedDetailsRemainUsableForHistory(t *testing.T) {
+	v := publicVideo("abcdefghijk")
+	v.Availability.Status = "UNPLAYABLE"
+	v.DurationSeconds = new(77.0)
+	v.Chapters = []core.Chapter{{Title: "Intro"}}
+	c := playerClient(t, func(context.Context, string) (core.Video, error) { return v, nil })
+	details, err := c.GetVideoPlayerDetailsContext(t.Context(), v.ID)
+	if err != nil || details.Title != v.Title || details.ChannelID != v.ChannelID || details.Duration != 77 {
+		t.Fatalf("missing history metadata: %+v, %v", details, err)
+	}
+	if timeline, err := c.GetVideoTimeline(t.Context(), v.ID, 77); !errors.Is(err, errUnavailable) || len(timeline.Chapters) != 0 {
+		t.Fatalf("restricted timeline: %+v, %v", timeline, err)
+	}
+	v.Title = ""
+	if got, err := c.GetVideoPlayerDetailsContext(t.Context(), v.ID); got != nil || !errors.Is(err, errUnavailable) {
+		t.Fatalf("incomplete refusal: %+v, %v", got, err)
+	}
+}
+
 func TestPlayerRetryAndDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		calls := 0
@@ -68,6 +88,7 @@ func TestPlayerRetryAndDeadline(t *testing.T) {
 			case 2:
 				v := publicVideo(id)
 				v.Availability.Status = "LOGIN_REQUIRED"
+				v.Availability.Reason = "Sign in to confirm you are not a bot"
 				return v, nil
 			default:
 				<-ctx.Done()
@@ -112,7 +133,7 @@ func TestPlaylistKeepsGoodVideosAcrossFailuresAndRefusals(t *testing.T) {
 		return mock.Response(200, `{"items":[null,{},{"snippet":{}},
 			{"snippet":{"resourceId":{"videoId":"skip0000000"}}},
 			{"snippet":{"resourceId":{"videoId":"failed00000"}}},
-			{"snippet":{"resourceId":{"videoId":"denied00000"}}},
+			{"snippet":{"publishedAt":"2026-01-04T01:00:00Z","resourceId":{"videoId":"denied00000"}}},
 			{"snippet":{"resourceId":{"videoId":"short000000"}}},
 			{"snippet":{"publishedAt":"2026-01-03T01:00:00Z","resourceId":{"videoId":"newer000000"}}},
 			{"snippet":{"title":"#shorts","publishedAt":"2026-01-02T01:00:00Z","resourceId":{"videoId":"brief000000"}}},
@@ -126,4 +147,34 @@ func TestPlaylistKeepsGoodVideosAcrossFailuresAndRefusals(t *testing.T) {
 	if !errors.Is(err, failed) || len(got) != 2 || got[0].ID != "brief000000" || got[0].Duration != 42 || got[1].ID != "newer000000" {
 		t.Fatalf("partial batch: %+v, %v", got, err)
 	}
+}
+
+func TestUploadDeadlineKeepsResultsUnlessCallerCanceled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		metadata := mock.Metadata{GetVideo: func(ctx context.Context, id string) (core.Video, error) {
+			if id == "first000000" {
+				return publicVideo(id), nil
+			}
+			<-ctx.Done()
+			return core.Video{}, ctx.Err()
+		}}
+		h := &http.Client{Transport: mock.Transport(func(*http.Request) (*http.Response, error) {
+			items := `{"snippet":{"resourceId":{"videoId":"first000000"}}}` + strings.Repeat(`,{"snippet":{"resourceId":{"videoId":"stalled0000"}}}`, 15)
+			return mock.Response(200, `{"items":[`+items+`]}`), nil
+		})}
+		c, err := NewClientWithHTTPClient("key", metadata, h, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		got, err := c.GetPlaylistVideosContext(t.Context(), "uploads", time.Time{}, 3)
+		if !errors.Is(err, context.DeadlineExceeded) || len(got) != 1 || time.Since(start) > 30*time.Second {
+			t.Fatalf("batch deadline: %v, %v, after %v", got, err, time.Since(start))
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if got, err := c.GetPlaylistVideosContext(ctx, "uploads", time.Time{}, 3); len(got) != 0 || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("caller deadline: %v, %v", got, err)
+		}
+	})
 }

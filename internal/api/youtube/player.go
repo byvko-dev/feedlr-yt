@@ -28,9 +28,11 @@ const (
 
 type VideoDetails struct {
 	Video
-	ChannelID    string `json:"channelId"`
-	ChannelTitle string `json:"channelTitle"`
-	Duration     int    `json:"duration"`
+	ChannelID         string `json:"channelId"`
+	ChannelTitle      string `json:"channelTitle"`
+	Duration          int    `json:"duration"`
+	PublishedDateOnly bool   `json:"-"`
+	unplayable        bool
 }
 
 // Pace starts, not in-flight requests. The per-client gate is idle when there
@@ -88,14 +90,20 @@ func (c *Client) video(ctx context.Context, id string) (core.Video, error) {
 		return core.Video{ID: id, IsPrivate: true}, nil
 	}
 	switch video.Availability.Status {
-	case "OK":
+	case "OK", "UNPLAYABLE":
 	case "LIVE_STREAM_OFFLINE":
 		if !video.IsUpcoming {
 			return core.Video{}, errUnavailable
 		}
 	case "LOGIN_REQUIRED":
-		c.recorder.ObserveYouTubeAPICall("player", "login_required", ErrLoginRequired)
-		return core.Video{}, ErrLoginRequired
+		// A bot check can clear on a later refresh. Age restrictions cannot.
+		for _, message := range append(video.Availability.Messages, video.Availability.Reason) {
+			if strings.Contains(strings.ToLower(message), "not a bot") {
+				c.recorder.ObserveYouTubeAPICall("player", "bot_detection", ErrLoginRequired)
+				return core.Video{}, ErrLoginRequired
+			}
+		}
+		return core.Video{}, errUnavailable
 	default:
 		return core.Video{}, errUnavailable
 	}
@@ -112,7 +120,11 @@ func (c *Client) GetVideoPlayerDetailsContext(ctx context.Context, id string) (d
 	if v.IsPrivate {
 		return &VideoDetails{Video: Video{ID: id, Type: VideoTypePrivate}}, nil
 	}
+	unplayable := v.Availability.Status == "UNPLAYABLE"
 	if strings.TrimSpace(v.Title) == "" || !channelIDPattern.MatchString(v.ChannelID) {
+		if unplayable {
+			return nil, errUnavailable
+		}
 		return nil, errors.New("incomplete youtube video metadata")
 	}
 	kind := VideoTypeVideo
@@ -139,6 +151,8 @@ func (c *Client) GetVideoPlayerDetailsContext(ctx context.Context, id string) (d
 	}
 	return &VideoDetails{
 		ChannelID: v.ChannelID, ChannelTitle: v.ChannelTitle, Duration: duration,
+		PublishedDateOnly: v.PublishedAt == nil && !published.IsZero(),
+		unplayable:        unplayable,
 		Video: Video{
 			ID: id, Type: kind, Title: v.Title, Description: v.Description,
 			PublishedAt: published, Duration: duration,
