@@ -67,6 +67,11 @@ for (const kind of ["video", "podcast"] as const) {
         expect(geometry.scrollHeight).toBeLessThanOrEqual(geometry.height);
         await expect(page.locator(".feedlr-controls")).toHaveCount(1);
         if (viewport === "mobile") {
+          if (size !== "landscape") {
+            const row = await page.locator(".fp-row").boundingBox();
+            expect(row && row.y + row.height).toBe(geometry.height - 16);
+            await expect(media).toHaveCSS("padding-bottom", "0px");
+          }
           const forward = page.getByRole("button", { name: "Forward 10 seconds" });
           await expect(forward).toBeInViewport();
           const position = () => media.evaluate((v: HTMLVideoElement) => v.currentTime);

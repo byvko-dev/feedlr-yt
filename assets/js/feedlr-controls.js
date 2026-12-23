@@ -292,9 +292,6 @@
       }
     });
     on(video, "durationchange", () => setData(controller.chapters, controller.options.segments));
-    if (mobile) on(video, "resize", () => {
-      if (video.videoWidth) box.style.setProperty("--half-picture", `${50 * video.videoHeight / video.videoWidth}cqw`);
-    });
     function clearWaiting() {
       clearTimeout(waiting);
       chip.hidden = true;

@@ -110,15 +110,13 @@
     .fp-preview .fp-image { width: 110px; margin: auto; }
 }
 @container (aspect-ratio < 4/5) {
-    .fp-touch video, .fp-touch .feedlr-audio-visual { padding-bottom: 152px; }
-    .fp-touch .feedlr-controls { bottom: max(0px, 50cqh - var(--half-picture, 28.125cqw) - 116px); padding-top: 0; display: flex; flex-direction: column; }
+    .fp-touch .feedlr-controls { display: flex; flex-direction: column; }
     .fp-touch .fp-transport { position: static; transform: none; align-self: center; order: -1; margin-bottom: 6px; }
     .fp-touch .fp-transport .fp-button { background: var(--fp-glass); }
     .fp-touch .fp-transport .fp-button:nth-child(2) { color: #181322; background: var(--fp-accent); }
     .fp-touch .fp-rail { margin: 0; }
     .fp-touch .fp-row { gap: 4px; font-size: 13px; }
     .fp-touch .fp-button:has(.fp-chapter) { max-width: 42%; }
-    .fp-touch .fp-chip { top: calc(50% - 76px); }
 }
 @container (aspect-ratio < 4/5) and (width >= 365px) {
     .fp-touch .fp-chapter { display: block; }
