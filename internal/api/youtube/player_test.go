@@ -180,6 +180,11 @@ func TestUploadDeadlineKeepsResultsUnlessCallerCanceled(t *testing.T) {
 		if !errors.Is(err, context.DeadlineExceeded) || len(got) != 1 || time.Since(start) > 30*time.Second {
 			t.Fatalf("batch deadline: %v, %v, after %v", got, err, time.Since(start))
 		}
+		start = time.Now()
+		got, _, err = c.GetChannelUploads(t.Context(), "uploads", time.Time{}, 3, nil, []string{"stalled0000"})
+		if err != nil || len(got) != 1 || time.Since(start) > 5*time.Second {
+			t.Fatalf("rechecking restricted uploads held up new videos: %v, %v, after %v", got, err, time.Since(start))
+		}
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
 		if got, err := c.GetPlaylistVideosContext(ctx, "uploads", time.Time{}, 3); len(got) != 0 || !errors.Is(err, context.DeadlineExceeded) {

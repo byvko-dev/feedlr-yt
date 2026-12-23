@@ -35,55 +35,65 @@ func (c *Client) GetChannelUploads(ctx context.Context, playlistId string, uploa
 	// A failed lookup must not cancel other videos in this upload batch.
 	batch, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	var group errgroup.Group
-	group.SetLimit(5)
 	videoDetails := make(chan Video, len(res.Items))
 	cacheOnly := make(chan Video, len(res.Items))
-	for _, item := range res.Items {
-		if batch.Err() != nil || len(videoDetails) > limit+1 {
-			break
-		}
-		if item == nil || item.Snippet == nil || item.Snippet.ResourceId == nil {
-			continue
-		}
-		id := item.Snippet.ResourceId.VideoId
-		publishedAt, _ := time.Parse(time.RFC3339, item.Snippet.PublishedAt)
-		recheck := slices.Contains(retry, id)
-		if id == "" || slices.Contains(skip, id) || (!recheck && publishedAt.Before(uploadedAfter)) {
-			continue
-		}
-
-		group.Go(func() error {
-			details, err := c.GetVideoPlayerDetailsContext(batch, id)
-			if errors.Is(err, errUnavailable) {
-				// An uploads playlist can identify a members-first video before the player does.
-				title := strings.TrimSpace(item.Snippet.Title)
-				if title == "" {
+	load := func(ctx context.Context, recheck bool) error {
+		var group errgroup.Group
+		group.SetLimit(5)
+		for _, item := range res.Items {
+			if ctx.Err() != nil || len(videoDetails) > limit+1 {
+				break
+			}
+			if item == nil || item.Snippet == nil || item.Snippet.ResourceId == nil {
+				continue
+			}
+			id := item.Snippet.ResourceId.VideoId
+			if id == "" || slices.Contains(skip, id) || slices.Contains(retry, id) != recheck {
+				continue
+			}
+			publishedAt, _ := time.Parse(time.RFC3339, item.Snippet.PublishedAt)
+			if !recheck && publishedAt.Before(uploadedAfter) {
+				continue
+			}
+			group.Go(func() error {
+				details, err := c.GetVideoPlayerDetailsContext(ctx, id)
+				if errors.Is(err, errUnavailable) {
+					// A members-first upload can have a playlist title before the player supplies one.
+					if title := strings.TrimSpace(item.Snippet.Title); title != "" && !recheck {
+						cacheOnly <- Video{ID: id, Type: VideoTypeFailed, Title: title, PublishedAt: publishedAt}
+					}
 					return nil
 				}
-				details = &VideoDetails{Video: Video{ID: id, Type: VideoTypeFailed, Title: title}}
-			} else if err != nil {
-				return err
-			}
-			if details.Type == VideoTypePrivate || (recheck && details.Type == VideoTypeFailed) {
+				if err != nil {
+					return err
+				}
+				if details.Type == VideoTypePrivate || (recheck && details.Type == VideoTypeFailed) {
+					return nil
+				}
+				details.Description = cmp.Or(details.Description, item.Snippet.Description)
+				if !publishedAt.IsZero() {
+					details.PublishedAt = publishedAt
+				}
+				if details.Type == VideoTypeFailed || details.Type == VideoTypeShort {
+					cacheOnly <- details.Video
+				} else {
+					videoDetails <- details.Video
+				}
 				return nil
-			}
-
-			details.Description = cmp.Or(details.Description, item.Snippet.Description)
-			if !publishedAt.IsZero() {
-				details.PublishedAt = publishedAt
-			}
-			if details.Type == VideoTypeFailed || details.Type == VideoTypeShort {
-				cacheOnly <- details.Video
-			} else {
-				videoDetails <- details.Video
-			}
-			return nil
-		})
+			})
+		}
+		return cmp.Or(group.Wait(), ctx.Err())
 	}
 
-	err = cmp.Or(group.Wait(), batch.Err())
+	err = load(batch, false)
 	c.recorder.ObserveYouTubeAPICall("data_v3", "playlist_video_details_batch", err)
+	// Rechecks stay eligible regardless of the cutoff. Give new uploads priority.
+	if len(retry) > 0 && len(videoDetails) < limit && batch.Err() == nil {
+		recheck, cancel := context.WithTimeout(batch, 5*time.Second)
+		recheckErr := load(recheck, true)
+		cancel()
+		c.recorder.ObserveYouTubeAPICall("data_v3", "playlist_video_rechecks", recheckErr)
+	}
 	if ctx.Err() != nil {
 		return nil, nil, ctx.Err()
 	}

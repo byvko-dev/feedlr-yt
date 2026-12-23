@@ -13,9 +13,15 @@ import (
 
 func TestTimelinePreservesPreviewsWithoutDuration(t *testing.T) {
 	v := publicVideo("abcdefghijk")
+	v.Sources = []string{"player"}
 	v.Storyboard = &core.Storyboard{Count: 6, Interval: 10, Width: 160, Height: 90, Columns: 3, Rows: 2, Sheets: []string{"https://i.ytimg.com/sb/sheet.jpg"}}
 	c := playerClient(t, func(context.Context, string) (core.Video, error) { return v, nil })
 	timeline, err := c.GetVideoTimeline(t.Context(), v.ID, 0)
+	if err == nil || timeline.Storyboard == nil {
+		t.Fatalf("player-only previews must remain usable while chapters retry: %+v, %v", timeline, err)
+	}
+	v.Sources = append(v.Sources, "watch_page")
+	timeline, err = c.GetVideoTimeline(t.Context(), v.ID, 0)
 	if err != nil || len(timeline.Chapters) != 0 || timeline.Storyboard == nil || timeline.Storyboard.Interval != 10 || len(timeline.Storyboard.Sheets) != 1 {
 		t.Fatalf("missing scrub previews: %+v, %v", timeline, err)
 	}

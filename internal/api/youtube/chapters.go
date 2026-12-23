@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"time"
 
 	"github.com/cufee/feedlr-yt/internal/api/youtube/core"
@@ -55,6 +56,10 @@ func (c *Client) GetVideoTimeline(ctx context.Context, videoID string, duration 
 			board.Duration = duration
 		}
 		timeline.Storyboard = &board
+	}
+	if len(timeline.Chapters) == 0 && !slices.Contains(v.Sources, "watch_page") {
+		// Serve the player's previews, but use the short cache TTL for missing chapters.
+		return timeline, fmt.Errorf("youtube timeline lacks a matching watch page")
 	}
 	return timeline, nil
 }

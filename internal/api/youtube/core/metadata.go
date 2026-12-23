@@ -100,6 +100,7 @@ func ParseDescription(id, description string, duration float64) []Chapter {
 	video, err := invoke[Video](map[string]any{
 		"type": "parse_video", "video_id": id,
 		"json": map[string]any{"videoDetails": map[string]string{
+			"videoId":          id,
 			"shortDescription": description,
 			"lengthSeconds":    strconv.FormatFloat(duration, 'f', -1, 64),
 		}},
