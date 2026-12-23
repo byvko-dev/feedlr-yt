@@ -119,6 +119,8 @@ func TestRestrictedMetadataStaysInPlaylistsAndHistoryOnly(t *testing.T) {
 			v.Availability.Status = "UNPLAYABLE"
 			if public {
 				v.Availability.Status = "OK"
+			} else if id == "members0001" {
+				v.Title, v.ChannelID = "", ""
 			}
 		}
 		return v, nil
@@ -129,7 +131,7 @@ func TestRestrictedMetadataStaysInPlaylistsAndHistoryOnly(t *testing.T) {
 			return mock.Response(200, fmt.Sprintf(`{"items":[
 				{"snippet":{"publishedAt":%q,"resourceId":{"videoId":"short000000"}}},
 				{"snippet":{"publishedAt":%q,"resourceId":{"videoId":"members0000"}}},
-				{"snippet":{"publishedAt":%q,"resourceId":{"videoId":"members0001"}}}
+				{"snippet":{"publishedAt":%q,"title":"Early access","resourceId":{"videoId":"members0001"}}}
 			]}`, time.Now().Format(time.RFC3339), published, published)), nil
 		}
 		return mock.Response(200, `{"items":[{"snippet":{"resourceId":{"videoId":"age00000000"}}},{"snippet":{"resourceId":{"videoId":"check000000"}}}]}`), nil
@@ -173,6 +175,7 @@ func TestRestrictedMetadataStaysInPlaylistsAndHistoryOnly(t *testing.T) {
 	is.Equal(imports[1].ID, "members0001")
 	for _, video := range imports {
 		is.Equal(video.Type, "video")
+		is.Equal(video.Title, "Public title")
 	}
 }
 

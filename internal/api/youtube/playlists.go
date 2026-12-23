@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/pkg/errors"
@@ -55,9 +56,13 @@ func (c *Client) GetChannelUploads(ctx context.Context, playlistId string, uploa
 		group.Go(func() error {
 			details, err := c.GetVideoPlayerDetailsContext(batch, id)
 			if errors.Is(err, errUnavailable) {
-				return nil
-			}
-			if err != nil {
+				// An uploads playlist can identify a members-first video before the player does.
+				title := strings.TrimSpace(item.Snippet.Title)
+				if title == "" {
+					return nil
+				}
+				details = &VideoDetails{Video: Video{ID: id, Type: VideoTypeFailed, Title: title}}
+			} else if err != nil {
 				return err
 			}
 			if details.Type == VideoTypePrivate || (recheck && details.Type == VideoTypeFailed) {
