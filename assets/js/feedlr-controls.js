@@ -260,7 +260,7 @@
     on(seek, "change", () => { controller.seekTo(Number(seek.value)); dragging = false; bubble.hidden = true; reveal(); });
     on(seek, "pointercancel", () => { dragging = false; bubble.hidden = true; update(); reveal(); });
     on(document, "keydown", event => {
-      if (event.key === "Tab" || box.contains(event.target)) reveal();
+      if (!event.altKey && !event.metaKey && !event.ctrlKey && (event.key === "Tab" || box.contains(event.target))) reveal();
       if (event.key === "Escape" && !panel.hidden) { event.preventDefault(); close(); }
       if (event.target === seek && [" ", "Enter"].includes(event.key)) { event.preventDefault(); toggle(); }
     });

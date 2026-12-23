@@ -175,8 +175,9 @@ function harness({
     mute() { this.muted = true; } unMute() { this.muted = false; } isMuted() { return this.muted; }
     getAvailablePlaybackRates() { return [0.5, 1, 1.5, 2]; }
     setPlaybackRate(value) { this.rate = value; } getPlaybackRate() { return this.rate; }
-    cueVideoById({ startSeconds }) { this.position = startSeconds; this.state = 5; }
-    seekTo(value) { this.position = value; } getCurrentTime() { return this.position; }
+    cueVideoById({ startSeconds }) { this.position = startSeconds; this.state = 5; this.rate = 1; }
+    seekTo(value) { this.position = value; if (this.state === 5) this.playVideo(); }
+    getCurrentTime() { return this.position; }
     playVideo() { if (blocked === 'iframe') { this.options.events.onAutoplayBlocked(); return; } this.state = 1; this.options.events.onStateChange({ data: 1 }); }
     pauseVideo() { this.state = 2; this.options.events.onStateChange({ data: 2 }); }
     getPlayerState() { return this.state; } unloadModule() {} destroy() { this.position = 0; this.options.events.onStateChange({ data: 0 }); }
@@ -457,6 +458,15 @@ test('browser HLS waits for metadata and restores progress when hls.js is unsupp
   await controller.start;
   assert.equal(video.currentTime, 120);
   assert.equal(video.paused, false);
+  video.pause();
+  const retry = controller.retry();
+  await settle();
+  const paused = controller.adapter.video;
+  paused.readyState = 1;
+  paused.dispatchEvent(h.event('loadedmetadata'));
+  await retry;
+  assert.equal(paused.paused, true);
+  assert.equal(controller.getSnapshot().loading, false);
   controller.cleanup();
 });
 
@@ -496,7 +506,7 @@ test('hls.js can recover nonfatal errors without a controller reload or fallback
   h.controller.cleanup();
 });
 
-test('an expired manual rendition refreshes once, then reports Auto if it stays unavailable', async () => {
+test('an expired manual rendition refreshes once, then reports Auto if it stays unavailable', async t => {
   const h = harness();
   await h.controller.start;
   h.controller.seekTo(212.5);
@@ -510,10 +520,17 @@ test('an expired manual rendition refreshes once, then reports Auto if it stays 
   assert.equal(h.players[1].loadLevel, 0);
   assert.equal(h.players[1].startPosition, 212.5);
   assert.equal(h.controller.quality, '720');
+  for (let step = 0; step < 12; step++) {
+    h.players[1].video.currentTime += 0.5;
+    t.mock.timers.tick(500);
+  }
   await expire(h.players[1]);
   assert.equal(h.players.length, 2);
   assert.equal(h.controller.quality, 'auto');
   assert.match(h.controller.getSnapshot().notice, /Using Auto/);
+  await h.controller.selectQuality('1080');
+  await expire(h.players[1]);
+  assert.equal(h.players[2].loadLevel, 1);
   await h.controller.cleanup();
 });
 
@@ -899,6 +916,26 @@ test('initial resolution uses fresh database progress; switch preserves full sta
   assert.equal(h.controller.adapter.player.loadLevel, 0);
   assert.deepEqual(h.order, ['create', 'destroy', 'create']);
   assert.equal(h.requests.some((request) => request.url.endsWith('/state') && JSON.parse(request.body).progressSeconds === 0), false);
+  await h.controller.cleanup();
+});
+
+test('a cued iframe stays paused at the requested speed through seeks and transient zeroes', async () => {
+  const h = harness();
+  await h.controller.start;
+  h.controller.adapter.video.playbackRate = 1.5;
+  h.controller.pauseVideo();
+  await h.controller.switchPlayer('iframe', h.controller.snapshot(), 'manual_switch');
+  const iframe = h.iframes[0];
+  assert.equal(iframe.rate, 1.5);
+  h.controller.seekBy(5);
+  assert.equal(iframe.state, 5);
+  assert.equal(iframe.position, 125);
+  assert.equal(iframe.rate, 1.5);
+  iframe.position = 0;
+  iframe.state = 3;
+  assert.equal(h.controller.getCurrentTime(), 125);
+  iframe.playVideo();
+  assert.equal(iframe.position, 125);
   await h.controller.cleanup();
 });
 

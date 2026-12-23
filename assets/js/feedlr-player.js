@@ -240,6 +240,7 @@
       this.seekQueue = [];
       this.switching = false;
       this.quality = qualityPreference(read(qualityKey));
+      this.qualityRetried = false;
       this.availableQualities = [];
       this.audioOnly = false;
       // Scoped to this video/page; a different video always starts original.
@@ -702,11 +703,13 @@
           if (!error.fatal) {
             // HLS can silently drop a manual level when a rendition URL fails.
             if (current() && this.ready && !this.audioOnly && this.quality !== "auto" && player.autoLevelEnabled) {
-              const expired = expirationError(error, this.expiresAt);
-              if (expired ? this.expiryRetryUsed : this.nativeRetryUsed) {
+              if (this.qualityRetried) {
                 this.quality = "auto";
                 this.notice("Selected quality unavailable. Using Auto.");
-              } else this.nativeError(error);
+              } else {
+                this.qualityRetried = true;
+                this.switchPlayer("native", this.snapshot(), "quality_switch");
+              }
             }
             return;
           }
@@ -740,8 +743,8 @@
       this.flushSeeks();
       timeline.setData(this.chapters, this.options.segments);
       this.installTimeline(this.adapter, current);
-      // The manifest enables controls before the first media sample arrives.
-      this.showLoading(video.readyState < 2);
+      // Safari may only fetch metadata until a paused video is played.
+      this.showLoading(this.state.playing && video.readyState < 2);
       video.requestVideoFrameCallback?.(() => { if (current()) this.watchdog.firstFrame = true; });
       if (this.state.playing) await this.playNative(video, pending);
       this.snapshot();
@@ -754,6 +757,7 @@
     }
     selectQuality(value) {
       const quality = qualityPreference(value);
+      this.qualityRetried = false;
       this.quality = quality;
       write(qualityKey, quality);
       if ((quality === "audio") !== this.audioOnly) {
@@ -793,6 +797,12 @@
         let destroyed = false;
         const pending = { ...this.state };
         let startPosition = pending.position;
+        const cue = (time) => {
+          startPosition = time;
+          pending.rate = this.state.rate;
+          player.cueVideoById({ videoId: this.options.video, startSeconds: time });
+          player.setPlaybackRate(pending.rate);
+        };
         const timer = global.setTimeout(() => reject(new Error("iframe_timeout")), 15000);
         const player = new global.YT.Player(frame, {
           height: "100%", width: "100%", videoId: this.options.video,
@@ -803,15 +813,12 @@
               global.clearTimeout(timer);
               player.setVolume(this.state.volume);
               if (this.state.muted) player.mute(); else player.unMute();
-              const rates = player.getAvailablePlaybackRates();
-              if (rates.includes(this.state.rate)) player.setPlaybackRate(this.state.rate);
-              else pending.rate = 1;
+              if (!player.getAvailablePlaybackRates().includes(this.state.rate)) this.state.rate = pending.rate = 1;
               if (this.state.playing) {
+                player.setPlaybackRate(this.state.rate);
                 player.playVideo();
                 if (startPosition) player.seekTo(startPosition, true);
-              } else {
-                player.cueVideoById({ videoId: this.options.video, startSeconds: startPosition });
-              }
+              } else cue(startPosition);
               try { player.unloadModule("captions"); } catch (_) {}
               this.ready = true;
               this.flushSeeks();
@@ -840,9 +847,15 @@
         });
         this.adapter = {
           duration: () => player.getDuration?.() || 0,
-          snapshot: () => restoredState({ position: player.getCurrentTime(), playing: [1, 3].includes(player.getPlayerState()), volume: player.getVolume(), muted: player.isMuted(), rate: player.getPlaybackRate() }, pending, player.getPlayerState() === 3),
+          snapshot: () => restoredState({ position: player.getCurrentTime() || startPosition, playing: [1, 3].includes(player.getPlayerState()), volume: player.getVolume(), muted: player.isMuted(), rate: player.getPlaybackRate() }, pending, player.getPlayerState() === 3),
           play: () => { pending.playing = true; player.playVideo(); }, pause: () => { pending.playing = false; player.pauseVideo(); },
-          seek: (time) => { startPosition = 0; pending.position = Math.max(0, time); player.seekTo(pending.position, true); }, volume: (value) => { pending.volume = this.deviceVolume ? 100 : clamp(value, 0, 100); player.setVolume(pending.volume); },
+          seek: (time) => {
+            pending.position = Math.max(0, time);
+            if (!this.state.playing && [-1, 5].includes(player.getPlayerState())) return cue(pending.position);
+            startPosition = 0;
+            player.seekTo(pending.position, true);
+          },
+          volume: (value) => { pending.volume = this.deviceVolume ? 100 : clamp(value, 0, 100); player.setVolume(pending.volume); },
           destroy: async () => { destroyed = true; global.clearTimeout(timer); player.destroy(); resolve(); },
         };
       });

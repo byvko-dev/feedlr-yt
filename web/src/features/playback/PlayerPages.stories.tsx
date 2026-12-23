@@ -234,6 +234,17 @@ function screen(kind: "youtube" | "podcast", viewport: "desktop" | "phone"): Sto
           () => expect(canvasElement.querySelector("video")?.readyState).toBeGreaterThanOrEqual(2),
           { timeout: 15_000 },
         );
+        const play = canvas.queryByRole("button", { name: "Play video" });
+        if (play) {
+          await expect(play).toBeEnabled();
+          await expect(canvas.queryByRole("button", { name: "More settings" })).toBeNull();
+          const video = canvasElement.querySelector("video");
+          if (!video) {
+            throw new Error("The player has no video");
+          }
+          video.muted = true;
+          await video.play();
+        }
         await expect(
           canvas.findByRole("button", { name: "More settings" }),
         ).resolves.toBeInTheDocument();
