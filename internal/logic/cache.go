@@ -28,12 +28,12 @@ func (l *Library) CacheChannelVideos(ctx context.Context, limit int, channelIDs 
 			return updates, err
 		}
 
-		// A members-first upload can open to everyone weeks after publication.
+		// A delayed release or undated TV import can predate the last refresh.
 		queryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		skip, err := l.DB.GetCachedVideoIDs(queryCtx, channelID, 50)
 		var retry []string
 		if err == nil {
-			retry, err = l.DB.GetRestrictedVideoIDs(queryCtx, channelID, 50)
+			retry, err = l.DB.GetVideoRecheckIDs(queryCtx, channelID, 50)
 		}
 		cancel()
 		if err != nil {

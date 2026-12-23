@@ -15,7 +15,7 @@ type VideosClient interface {
 	GetVideoByID(ctx context.Context, id string, relations ...string) (*models.Video, error)
 	GetChannelVideos(ctx context.Context, channelIDs []string, filter string, limit int) ([]*models.Video, error)
 	GetCachedVideoIDs(ctx context.Context, channelID string, limit int) ([]string, error)
-	GetRestrictedVideoIDs(ctx context.Context, channelID string, limit int) ([]string, error)
+	GetVideoRecheckIDs(ctx context.Context, channelID string, limit int) ([]string, error)
 	UpsertVideos(ctx context.Context, videos ...*models.Video) error
 }
 
@@ -52,8 +52,9 @@ func (c *postgresClient) GetCachedVideoIDs(ctx context.Context, channelID string
 		Limit(limit).Pluck[string](c.context(ctx), "id")
 }
 
-func (c *postgresClient) GetRestrictedVideoIDs(ctx context.Context, channelID string, limit int) ([]string, error) {
-	return newestVideos().WhereEq("channel_id", channelID).WhereEq("type", "failed").
+func (c *postgresClient) GetVideoRecheckIDs(ctx context.Context, channelID string, limit int) ([]string, error) {
+	return newestVideos().WhereEq("channel_id", channelID).
+		WhereRaw("(type = 'failed' OR (published_at = ? AND type NOT IN ('private', 'short', 'podcast_episode')))", time.Time{}).
 		Limit(limit).Pluck[string](c.context(ctx), "id")
 }
 

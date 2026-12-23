@@ -171,4 +171,17 @@ func TestCacheChannelVideosInterruptedRefreshRetriesFirstImport(t *testing.T) {
 	channel, err = db.GetChannel(ctx, cacheTestChannelID)
 	is.NoErr(err)
 	is.True(!channel.FeedUpdatedAt.IsZero())
+
+	// A TV import can arrive after the cutoff, with a date but no time.
+	is.NoErr(db.UpsertVideos(ctx, &models.Video{ID: "late0000000", ChannelID: cacheTestChannelID, Type: "video", Title: "TV"}))
+	httpClient.Transport = mock.Transport(func(*http.Request) (*http.Response, error) {
+		return mock.Response(http.StatusOK, `{"items":[{"snippet":{"publishedAt":"2019-11-01T12:34:56Z","resourceId":{"videoId":"late0000000"}}}]}`), nil
+	})
+	l.YouTube, err = youtube.NewClientWithHTTPClient("key", metadata, httpClient, nil)
+	is.NoErr(err)
+	_, err = l.CacheChannelVideos(ctx, 3, cacheTestChannelID)
+	is.NoErr(err)
+	late, err := db.GetVideoByID(ctx, "late0000000")
+	is.NoErr(err)
+	is.Equal(late.PublishedAt.UTC().Format(time.RFC3339), "2019-11-01T12:34:56Z")
 }
