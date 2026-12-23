@@ -103,6 +103,8 @@ test("two close requests before unmount go back only one page", async ({ page })
   await page.locator('nav a[href="/app"]').click();
   await expect(page).toHaveTitle("Your feed · Feedlr");
   await page.locator(".media-artwork-link").first().click();
+  // Don't retain the skeleton's detached link across the player mount.
+  await expect(page.getByRole("button", { name: "Player actions" })).toBeVisible();
   await page.getByRole("link", { name: "Close player" }).evaluate((link: HTMLElement) => {
     document.dispatchEvent(
       new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
@@ -110,6 +112,7 @@ test("two close requests before unmount go back only one page", async ({ page })
     link.click();
   });
   await expect(page.getByRole("status", { name: "Preview route" })).toHaveText("/app");
+  await expect(page.locator("html")).toHaveAttribute("data-escape-document", "original");
   await expect(page).toHaveTitle("Your feed · Feedlr");
 });
 
