@@ -60,18 +60,20 @@ func (c *Client) video(ctx context.Context, id string) (core.Video, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	var video core.Video
+	attempt := 0
 	b := retry.WithMaxRetries(3, retry.NewConstant(500*time.Millisecond))
 	err := retry.Do(ctx, b, func(ctx context.Context) error {
 		if err := c.waitForPlayer(ctx); err != nil {
 			return err
 		}
+		attempt++
 		var err error
 		video, err = c.metadata.Video(ctx, id)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		var failure *core.Error
-		if errors.As(err, &failure) && failure.Retryable() {
+		if errors.As(err, &failure) && failure.Retryable(attempt) {
 			return retry.RetryableError(err)
 		}
 		return err

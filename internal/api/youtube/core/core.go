@@ -30,12 +30,15 @@ type Error struct {
 // Only report stable fields. Provider messages can contain request URLs.
 func (e *Error) Error() string { return "youtube core: " + e.Code }
 
-func (e *Error) Retryable() bool {
+func (e *Error) Retryable(attempt int) bool {
 	if e.Status == nil {
 		return e.Code == "network"
 	}
 	switch *e.Status {
-	case 403, 407, 429:
+	case 407:
+		// The production proxy sometimes refuses one tunnel with valid credentials.
+		return attempt == 1 || e.alternateProxy
+	case 403, 429:
 		return e.alternateProxy
 	default:
 		return *e.Status >= 500

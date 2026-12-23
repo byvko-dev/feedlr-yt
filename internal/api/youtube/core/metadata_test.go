@@ -31,8 +31,8 @@ func TestMetadataAuthenticatesHTTPSProxyTunnel(t *testing.T) {
 	req["config"].(map[string]string)["auth_base_url"] = "https://example.invalid"
 	_, err = call[Channel](t.Context(), c, req)
 	var failure *Error
-	if !errors.As(err, &failure) || failure.Status == nil || *failure.Status != http.StatusProxyAuthRequired || failure.Retryable() {
-		t.Fatalf("expected a non-retryable 407 with a single proxy, got %v", err)
+	if !errors.As(err, &failure) || failure.Status == nil || *failure.Status != http.StatusProxyAuthRequired {
+		t.Fatalf("expected the proxy's 407, got %v", err)
 	}
 }
 

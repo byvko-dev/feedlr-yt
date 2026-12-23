@@ -105,6 +105,22 @@ func TestRestrictedDetailsRemainUsableForHistory(t *testing.T) {
 
 func TestPlayerRetryAndDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		refusal := &core.Error{Code: "request_failed", Status: new(http.StatusProxyAuthRequired)}
+		attempts := 0
+		proxy := playerClient(t, func(_ context.Context, id string) (core.Video, error) {
+			attempts++
+			if attempts == 2 {
+				return publicVideo(id), nil
+			}
+			return core.Video{}, refusal
+		})
+		if got, err := proxy.GetVideoPlayerDetailsContext(t.Context(), "abcdefghijk"); err != nil || got == nil || attempts != 2 {
+			t.Fatalf("transient proxy refusal: %v, attempts=%d", err, attempts)
+		}
+		if _, err := proxy.GetVideoPlayerDetailsContext(t.Context(), "abcdefghijk"); !errors.Is(err, refusal) || attempts != 4 {
+			t.Fatalf("persistent proxy refusal: %v, attempts=%d", err, attempts)
+		}
+
 		calls := 0
 		c := playerClient(t, func(ctx context.Context, id string) (core.Video, error) {
 			calls++
