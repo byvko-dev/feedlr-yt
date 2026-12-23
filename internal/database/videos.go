@@ -48,7 +48,7 @@ func (c *postgresClient) GetChannelVideos(ctx context.Context, channelIDs []stri
 
 func (c *postgresClient) GetCachedVideoIDs(ctx context.Context, channelID string, limit int) ([]string, error) {
 	return newestVideos().WhereEq("channel_id", channelID).WhereNe("type", "failed").
-		WhereRaw("(published_at <> ? OR type IN ('short', 'private'))", time.Time{}).
+		WhereRaw("(published_at <> ? OR type = 'short')", time.Time{}).
 		Limit(limit).Pluck[string](c.context(ctx), "id")
 }
 
