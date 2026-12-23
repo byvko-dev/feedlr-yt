@@ -232,7 +232,7 @@ func UpdateVideoCache(ctx context.Context, db database.VideosClient, video *yout
 		if duration == 0 && existing.Duration > 0 {
 			duration = existing.Duration
 		}
-		if kind == youtube.VideoTypeFailed || (kind == youtube.VideoTypeVideo && existing.Type == string(youtube.VideoTypeShort)) {
+		if kind == youtube.VideoTypeVideo && existing.Type == string(youtube.VideoTypeShort) {
 			kind = youtube.VideoType(existing.Type)
 		}
 	}

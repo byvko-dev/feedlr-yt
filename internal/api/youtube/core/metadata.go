@@ -20,6 +20,7 @@ type Video struct {
 	IsLiveContent   bool     `json:"is_live_content"`
 	IsUpcoming      bool     `json:"is_upcoming"`
 	Authenticated   bool     `json:"authenticated"`
+	Sources         []string `json:"sources"`
 	ContentKind     struct {
 		Kind string `json:"kind"`
 	} `json:"content_kind"`

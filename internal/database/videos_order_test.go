@@ -62,8 +62,11 @@ func TestVideoAndViewUpsertsKeepOriginalIdentityAndCreationTime(t *testing.T) {
 	refresh := &models.Video{ID: "video", ChannelID: "channel", Type: "video", Title: "refreshed"}
 	is.NoErr(c.UpsertVideos(ctx, refresh))
 	is.True(refresh.CreatedAt.Equal(created))
+	// A slower import on another replica can still be seeing a refusal.
+	is.NoErr(c.UpsertVideos(ctx, &models.Video{ID: "video", ChannelID: "channel", Type: "failed", Title: "restricted"}))
 	video, err := c.GetVideoByID(ctx, "video", "channel")
 	is.NoErr(err)
+	is.Equal(video.Type, "video")
 	is.Equal(video.Title, "refreshed")
 	is.Equal(video.Channel.ID, "channel")
 	is.True(video.CreatedAt.Equal(created))

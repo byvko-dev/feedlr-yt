@@ -102,6 +102,7 @@ func TestRestrictedMetadataStaysInPlaylistsAndHistoryOnly(t *testing.T) {
 	is.NoErr(err)
 	is.NoErr(db.UpsertChannel(ctx, &models.Channel{ID: cacheTestChannelID, Title: "Channel", Thumbnail: "avatar", UploadsPlaylistID: uploadsID}))
 	public := false
+	shortLookups := 0
 	metadata := mock.Metadata{GetVideo: func(_ context.Context, id string) (core.Video, error) {
 		v := core.Video{ID: id, Title: "Public title", ChannelID: cacheTestChannelID}
 		switch id {
@@ -110,7 +111,11 @@ func TestRestrictedMetadataStaysInPlaylistsAndHistoryOnly(t *testing.T) {
 			v.Availability.Reason = "Sign in to confirm your age"
 		case "check000000":
 			v.Availability.Status = "CONTENT_CHECK_REQUIRED"
-		case "members0000":
+		case "short000000":
+			shortLookups++
+			v.Availability.Status = "OK"
+			v.ContentKind.Kind = "short"
+		case "members0000", "members0001":
 			v.Availability.Status = "UNPLAYABLE"
 			if public {
 				v.Availability.Status = "OK"
@@ -118,10 +123,14 @@ func TestRestrictedMetadataStaysInPlaylistsAndHistoryOnly(t *testing.T) {
 		}
 		return v, nil
 	}}
-	published := time.Now().Add(-48 * time.Hour).Format(time.RFC3339)
+	published := time.Now().Add(-7 * 24 * time.Hour).Format(time.RFC3339)
 	h := &http.Client{Transport: mock.Transport(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Query().Get("playlistId") == uploadsID {
-			return mock.Response(200, fmt.Sprintf(`{"items":[{"snippet":{"publishedAt":%q,"resourceId":{"videoId":"members0000"}}}]}`, published)), nil
+			return mock.Response(200, fmt.Sprintf(`{"items":[
+				{"snippet":{"publishedAt":%q,"resourceId":{"videoId":"short000000"}}},
+				{"snippet":{"publishedAt":%q,"resourceId":{"videoId":"members0000"}}},
+				{"snippet":{"publishedAt":%q,"resourceId":{"videoId":"members0001"}}}
+			]}`, time.Now().Format(time.RFC3339), published, published)), nil
 		}
 		return mock.Response(200, `{"items":[{"snippet":{"resourceId":{"videoId":"age00000000"}}},{"snippet":{"resourceId":{"videoId":"check000000"}}}]}`), nil
 	})}
@@ -152,12 +161,19 @@ func TestRestrictedMetadataStaysInPlaylistsAndHistoryOnly(t *testing.T) {
 	updated, err := l.RefreshChannelFeed(ctx, cacheTestChannelID)
 	is.NoErr(err)
 	is.True(!updated.IsZero())
+	page, err = l.GetChannelPageProps(ctx, "viewer", cacheTestChannelID)
+	is.NoErr(err)
+	is.Equal(len(page.Videos), 0)
 	public = true
 	imports, err := l.CacheChannelVideos(ctx, 3, cacheTestChannelID)
 	is.NoErr(err)
-	is.Equal(len(imports), 1)
+	is.Equal(shortLookups, 1)
+	is.Equal(len(imports), 2)
 	is.Equal(imports[0].ID, "members0000")
-	is.Equal(imports[0].Type, "video")
+	is.Equal(imports[1].ID, "members0001")
+	for _, video := range imports {
+		is.Equal(video.Type, "video")
+	}
 }
 
 func TestSyncYouTubePlaylistPreservesEditsDuringFetch(t *testing.T) {

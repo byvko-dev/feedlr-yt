@@ -11,8 +11,15 @@ import (
 )
 
 func (c *Client) GetPlaylistVideosContext(ctx context.Context, playlistId string, uploadedAfter time.Time, limit int, skipVideoIds ...string) ([]Video, error) {
+	videos, _, err := c.GetChannelUploads(ctx, playlistId, uploadedAfter, limit, skipVideoIds, nil)
+	return videos, err
+}
+
+// GetChannelUploads returns feed entries and cache-only metadata separately.
+// A Short or restricted video must not consume a slot in the feed.
+func (c *Client) GetChannelUploads(ctx context.Context, playlistId string, uploadedAfter time.Time, limit int, skip, retry []string) ([]Video, []Video, error) {
 	if playlistId == "" {
-		return nil, errors.New("playlist id cannot be blank")
+		return nil, nil, errors.New("playlist id cannot be blank")
 	}
 	if limit < 1 {
 		limit = 3
@@ -21,7 +28,7 @@ func (c *Client) GetPlaylistVideosContext(ctx context.Context, playlistId string
 	res, err := c.service.PlaylistItems.List([]string{"id", "snippet"}).PlaylistId(playlistId).MaxResults(50).Context(ctx).Do()
 	c.recorder.ObserveYouTubeAPICall("data_v3", "list_playlist_items", err)
 	if err != nil {
-		return nil, errors.Wrap(err, "playlist items failed")
+		return nil, nil, errors.Wrap(err, "playlist items failed")
 	}
 
 	// A failed lookup must not cancel other videos in this upload batch.
@@ -30,6 +37,7 @@ func (c *Client) GetPlaylistVideosContext(ctx context.Context, playlistId string
 	var group errgroup.Group
 	group.SetLimit(5)
 	videoDetails := make(chan Video, len(res.Items))
+	cacheOnly := make(chan Video, len(res.Items))
 	for _, item := range res.Items {
 		if batch.Err() != nil || len(videoDetails) > limit+1 {
 			break
@@ -39,7 +47,8 @@ func (c *Client) GetPlaylistVideosContext(ctx context.Context, playlistId string
 		}
 		id := item.Snippet.ResourceId.VideoId
 		publishedAt, _ := time.Parse(time.RFC3339, item.Snippet.PublishedAt)
-		if id == "" || slices.Contains(skipVideoIds, id) || publishedAt.Before(uploadedAfter) {
+		recheck := slices.Contains(retry, id)
+		if id == "" || slices.Contains(skip, id) || (!recheck && publishedAt.Before(uploadedAfter)) {
 			continue
 		}
 
@@ -51,7 +60,7 @@ func (c *Client) GetPlaylistVideosContext(ctx context.Context, playlistId string
 			if err != nil {
 				return err
 			}
-			if details.Type == VideoTypeFailed || details.Type == VideoTypeShort || details.Type == VideoTypePrivate {
+			if details.Type == VideoTypePrivate || (recheck && details.Type == VideoTypeFailed) {
 				return nil
 			}
 
@@ -59,7 +68,11 @@ func (c *Client) GetPlaylistVideosContext(ctx context.Context, playlistId string
 			if !publishedAt.IsZero() {
 				details.PublishedAt = publishedAt
 			}
-			videoDetails <- details.Video
+			if details.Type == VideoTypeFailed || details.Type == VideoTypeShort {
+				cacheOnly <- details.Video
+			} else {
+				videoDetails <- details.Video
+			}
 			return nil
 		})
 	}
@@ -67,13 +80,17 @@ func (c *Client) GetPlaylistVideosContext(ctx context.Context, playlistId string
 	err = cmp.Or(group.Wait(), batch.Err())
 	c.recorder.ObserveYouTubeAPICall("data_v3", "playlist_video_details_batch", err)
 	if ctx.Err() != nil {
-		return nil, ctx.Err()
+		return nil, nil, ctx.Err()
 	}
 	close(videoDetails)
+	close(cacheOnly)
 
-	var videos []Video
+	var videos, hidden []Video
 	for item := range videoDetails {
 		videos = append(videos, item)
+	}
+	for item := range cacheOnly {
+		hidden = append(hidden, item)
 	}
 
 	// Keep the latest entries and return them oldest first for the cache.
@@ -83,7 +100,7 @@ func (c *Client) GetPlaylistVideosContext(ctx context.Context, playlistId string
 	if len(videos) > limit {
 		videos = videos[len(videos)-limit:]
 	}
-	return videos, err
+	return videos, hidden, err
 }
 
 // GetPlaylistMetadataContext returns the title and description for a YouTube playlist.

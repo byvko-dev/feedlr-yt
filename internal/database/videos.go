@@ -15,6 +15,7 @@ type VideosClient interface {
 	GetVideoByID(ctx context.Context, id string, relations ...string) (*models.Video, error)
 	GetChannelVideos(ctx context.Context, channelIDs []string, filter string, limit int) ([]*models.Video, error)
 	GetCachedVideoIDs(ctx context.Context, channelID string, limit int) ([]string, error)
+	GetRestrictedVideoIDs(ctx context.Context, channelID string, limit int) ([]string, error)
 	UpsertVideos(ctx context.Context, videos ...*models.Video) error
 }
 
@@ -50,6 +51,11 @@ func (c *postgresClient) GetCachedVideoIDs(ctx context.Context, channelID string
 		Limit(limit).Pluck[string](c.context(ctx), "id")
 }
 
+func (c *postgresClient) GetRestrictedVideoIDs(ctx context.Context, channelID string, limit int) ([]string, error) {
+	return newestVideos().WhereEq("channel_id", channelID).WhereEq("type", "failed").
+		Limit(limit).Pluck[string](c.context(ctx), "id")
+}
+
 func (c *postgresClient) UpsertVideos(ctx context.Context, videos ...*models.Video) error {
 	ctx = c.context(ctx)
 	for _, v := range videos {
@@ -69,8 +75,12 @@ func (c *postgresClient) UpsertVideos(ctx context.Context, videos ...*models.Vid
 				updated_at = excluded.updated_at, title = excluded.title, description = excluded.description,
 				duration = excluded.duration, published_at = excluded.published_at, private = excluded.private,
 				type = excluded.type, media_url = excluded.media_url, channel_id = excluded.channel_id
+			WHERE excluded.type <> 'failed' OR videos.type = 'failed'
 			RETURNING created_at`, v.ID, v.CreatedAt, v.UpdatedAt, v.Title, v.Description, v.Duration,
 			v.PublishedAt, v.Private, v.Type, v.MediaURL, v.ChannelID)
+		if v.Type == "failed" && IsErrNotFound(err) {
+			continue // Another importer already stored usable metadata.
+		}
 		if err != nil {
 			return err
 		}

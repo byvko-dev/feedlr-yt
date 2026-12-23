@@ -39,7 +39,15 @@ func TestPlayerClassification(t *testing.T) {
 		{"recording without duration", func(v *core.Video) { v.IsLiveContent = true }, VideoTypeStreamRecording},
 		{"processing recording", func(v *core.Video) { v.IsLiveContent = true; v.Availability.Status = "LIVE_STREAM_OFFLINE" }, VideoTypeStreamRecording},
 		{"short", func(v *core.Video) { v.ContentKind.Kind = "short" }, VideoTypeShort},
-		{"unknown", func(v *core.Video) { v.ContentKind.Kind = "unknown"; v.Title = "#shorts" }, VideoTypeVideo},
+		{"unknown with watch page", func(v *core.Video) {
+			v.ContentKind.Kind = "unknown"
+			v.Sources = []string{"player", "watch_page"}
+			v.Title = "#shorts"
+		}, VideoTypeVideo},
+		{"unknown without watch page", func(v *core.Video) {
+			v.ContentKind.Kind = "unknown"
+			v.Sources = []string{"player"}
+		}, VideoTypeFailed},
 		{"private", func(v *core.Video) { v.IsPrivate = true; v.Availability.Status = "LOGIN_REQUIRED" }, VideoTypePrivate},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
