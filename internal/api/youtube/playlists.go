@@ -24,11 +24,12 @@ func (c *Client) GetPlaylistVideosContext(ctx context.Context, playlistId string
 		return nil, errors.Wrap(err, "playlist items failed")
 	}
 
-	group, batchCtx := errgroup.WithContext(ctx)
+	// A failed lookup must not cancel other videos in this upload batch.
+	var group errgroup.Group
 	group.SetLimit(5)
 	videoDetails := make(chan Video, len(res.Items))
 	for _, item := range res.Items {
-		if batchCtx.Err() != nil || len(videoDetails) > limit+1 {
+		if ctx.Err() != nil || len(videoDetails) > limit+1 {
 			break
 		}
 		if item == nil || item.Snippet == nil || item.Snippet.ResourceId == nil || playlistItemLikelyShort(item) {
@@ -41,11 +42,11 @@ func (c *Client) GetPlaylistVideosContext(ctx context.Context, playlistId string
 		}
 
 		group.Go(func() error {
-			details, err := c.GetVideoPlayerDetailsContext(batchCtx, id)
+			details, err := c.GetVideoPlayerDetailsContext(ctx, id)
 			if err != nil {
 				return err
 			}
-			if details == nil || details.isShort() {
+			if details == nil || details.isShort() || details.Type == VideoTypeFailed || details.Type == VideoTypePrivate {
 				return nil
 			}
 
@@ -58,13 +59,11 @@ func (c *Client) GetPlaylistVideosContext(ctx context.Context, playlistId string
 	}
 
 	err = group.Wait()
-	if err == nil {
-		err = ctx.Err()
+	if ctx.Err() != nil {
+		c.recorder.ObserveYouTubeAPICall("data_v3", "playlist_video_details_batch", ctx.Err())
+		return nil, ctx.Err()
 	}
 	c.recorder.ObserveYouTubeAPICall("data_v3", "playlist_video_details_batch", err)
-	if err != nil {
-		return nil, err
-	}
 	close(videoDetails)
 
 	var videos []Video
@@ -79,7 +78,7 @@ func (c *Client) GetPlaylistVideosContext(ctx context.Context, playlistId string
 	if len(videos) > limit {
 		videos = videos[len(videos)-limit:]
 	}
-	return videos, nil
+	return videos, err
 }
 
 // GetPlaylistMetadataContext returns the title and description for a YouTube playlist.

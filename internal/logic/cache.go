@@ -41,7 +41,7 @@ func (l *Library) CacheChannelVideos(ctx context.Context, limit int, channelIDs 
 			since = time.Now().Add(-2 * (time.Since(channel.FeedUpdatedAt) + time.Hour))
 		}
 		videos, err := l.YouTube.GetPlaylistVideosContext(ctx, channel.UploadsPlaylistID, since, limit, skip...)
-		if err != nil {
+		if err != nil && len(videos) == 0 {
 			return nil, fmt.Errorf("get playlist videos: %w", err)
 		}
 		for _, video := range videos {
@@ -56,7 +56,9 @@ func (l *Library) CacheChannelVideos(ctx context.Context, limit int, channelIDs 
 				Private:     video.Type == youtube.VideoTypePrivate,
 			})
 		}
-		if len(videos) > 0 {
+		// Save usable siblings on partial failure, but keep the old cutoff
+		// so even an older failed upload is eligible on the next refresh.
+		if err == nil && len(videos) > 0 {
 			refreshed = append(refreshed, channelID)
 		}
 	}
