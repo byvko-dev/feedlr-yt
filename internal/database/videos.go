@@ -48,7 +48,8 @@ func (c *postgresClient) GetChannelVideos(ctx context.Context, channelIDs []stri
 
 func (c *postgresClient) GetCachedVideoIDs(ctx context.Context, channelID string, limit int) ([]string, error) {
 	return newestVideos().WhereEq("channel_id", channelID).WhereNe("type", "failed").
-		WhereNe("published_at", time.Time{}).Limit(limit).Pluck[string](c.context(ctx), "id")
+		WhereRaw("(published_at <> ? OR type IN ('short', 'private'))", time.Time{}).
+		Limit(limit).Pluck[string](c.context(ctx), "id")
 }
 
 func (c *postgresClient) GetRestrictedVideoIDs(ctx context.Context, channelID string, limit int) ([]string, error) {
@@ -67,17 +68,21 @@ func (c *postgresClient) UpsertVideos(ctx context.Context, videos ...*models.Vid
 		if v.CreatedAt.IsZero() {
 			v.CreatedAt = v.UpdatedAt
 		}
-		// A refresh must keep the original creation time, including on the caller's model.
+		// TV and channel imports can supply complementary metadata on different replicas.
 		err := db.SelectOneInto(ctx, v, `
 			INSERT INTO videos (id, created_at, updated_at, title, description, duration, published_at, private, type, media_url, channel_id)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT (id) DO UPDATE SET
 				updated_at = excluded.updated_at, title = excluded.title, description = excluded.description,
-				duration = excluded.duration, published_at = excluded.published_at, private = excluded.private,
-				type = excluded.type, media_url = excluded.media_url, channel_id = excluded.channel_id
+				duration = CASE WHEN excluded.type <> 'podcast_episode' AND excluded.duration = 0
+					THEN videos.duration ELSE excluded.duration END,
+				published_at = CASE WHEN excluded.type <> 'podcast_episode' AND excluded.published_at = ?
+					THEN videos.published_at ELSE excluded.published_at END,
+				type = CASE WHEN videos.type = 'short' AND excluded.type = 'video' THEN 'short' ELSE excluded.type END,
+				private = excluded.private, media_url = excluded.media_url, channel_id = excluded.channel_id
 			WHERE excluded.type <> 'failed' OR videos.type = 'failed'
-			RETURNING created_at`, v.ID, v.CreatedAt, v.UpdatedAt, v.Title, v.Description, v.Duration,
-			v.PublishedAt, v.Private, v.Type, v.MediaURL, v.ChannelID)
+			RETURNING created_at, duration, published_at, type`, v.ID, v.CreatedAt, v.UpdatedAt, v.Title, v.Description,
+			v.Duration, v.PublishedAt, v.Private, v.Type, v.MediaURL, v.ChannelID, time.Time{})
 		if v.Type == "failed" && IsErrNotFound(err) {
 			continue // Another importer already stored usable metadata.
 		}

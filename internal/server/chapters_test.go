@@ -39,8 +39,8 @@ func TestChapterCacheSharesWorkAcrossCanceledRequests(t *testing.T) {
 			cache.get(ctx, fmt.Sprint(i), 60, "")
 		}
 		synctest.Wait()
-		if cache.get(t.Context(), "partial", 60, "").Storyboard == nil {
-			t.Error("saturated cache dropped valid previews")
+		if partial := cache.get(t.Context(), "partial", 60, "0:00 Intro\n0:20 Middle\n0:40 End"); partial.Storyboard == nil || len(partial.Chapters) != 3 {
+			t.Error("saturated cache dropped valid previews or newer description chapters")
 		}
 		if got := cache.get(t.Context(), "ninth", 60, "0:00 Intro\n0:20 Middle\n0:40 End"); len(got.Chapters) != 3 {
 			t.Fatalf("saturated cache did not use description: %+v", got)

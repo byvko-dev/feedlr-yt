@@ -10,6 +10,7 @@ import (
 	"github.com/cufee/feedlr-yt/internal/database"
 	"github.com/cufee/feedlr-yt/internal/database/models"
 	"github.com/cufee/feedlr-yt/internal/metrics"
+	"github.com/cufee/feedlr-yt/internal/types"
 	"github.com/rs/zerolog/log"
 )
 
@@ -56,6 +57,7 @@ func (l *Library) CacheChannelVideos(ctx context.Context, limit int, channelIDs 
 				PublishedAt: video.PublishedAt,
 			})
 		}
+		added := 0
 		if len(rows) > 0 {
 			writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			err = l.DB.UpsertVideos(writeCtx, rows...)
@@ -63,14 +65,19 @@ func (l *Library) CacheChannelVideos(ctx context.Context, limit int, channelIDs 
 			if err != nil {
 				return updates, fmt.Errorf("cache channel videos: %w", err)
 			}
-			updates = append(updates, rows[:len(videos)]...)
-			l.Metrics.AddVideoRefreshItems("cache_channel_videos", len(videos))
+			for _, row := range rows {
+				if matchesFilter(youtube.VideoType(row.Type), types.VideoFilterAll) {
+					updates = append(updates, row)
+					added++
+				}
+			}
+			l.Metrics.AddVideoRefreshItems("cache_channel_videos", added)
 		}
 		// Keep the old cutoff after a partial failure so we retry older uploads.
-		if fetchErr != nil && len(videos) == 0 {
+		if fetchErr != nil && added == 0 {
 			return updates, fmt.Errorf("get playlist videos: %w", fetchErr)
 		}
-		if fetchErr != nil || len(videos) == 0 {
+		if fetchErr != nil || added == 0 {
 			continue
 		}
 		updateCtx, cancel := context.WithTimeout(ctx, time.Second)

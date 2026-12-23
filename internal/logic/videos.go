@@ -224,26 +224,18 @@ func UpdateVideoCache(ctx context.Context, db database.VideosClient, video *yout
 	if err != nil && !database.IsErrNotFound(err) {
 		return err
 	}
-	// Degraded responses must not erase known durations, types or titles.
-	kind, duration := video.Type, int64(video.Duration)
 	var title string
 	if existing != nil {
 		title = existing.Title
-		if duration == 0 && existing.Duration > 0 {
-			duration = existing.Duration
-		}
-		if kind == youtube.VideoTypeVideo && existing.Type == string(youtube.VideoTypeShort) {
-			kind = youtube.VideoType(existing.Type)
-		}
 	}
 	return db.UpsertVideos(ctx, &models.Video{
 		ID:          video.ID,
 		ChannelID:   video.ChannelID,
-		Title:       resolveVideoTitle(video.Title, title, video.ID, kind),
-		Type:        string(kind),
+		Title:       resolveVideoTitle(video.Title, title, video.ID, video.Type),
+		Type:        string(video.Type),
 		PublishedAt: video.PublishedAt,
 		Description: video.Description,
-		Duration:    duration,
+		Duration:    int64(video.Duration),
 		Private:     video.Type == youtube.VideoTypePrivate,
 	})
 }

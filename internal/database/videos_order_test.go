@@ -52,10 +52,18 @@ func TestGetChannelVideosFiltersBeforeGlobalLimit(t *testing.T) {
 	is.NoErr(err)
 	is.Equal(ids, []string{"private", "c"})
 	// TV history can arrive before the watch page provides a date.
-	is.NoErr(c.UpsertVideos(ctx, &models.Video{ID: "undated", ChannelID: "two", Type: "stream_recording"}))
+	is.NoErr(c.UpsertVideos(ctx, &models.Video{ID: "undated", ChannelID: "two", Type: "stream_recording", Duration: 3600}))
 	ids, err = c.GetCachedVideoIDs(ctx, "two", 50)
 	is.NoErr(err)
 	is.Equal(ids, []string{"short", "stream"})
+	refresh := &models.Video{ID: "undated", ChannelID: "two", Type: "stream_recording", PublishedAt: later}
+	is.NoErr(c.UpsertVideos(ctx, refresh))
+	is.Equal(refresh.Duration, int64(3600))
+	is.NoErr(c.UpsertVideos(ctx, &models.Video{ID: "undated", ChannelID: "two", Type: "stream_recording"}))
+	stored, err := c.GetVideoByID(ctx, "undated")
+	is.NoErr(err)
+	is.True(stored.PublishedAt.Equal(later))
+	is.Equal(stored.Duration, int64(3600))
 }
 
 func TestVideoAndViewUpsertsKeepOriginalIdentityAndCreationTime(t *testing.T) {

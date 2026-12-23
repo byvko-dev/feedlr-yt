@@ -56,10 +56,11 @@ func (cache *chapterCache) get(ctx context.Context, id string, duration float64,
 		return entry.timeline
 	}
 	fallback := func() youtube.VideoTimeline {
-		if cached := cache.peek(id); cached.Storyboard != nil {
-			return cached
+		cached := cache.peek(id)
+		if len(cached.Chapters) == 0 {
+			cached.Chapters = youtube.ChaptersFromDescription(id, description, duration)
 		}
-		return youtube.VideoTimeline{Chapters: youtube.ChaptersFromDescription(id, description, duration)}
+		return cached
 	}
 	flight, ok := cache.flights[id]
 	if !ok {
