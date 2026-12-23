@@ -58,9 +58,10 @@ func (c *Client) GetChannelUploads(ctx context.Context, playlistId string, uploa
 			}
 			group.Go(func() error {
 				details, err := c.GetVideoPlayerDetailsContext(ctx, id)
-				if errors.Is(err, ErrUnavailable) {
-					// A members-first upload can have a playlist title before the player supplies one.
-					if title := strings.TrimSpace(item.Snippet.Title); title != "" && !recheck {
+				title := strings.TrimSpace(item.Snippet.Title)
+				if errors.Is(err, ErrUnavailable) || (errors.Is(err, errIncompleteVideo) && title != "") {
+					// A playlist title lets us recheck this upload without holding back the batch.
+					if title != "" && !recheck {
 						cacheOnly <- Video{ID: id, Type: VideoTypeFailed, Title: title, PublishedAt: publishedAt}
 					}
 					return nil

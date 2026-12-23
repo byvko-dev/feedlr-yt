@@ -2,7 +2,9 @@ package youtube
 
 import (
 	"context"
+	"net/http"
 	"testing"
+	"testing/synctest"
 
 	"github.com/cufee/feedlr-yt/internal/api/youtube/core"
 	"github.com/cufee/feedlr-yt/tests/mock"
@@ -19,6 +21,22 @@ func TestChannelUploadsPlaylistID(t *testing.T) {
 			t.Errorf("accepted invalid channel %q", id)
 		}
 	}
+}
+
+func TestChannelRetriesTransientProxyRefusal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		c := &Client{metadata: mock.Metadata{GetChannel: func(_ context.Context, id string) (core.Channel, error) {
+			calls++
+			if calls == 1 {
+				return core.Channel{}, &core.Error{Code: "request_failed", Status: new(http.StatusProxyAuthRequired)}
+			}
+			return core.Channel{ID: id, Title: "Channel"}, nil
+		}}}
+		if _, err := c.GetChannelPage(t.Context(), testPageChannelID); err != nil || calls != 2 {
+			t.Fatalf("channel lookup after a transient refusal: calls=%d, err=%v", calls, err)
+		}
+	})
 }
 
 func TestGetChannelPageKeepsLargestTrustedAvatar(t *testing.T) {

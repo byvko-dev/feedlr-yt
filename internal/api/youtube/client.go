@@ -9,6 +9,7 @@ import (
 
 	"github.com/cufee/feedlr-yt/internal/api/youtube/core"
 	"github.com/cufee/feedlr-yt/internal/metrics"
+	"github.com/sethvargo/go-retry"
 	googletransport "google.golang.org/api/googleapi/transport"
 	"google.golang.org/api/option"
 	"google.golang.org/api/youtube/v3"
@@ -17,6 +18,23 @@ import (
 type Metadata interface {
 	Video(context.Context, string) (core.Video, error)
 	Channel(context.Context, string) (core.Channel, error)
+}
+
+func retryMetadata[T any](ctx context.Context, retries uint64, fetch func(context.Context) (T, error)) (T, error) {
+	attempt := 0
+	b := retry.WithMaxRetries(retries, retry.NewConstant(500*time.Millisecond))
+	return retry.DoValue(ctx, b, func(ctx context.Context) (T, error) {
+		attempt++
+		metadata, err := fetch(ctx)
+		if ctx.Err() != nil {
+			return metadata, ctx.Err()
+		}
+		var failure *core.Error
+		if errors.As(err, &failure) && failure.Retryable(attempt) {
+			return metadata, retry.RetryableError(err)
+		}
+		return metadata, err
+	})
 }
 
 type Client struct {

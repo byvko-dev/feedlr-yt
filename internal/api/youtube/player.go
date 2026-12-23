@@ -7,11 +7,11 @@ import (
 	"time"
 
 	"github.com/cufee/feedlr-yt/internal/api/youtube/core"
-	"github.com/sethvargo/go-retry"
 )
 
 var ErrLoginRequired = errors.New("login required")
 var ErrUnavailable = errors.New("youtube video unavailable")
+var errIncompleteVideo = errors.New("incomplete youtube video metadata")
 
 type VideoType string
 
@@ -59,24 +59,11 @@ func (c *Client) waitForPlayer(ctx context.Context) error {
 func (c *Client) video(ctx context.Context, id string) (core.Video, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	var video core.Video
-	attempt := 0
-	b := retry.WithMaxRetries(3, retry.NewConstant(500*time.Millisecond))
-	err := retry.Do(ctx, b, func(ctx context.Context) error {
+	video, err := retryMetadata(ctx, 3, func(ctx context.Context) (core.Video, error) {
 		if err := c.waitForPlayer(ctx); err != nil {
-			return err
+			return core.Video{}, err
 		}
-		attempt++
-		var err error
-		video, err = c.metadata.Video(ctx, id)
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		var failure *core.Error
-		if errors.As(err, &failure) && failure.Retryable(attempt) {
-			return retry.RetryableError(err)
-		}
-		return err
+		return c.metadata.Video(ctx, id)
 	})
 	if err != nil {
 		return core.Video{}, err
@@ -118,7 +105,7 @@ func (c *Client) GetVideoPlayerDetailsContext(ctx context.Context, id string) (d
 		if restricted {
 			return nil, ErrUnavailable
 		}
-		return nil, errors.New("incomplete youtube video metadata")
+		return nil, errIncompleteVideo
 	}
 	kind := VideoTypeVideo
 	switch {

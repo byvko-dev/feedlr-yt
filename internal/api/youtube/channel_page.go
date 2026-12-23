@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/cufee/feedlr-yt/internal/api/youtube/core"
 )
 
 var channelIDPattern = regexp.MustCompile(`^UC[A-Za-z0-9_-]{22}$`)
@@ -29,7 +31,9 @@ func (c *Client) GetChannelPage(ctx context.Context, channelID string) (channel 
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	metadata, err := c.metadata.Channel(ctx, channelID)
+	metadata, err := retryMetadata(ctx, 1, func(ctx context.Context) (core.Channel, error) {
+		return c.metadata.Channel(ctx, channelID)
+	})
 	if err != nil {
 		return nil, err
 	}

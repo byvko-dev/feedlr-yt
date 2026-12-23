@@ -115,6 +115,9 @@ func TestRestrictedMetadataStaysInPlaylistsAndHistoryOnly(t *testing.T) {
 			shortLookups++
 			v.Availability.Status = "OK"
 			v.ContentKind.Kind = "short"
+		case "missing0000":
+			v.Availability.Status = "OK"
+			v.Title = ""
 		case "members0000", "members0001":
 			v.Availability.Status = "UNPLAYABLE"
 			if public {
@@ -131,9 +134,10 @@ func TestRestrictedMetadataStaysInPlaylistsAndHistoryOnly(t *testing.T) {
 		if r.URL.Query().Get("playlistId") == uploadsID {
 			return mock.Response(200, fmt.Sprintf(`{"items":[
 				{"snippet":{"publishedAt":%q,"resourceId":{"videoId":"short000000"}}},
+				{"snippet":{"publishedAt":%q,"title":"Incomplete","resourceId":{"videoId":"missing0000"}}},
 				{"snippet":{"publishedAt":%q,"resourceId":{"videoId":"members0000"}}},
 				{"snippet":{"publishedAt":%q,"title":"Early access","resourceId":{"videoId":"members0001"}}}
-			]}`, time.Now().Format(time.RFC3339), published, published)), nil
+			]}`, time.Now().Format(time.RFC3339), published, published, published)), nil
 		}
 		return mock.Response(200, `{"items":[{"snippet":{"resourceId":{"videoId":"age00000000"}}},{"snippet":{"resourceId":{"videoId":"check000000"}}}]}`), nil
 	})}
@@ -164,6 +168,10 @@ func TestRestrictedMetadataStaysInPlaylistsAndHistoryOnly(t *testing.T) {
 	updated, err := l.RefreshChannelFeed(ctx, cacheTestChannelID)
 	is.NoErr(err)
 	is.True(!updated.IsZero())
+	incomplete, err := db.GetVideoByID(ctx, "missing0000")
+	is.NoErr(err)
+	is.Equal(incomplete.Type, "failed")
+	is.Equal(incomplete.Title, "Incomplete")
 	page, err = l.GetChannelPageProps(ctx, "viewer", cacheTestChannelID)
 	is.NoErr(err)
 	is.Equal(len(page.Videos), 0)
