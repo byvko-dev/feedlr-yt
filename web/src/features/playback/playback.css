@@ -181,8 +181,8 @@
 }
 
 /* Embedded players have their own top controls. */
-.playback-video-engine:has(iframe) {
-  top: calc(4rem + env(safe-area-inset-top));
+.playback-video-engine > iframe:not(:fullscreen) {
+  padding-top: calc(4rem + env(safe-area-inset-top));
 }
 
 .playback-video-engine[inert] :is(.feedlr-controls, .fp-chip) {

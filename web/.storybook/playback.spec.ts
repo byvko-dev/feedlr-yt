@@ -140,6 +140,36 @@ for (const kind of ["video", "podcast"] as const) {
   }
 }
 
+test("mounting YouTube leaves the player in place and clears the toolbar", async ({
+  page,
+  isMobile,
+}) => {
+  await page.addInitScript(() => {
+    Object.assign(window, {
+      YT: {
+        Player: class {
+          constructor(node: HTMLElement) {
+            const frame = document.createElement("iframe");
+            frame.style.cssText = node.style.cssText;
+            node.replaceWith(frame);
+          }
+        },
+      },
+    });
+  });
+  const viewport = isMobile ? "mobile" : "desktop";
+  await page.goto(`/iframe.html?id=playback-screens--video-${viewport}&viewMode=story`);
+  const engine = page.locator(".playback-video-engine");
+  await page.getByRole("button", { name: "More settings" }).click();
+  const before = await engine.boundingBox();
+  await page.getByRole("button", { name: "Use YouTube player" }).click();
+  const frame = engine.locator("iframe");
+  await expect(frame).toBeAttached();
+  expect(await engine.boundingBox()).toEqual(before);
+  const height = await frame.evaluate((el: HTMLIFrameElement) => el.contentWindow?.innerHeight);
+  expect(height).toBe((before?.height ?? 0) - 64);
+});
+
 test("desktop controls wait for input when the window regains focus", async ({
   page,
   isMobile,
