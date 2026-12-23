@@ -87,7 +87,7 @@ func call[T any](ctx context.Context, c *Client, request map[string]any) (T, err
 		budget := time.Until(deadline)
 		if request["type"] == "video" && alternateProxy {
 			// Leave time to rotate away from a stalled watch-page proxy.
-			budget = min(budget, 5*time.Second)
+			budget = min(budget/2, 5*time.Second)
 		}
 		request["timeout_ms"] = max(1, budget.Milliseconds())
 	}

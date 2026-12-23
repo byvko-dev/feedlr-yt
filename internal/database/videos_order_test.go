@@ -55,6 +55,7 @@ func TestGetChannelVideosFiltersBeforeGlobalLimit(t *testing.T) {
 	is.NoErr(c.UpsertVideos(ctx,
 		&models.Video{ID: "undated", ChannelID: "two", Type: "stream_recording", Duration: 3600},
 		&models.Video{ID: "undated-private", ChannelID: "two", Type: "private"},
+		&models.Video{ID: "undated-private", ChannelID: "two", Type: "failed", PublishedAt: later},
 		&models.Video{ID: "undated-short", ChannelID: "two", Type: "short"},
 	))
 	ids, err = c.GetCachedVideoIDs(ctx, "two", 50)
@@ -82,10 +83,18 @@ func TestVideoAndViewUpsertsKeepOriginalIdentityAndCreationTime(t *testing.T) {
 	refresh := &models.Video{ID: "video", ChannelID: "channel", Type: "video", Title: "refreshed"}
 	is.NoErr(c.UpsertVideos(ctx, refresh))
 	is.True(refresh.CreatedAt.Equal(created))
-	// A slower import on another replica can still be seeing a refusal.
-	is.NoErr(c.UpsertVideos(ctx, &models.Video{ID: "video", ChannelID: "channel", Type: "failed", Title: "restricted"}))
+	previous, err := c.GetVideoByID(ctx, "video")
+	is.NoErr(err)
+	// A second importer has the playlist timestamp but the player refused its lookup.
+	published := created.Add(-time.Minute)
+	is.NoErr(c.UpsertVideos(ctx,
+		&models.Video{ID: "video", ChannelID: "channel", Type: "failed", Title: "restricted", PublishedAt: published},
+		&models.Video{ID: "video", ChannelID: "channel", Type: "failed", PublishedAt: created},
+	))
 	video, err := c.GetVideoByID(ctx, "video", "channel")
 	is.NoErr(err)
+	is.True(video.PublishedAt.Equal(published))
+	is.True(video.UpdatedAt.Equal(previous.UpdatedAt))
 	is.Equal(video.Type, "video")
 	is.Equal(video.Title, "refreshed")
 	is.Equal(video.Channel.ID, "channel")

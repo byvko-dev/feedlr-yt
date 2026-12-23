@@ -38,6 +38,11 @@ func TestTimelinePreservesPreviewsWithoutDuration(t *testing.T) {
 	if err != nil || len(timeline.Chapters) != 2 || timeline.Chapters[0].End != 12.5 || timeline.Chapters[1].End != 60 || timeline.Chapters[1].Thumbnails[0].Sprite.X != 160 || timeline.Storyboard.Duration != 60 {
 		t.Fatalf("lost cached duration or chapter frame: %+v, %v", timeline, err)
 	}
+	v.Storyboard.Interval = 0
+	timeline, err = c.GetVideoTimeline(t.Context(), v.ID, 63)
+	if err != nil || timeline.Storyboard == nil || timeline.Storyboard.Interval != 10.5 {
+		t.Fatalf("expected six evenly spaced previews in 63 seconds: %+v, %v", timeline.Storyboard, err)
+	}
 }
 
 func TestChaptersFromDescriptionConservativeFallback(t *testing.T) {

@@ -84,7 +84,13 @@ func (c *postgresClient) UpsertVideos(ctx context.Context, videos ...*models.Vid
 			RETURNING created_at, duration, published_at, type`, v.ID, v.CreatedAt, v.UpdatedAt, v.Title, v.Description,
 			v.Duration, v.PublishedAt, v.Private, v.Type, v.MediaURL, v.ChannelID, time.Time{})
 		if v.Type == "failed" && IsErrNotFound(err) {
-			continue // Another importer already stored usable metadata.
+			// The playlist can date an existing TV entry even when the player refuses it.
+			if v.PublishedAt.IsZero() {
+				continue
+			}
+			_, err = db.Exec(ctx, `UPDATE videos SET published_at = ?
+				WHERE id = ? AND channel_id = ? AND published_at = ? AND type NOT IN ('private', 'podcast_episode')`,
+				v.PublishedAt, v.ID, v.ChannelID, time.Time{})
 		}
 		if err != nil {
 			return err

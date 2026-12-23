@@ -55,6 +55,9 @@ func (c *Client) GetVideoTimeline(ctx context.Context, videoID string, duration 
 		if board.Duration == 0 {
 			board.Duration = duration
 		}
+		if board.Interval == 0 && board.Duration > 0 && board.Count > 0 {
+			board.Interval = board.Duration / float64(board.Count)
+		}
 		timeline.Storyboard = &board
 	}
 	// A partial watch page can omit both the date and chapters. Keep the previews while retrying.
