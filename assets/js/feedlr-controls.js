@@ -260,6 +260,7 @@
     on(seek, "change", () => { controller.seekTo(Number(seek.value)); dragging = false; bubble.hidden = true; reveal(); });
     on(seek, "pointercancel", () => { dragging = false; bubble.hidden = true; update(); reveal(); });
     on(document, "keydown", event => {
+      if (event.key === "Tab" || box.contains(event.target)) reveal();
       if (event.key === "Escape" && !panel.hidden) { event.preventDefault(); close(); }
       if (event.target === seek && [" ", "Enter"].includes(event.key)) { event.preventDefault(); toggle(); }
     });
@@ -268,8 +269,18 @@
     }
     updateFullscreen();
     on(document, "fullscreenchange", updateFullscreen);
-    if (!mobile) on(box, "pointermove", event => { if (event.pointerType !== "touch") reveal(); });
-    on(box, "focusin", reveal);
+    // Returning to a workspace can replay the last pointer position and focus.
+    if (!mobile) {
+      let x, y;
+      on(box, "pointermove", event => {
+        if (event.pointerType === "touch") return;
+        const moved = x === undefined ? event.movementX || event.movementY : x !== event.clientX || y !== event.clientY;
+        x = event.clientX;
+        y = event.clientY;
+        if (moved) reveal();
+      });
+      on(box, "pointerdown", reveal);
+    }
     on(video, "click", event => {
       if (!panel.hidden) { close(); return; }
       if (!mobile) {
@@ -300,7 +311,7 @@
     for (const event of ["timeupdate", "volumechange", "progress", "seeked", "ratechange"]) on(video, event, update);
     for (const event of ["play", "pause", "playing", "seeking", "ended"]) on(video, event, () => {
       clearWaiting();
-      reveal();
+      if (!box.classList.contains("fp-idle") || event === "ended") reveal();
       update();
     });
     // A seek can finish without another playing event. The media clock wins.
@@ -314,7 +325,7 @@
       navigator.mediaSession.metadata = new MediaMetadata({ title: controller.options.title, artist: controller.options.channelTitle,
         artwork: [{ src: `/thumb/video/${encodeURIComponent(controller.options.video)}/maxresdefault` }] });
     }
-    return { setData, destroy() {
+    return { setData, reveal, destroy() {
       clearTimeout(idle);
       clearTimeout(waiting);
       clearTimeout(tap);

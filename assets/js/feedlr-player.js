@@ -699,7 +699,17 @@
           return;
         }
         player.on(Hls.Events.ERROR, (_, error) => {
-          if (!error.fatal) return;
+          if (!error.fatal) {
+            // HLS can silently drop a manual level when a rendition URL fails.
+            if (current() && this.ready && !this.audioOnly && this.quality !== "auto" && player.autoLevelEnabled) {
+              const expired = expirationError(error, this.expiresAt);
+              if (expired ? this.expiryRetryUsed : this.nativeRetryUsed) {
+                this.quality = "auto";
+                this.notice("Selected quality unavailable. Using Auto.");
+              } else this.nativeError(error);
+            }
+            return;
+          }
           if (error.details === "manifestIncompatibleCodecsError") failed(new Error("unsupported_codec"));
           else failed(error);
         });
@@ -782,6 +792,8 @@
       await new Promise((resolve, reject) => {
         let destroyed = false;
         const pending = { ...this.state };
+        let startPosition = pending.position;
+        let pauseOnBuffer = !pending.playing && startPosition > 0;
         const timer = global.setTimeout(() => reject(new Error("iframe_timeout")), 15000);
         const player = new global.YT.Player(frame, {
           height: "100%", width: "100%", videoId: this.options.video,
@@ -795,8 +807,8 @@
               const rates = player.getAvailablePlaybackRates();
               if (rates.includes(this.state.rate)) player.setPlaybackRate(this.state.rate);
               else pending.rate = 1;
-              player.seekTo(this.state.position, true);
               if (this.state.playing) player.playVideo(); else player.pauseVideo();
+              if (startPosition) player.seekTo(startPosition, true);
               try { player.unloadModule("captions"); } catch (_) {}
               this.ready = true;
               this.flushSeeks();
@@ -805,6 +817,19 @@
             },
             onStateChange: (event) => {
               if (!current() || destroyed || !this.ready) return;
+              // Pausing immediately after seekTo cancels the load in an uncued iframe.
+              if (pauseOnBuffer && (event.data === 3 || event.data === 1)) {
+                pauseOnBuffer = false;
+                player.pauseVideo();
+              }
+              if (event.data === 1 && startPosition) {
+                const target = startPosition;
+                startPosition = 0;
+                if (player.getCurrentTime() < 2 && target > 2) {
+                  pending.position = target;
+                  player.seekTo(target, true);
+                }
+              }
               if ([0, 1, 2].includes(event.data)) this.state.playing = event.data === 1;
               if (event.data === 1) { this.tvHandedOff = false; this.blocked = false; }
               this.saveProgress();
@@ -817,8 +842,8 @@
         this.adapter = {
           duration: () => player.getDuration?.() || 0,
           snapshot: () => restoredState({ position: player.getCurrentTime(), playing: [1, 3].includes(player.getPlayerState()), volume: player.getVolume(), muted: player.isMuted(), rate: player.getPlaybackRate() }, pending, player.getPlayerState() === 3),
-          play: () => { pending.playing = true; player.playVideo(); }, pause: () => { pending.playing = false; player.pauseVideo(); },
-          seek: (time) => { pending.position = Math.max(0, time); player.seekTo(pending.position, true); }, volume: (value) => { pending.volume = this.deviceVolume ? 100 : clamp(value, 0, 100); player.setVolume(pending.volume); },
+          play: () => { pauseOnBuffer = false; pending.playing = true; player.playVideo(); }, pause: () => { pending.playing = false; player.pauseVideo(); },
+          seek: (time) => { startPosition = 0; pending.position = Math.max(0, time); player.seekTo(pending.position, true); }, volume: (value) => { pending.volume = this.deviceVolume ? 100 : clamp(value, 0, 100); player.setVolume(pending.volume); },
           destroy: async () => { destroyed = true; global.clearTimeout(timer); player.destroy(); resolve(); },
         };
       });
@@ -947,6 +972,7 @@
       if (seek) {
         event.preventDefault();
         event.stopPropagation();
+        this.adapter?.timeline?.reveal?.();
         this.seekBy(event.key === "ArrowLeft" ? -5 : 5);
         return;
       }
@@ -957,7 +983,7 @@
         " ": () => state.playing ? this.adapter.pause() : this.adapter.play(),
         ArrowUp: () => this.adapter.volume(state.volume + 5), ArrowDown: () => this.adapter.volume(state.volume - 5),
       };
-      if (actions[event.key]) { event.preventDefault(); actions[event.key](); }
+      if (actions[event.key]) { event.preventDefault(); this.adapter.timeline?.reveal?.(); actions[event.key](); }
     }
     seekBy(delta) {
       if (this.disposed || !Number.isFinite(delta)) return;

@@ -104,7 +104,16 @@ export function YouTubePlayer(props: PlayerProps) {
   const playback = useVideoPlayback(props.detail);
   return (
     <article className="playback-page playback-video">
-      <PlayerToolbar {...props} tv={playback.snapshot} onSendToTV={playback.actions.sendToTV} />
+      <PlayerToolbar
+        {...props}
+        tv={playback.snapshot}
+        onSendToTV={playback.actions.sendToTV}
+        onUseFeedlr={
+          playback.snapshot.mode === "iframe" && !playback.snapshot.switching
+            ? playback.actions.retry
+            : undefined
+        }
+      />
       <YouTubePlayerView
         title={props.detail.item.title}
         artworkUrl={props.detail.item.artworkUrl}

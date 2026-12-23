@@ -140,6 +140,42 @@ for (const kind of ["video", "podcast"] as const) {
   }
 }
 
+test("desktop controls wait for input when the window regains focus", async ({
+  page,
+  isMobile,
+}) => {
+  test.skip(isMobile);
+  await page.goto("/iframe.html?id=playback-screens--video-desktop&viewMode=story");
+  const video = page.locator("video");
+  await video.evaluate((v: HTMLVideoElement) => v.play());
+  await page.mouse.move(320, 240);
+  const controls = page.locator(".feedlr-controls");
+  await expect(controls).toHaveCSS("opacity", "0");
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("focus"));
+    document.dispatchEvent(new Event("visibilitychange"));
+    document
+      .querySelector(".fp-button")
+      ?.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    const media = document.querySelector("video");
+    media?.dispatchEvent(new Event("playing"));
+    media?.dispatchEvent(
+      new PointerEvent("pointermove", {
+        bubbles: true,
+        clientX: 320,
+        clientY: 240,
+        pointerType: "mouse",
+      }),
+    );
+  });
+  await expect(page.locator(".fp-idle")).toHaveCount(1);
+  await page.mouse.move(321, 240);
+  await expect(controls).toHaveCSS("opacity", "1");
+  await expect(controls).toHaveCSS("opacity", "0");
+  await page.keyboard.press("ArrowRight");
+  await expect(controls).toHaveCSS("opacity", "1");
+});
+
 test("HLS playback advances through quality, audio only, language and Auto switches", async ({
   page,
   isMobile,

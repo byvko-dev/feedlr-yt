@@ -2,6 +2,7 @@ import {
   ArrowLeftIcon,
   BookmarkIcon,
   ListBulletIcon,
+  PlayCircleIcon,
   ShareIcon,
   TvIcon,
 } from "@heroicons/react/24/outline";
@@ -30,6 +31,7 @@ export interface PlayerToolbarProps extends PlayerProps {
   onShare: () => void;
   tv?: Pick<VideoSnapshot, "tvOnline" | "tvSending" | "tvScreenName" | "ready" | "switching">;
   onSendToTV?: () => void;
+  onUseFeedlr?: () => void;
   portalTarget?: HTMLElement | null;
 }
 export function PlayerToolbarView({
@@ -43,6 +45,7 @@ export function PlayerToolbarView({
   onShare,
   tv,
   onSendToTV,
+  onUseFeedlr,
   portalTarget,
 }: PlayerToolbarProps) {
   const { item, authenticated } = detail;
@@ -65,6 +68,14 @@ export function PlayerToolbarView({
     },
     { id: "share", label: "Share", icon: <ShareIcon aria-hidden="true" />, onSelect: onShare },
   ];
+  if (authenticated && onUseFeedlr) {
+    items.push({
+      id: "feedlr",
+      label: "Use Feedlr player",
+      icon: <PlayCircleIcon aria-hidden="true" />,
+      onSelect: onUseFeedlr,
+    });
+  }
   if (item.kind === "youtube" && tv?.tvOnline && authenticated) {
     items.push({
       id: "tv",
@@ -154,7 +165,8 @@ export function PlayerToolbar({
   onClose,
   tv,
   onSendToTV,
-}: PlayerProps & Pick<PlayerToolbarProps, "tv" | "onSendToTV">) {
+  onUseFeedlr,
+}: PlayerProps & Pick<PlayerToolbarProps, "tv" | "onSendToTV" | "onUseFeedlr">) {
   const [playlistsOpen, setPlaylistsOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const [copyError, setCopyError] = useState("");
@@ -204,6 +216,7 @@ export function PlayerToolbar({
         }}
         tv={tv}
         onSendToTV={onSendToTV}
+        onUseFeedlr={onUseFeedlr}
         portalTarget={fullscreen}
       />
       {detail.authenticated && (

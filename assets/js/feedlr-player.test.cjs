@@ -495,6 +495,27 @@ test('hls.js can recover nonfatal errors without a controller reload or fallback
   h.controller.cleanup();
 });
 
+test('an expired manual rendition refreshes once, then reports Auto if it stays unavailable', async () => {
+  const h = harness();
+  await h.controller.start;
+  h.controller.seekTo(212.5);
+  await h.controller.selectQuality('720');
+  const expire = async player => {
+    player.autoLevelEnabled = true;
+    player.trigger(h.win.Hls.Events.ERROR, { fatal: false, details: 'levelLoadError', response: { code: 404 } });
+    await settle();
+  };
+  await expire(h.players[0]);
+  assert.equal(h.players[1].loadLevel, 0);
+  assert.equal(h.players[1].startPosition, 212.5);
+  assert.equal(h.controller.quality, '720');
+  await expire(h.players[1]);
+  assert.equal(h.players.length, 2);
+  assert.equal(h.controller.quality, 'auto');
+  assert.match(h.controller.getSnapshot().notice, /Using Auto/);
+  await h.controller.cleanup();
+});
+
 test('fatal HLS errors retain diagnostic codes without including signed media URLs', async () => {
   const h = harness();
   await h.controller.start;
@@ -877,6 +898,29 @@ test('initial resolution uses fresh database progress; switch preserves full sta
   assert.equal(h.controller.adapter.player.loadLevel, 0);
   assert.deepEqual(h.order, ['create', 'destroy', 'create']);
   assert.equal(h.requests.some((request) => request.url.endsWith('/state') && JSON.parse(request.body).progressSeconds === 0), false);
+  await h.controller.cleanup();
+});
+
+test('an iframe that drops the initial seek restores it once and returns its latest time', async () => {
+  const h = harness();
+  await h.controller.start;
+  h.controller.seekTo(321.75);
+  const seek = h.win.YT.Player.prototype.seekTo;
+  let attempts = 0;
+  h.win.YT.Player.prototype.seekTo = function (position) {
+    if (++attempts === 1) this.position = 0;
+    else seek.call(this, position);
+  };
+  await h.controller.switchPlayer('iframe', h.controller.snapshot(), 'manual_switch');
+  const iframe = h.iframes[0];
+  assert.equal(iframe.position, 0);
+  iframe.playVideo();
+  assert.equal(iframe.position, 321.75);
+  iframe.position = 19.25;
+  iframe.playVideo();
+  assert.equal(attempts, 2);
+  await h.controller.retry();
+  assert.equal(h.players[1].startPosition, 19.25);
   await h.controller.cleanup();
 });
 
