@@ -766,7 +766,7 @@
       const quality = qualityPreference(value);
       const player = this.adapter?.player;
       let reload = (quality === "audio") !== this.audioOnly;
-      if (!reload && !this.audioOnly && player) {
+      if (!reload && !this.audioOnly && player?.levels.length) {
         reload = !applyQuality(player, quality, this.live);
         if (reload && (document.hidden || global.navigator.onLine === false)) {
           this.notice("Selected quality unavailable. Keeping current quality.");

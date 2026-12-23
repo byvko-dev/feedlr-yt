@@ -1473,9 +1473,15 @@ test('saved quality selects the highest available below the ceiling', () => {
 });
 
 test('manual and automatic quality choices update the current HLS session and saved preference', async () => {
-  const h = harness();
-  await h.controller.start;
+  const loading = deferred();
+  const h = harness({ hlsLoads: [loading.promise] });
+  await settle();
   const player = h.players[0];
+  await h.controller.selectQuality('1080');
+  loading.resolve();
+  await h.controller.start;
+  assert.equal(player.loadLevel, 1, 'apply the choice when the manifest arrives');
+  assert.equal(h.requests.filter(request => request.url.endsWith('/playback')).length, 1);
   for (const [quality, level] of [['1080', 1], ['720', 0], ['auto', -1]]) {
     await h.controller.selectQuality(quality);
     assert.equal(player.currentLevel, -1, 'keep the playing buffer');
