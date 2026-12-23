@@ -93,9 +93,12 @@ func (cache *chapterCache) fetch(id string, duration float64, description string
 	now := time.Now()
 	previous, cached := cache.entries[id]
 	entry := chapterCacheEntry{timeline: timeline, expires: now.Add(6 * time.Hour)}
-	if err != nil {
-		// Retry missing chapters without breaking previews in an open player.
+	if err != nil || timeline.ChaptersUnconfirmed {
 		entry.retryAt = now.Add(time.Minute)
+		// A second empty page likely means the video has no chapters.
+		if timeline.ChaptersUnconfirmed && previous.timeline.ChaptersUnconfirmed {
+			entry.retryAt = now.Add(time.Hour)
+		}
 		if timeline.Storyboard == nil {
 			entry.expires = entry.retryAt
 			if !errors.Is(err, youtube.ErrUnavailable) && previous.expires.After(now) && previous.timeline.Storyboard != nil {

@@ -195,6 +195,26 @@ func TestChapterRetriesKeepExistingPreviewSheetsUntilExpiry(t *testing.T) {
 	})
 }
 
+func TestUnconfirmedChaptersRetryOnceThenBackOff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache := newChapterCache(t.Context(), nil)
+		calls := 0
+		cache.load = func(context.Context, string, float64, string) (youtube.VideoTimeline, error) {
+			calls++
+			return youtube.VideoTimeline{ChaptersUnconfirmed: true, Storyboard: &youtube.Storyboard{Count: 6}}, nil
+		}
+		for _, step := range []struct {
+			delay time.Duration
+			want  int
+		}{{0, 1}, {time.Minute, 2}, {time.Hour - time.Second, 2}, {time.Second, 3}} {
+			time.Sleep(step.delay)
+			if got := cache.get(t.Context(), "video", 60, ""); calls != step.want || got.Storyboard == nil {
+				t.Fatalf("after %v: calls=%d, want %d with previews", step.delay, calls, step.want)
+			}
+		}
+	})
+}
+
 func TestChapterRouteReturnsCachedStoryboardWithoutChapters(t *testing.T) {
 	cache := newChapterCache(t.Context(), nil)
 	var calls int

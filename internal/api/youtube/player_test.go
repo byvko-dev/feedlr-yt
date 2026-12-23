@@ -134,8 +134,15 @@ func TestPlayerRetryAndDeadline(t *testing.T) {
 		if _, err := proxy.GetVideoPlayerDetailsContext(t.Context(), "abcdefghijk"); !errors.Is(err, refusal) || attempts != 6 {
 			t.Fatalf("persistent proxy refusal: %v, attempts=%d", err, attempts)
 		}
-		if got, err := proxy.GetVideoForImport(t.Context(), "abcdefghijk"); err != nil || got == nil || got.Type != VideoTypeFailed || got.Title != "Video" || attempts != 9 {
-			t.Fatalf("an uncached video can use the player alone without entering the feed: %+v, %v, attempts=%d", got, err, attempts)
+		for _, status := range []int{407, 403, 429} {
+			refusal.Status = &status
+			got, err := proxy.GetVideoForImport(t.Context(), "abcdefghijk")
+			if err != nil || got == nil || got.Type != VideoTypeFailed || got.Title != "Video" {
+				t.Errorf("cold import after HTTP %d must keep player details outside the feed: %+v, %v", status, got, err)
+			}
+		}
+		if attempts != 11 {
+			t.Fatalf("unexpected watch page retries: %d", attempts)
 		}
 
 		calls := 0

@@ -108,7 +108,11 @@ func (c *Client) GetVideoForImport(ctx context.Context, id string) (*VideoDetail
 	var failure *core.Error
 	outage := errors.Is(err, context.DeadlineExceeded)
 	if errors.As(err, &failure) {
-		outage = failure.Code == "network" || failure.Status != nil && (*failure.Status == 407 || *failure.Status >= 500)
+		outage = failure.Code == "network"
+		if failure.Status != nil {
+			status := *failure.Status
+			outage = status == 403 || status == 407 || status == 429 || status >= 500
+		}
 	}
 	if !outage {
 		return nil, err

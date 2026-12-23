@@ -33,7 +33,7 @@ func TestTimelinePreservesPreviewsWithoutDuration(t *testing.T) {
 	v.Sources = append(v.Sources, "web_microformat")
 	v.PublishedAt = new(int64(1767355200))
 	timeline, err = c.GetVideoTimeline(t.Context(), v.ID, 0)
-	if err == nil || timeline.Storyboard == nil {
+	if err != nil || !timeline.ChaptersUnconfirmed || timeline.Storyboard == nil {
 		t.Fatalf("a player-supplied date cannot confirm that the page had no chapters: %+v, %v", timeline, err)
 	}
 	v.Chapters = []core.Chapter{
@@ -41,7 +41,7 @@ func TestTimelinePreservesPreviewsWithoutDuration(t *testing.T) {
 		{Start: 12.5, End: 12.5, Title: "Next", Thumbnails: []core.Thumbnail{{URL: v.Storyboard.Sheets[0], Sprite: &core.Crop{X: 160, Width: 160, Height: 90}}}},
 	}
 	timeline, err = c.GetVideoTimeline(t.Context(), v.ID, 60)
-	if err != nil || len(timeline.Chapters) != 2 || timeline.Chapters[0].End != 12.5 || timeline.Chapters[1].End != 60 || timeline.Chapters[1].Thumbnails[0].Sprite.X != 160 || timeline.Storyboard.Duration != 60 {
+	if err != nil || timeline.ChaptersUnconfirmed || len(timeline.Chapters) != 2 || timeline.Chapters[0].End != 12.5 || timeline.Chapters[1].End != 60 || timeline.Chapters[1].Thumbnails[0].Sprite.X != 160 || timeline.Storyboard.Duration != 60 {
 		t.Fatalf("lost cached duration or chapter frame: %+v, %v", timeline, err)
 	}
 	v.Storyboard.Interval = 0

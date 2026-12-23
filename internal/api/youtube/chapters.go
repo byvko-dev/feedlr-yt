@@ -25,8 +25,9 @@ type ChapterThumbnailCrop = core.Crop
 
 // VideoTimeline keeps scrub previews independent of chapter navigation.
 type VideoTimeline struct {
-	Chapters   []Chapter   `json:"chapters"`
-	Storyboard *Storyboard `json:"storyboard,omitempty"`
+	Chapters            []Chapter   `json:"chapters"`
+	Storyboard          *Storyboard `json:"storyboard,omitempty"`
+	ChaptersUnconfirmed bool        `json:"-"`
 }
 
 type Storyboard struct {
@@ -60,11 +61,12 @@ func (c *Client) GetVideoTimeline(ctx context.Context, videoID string, duration 
 		}
 		timeline.Storyboard = &board
 	}
-	// The WEB player can supply a date even when the watch page omitted chapters.
-	pageDated := (v.PublishedAt != nil || v.PublishedDate != "") &&
-		slices.Contains(v.Sources, "watch_page") && !slices.Contains(v.Sources, "web_microformat")
-	if len(timeline.Chapters) == 0 && !pageDated {
-		return timeline, fmt.Errorf("youtube timeline lacks a complete watch page")
+	if len(timeline.Chapters) == 0 {
+		if !slices.Contains(v.Sources, "watch_page") || (v.PublishedAt == nil && v.PublishedDate == "") {
+			return timeline, fmt.Errorf("youtube timeline lacks a complete watch page")
+		}
+		// The WEB player can supply a date even when the page omitted chapters.
+		timeline.ChaptersUnconfirmed = slices.Contains(v.Sources, "web_microformat")
 	}
 	return timeline, nil
 }
