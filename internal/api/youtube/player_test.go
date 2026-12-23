@@ -166,8 +166,10 @@ func TestPlaylistKeepsGoodVideosAcrossFailuresAndRefusals(t *testing.T) {
 
 func TestUploadDeadlineKeepsResultsUnlessCallerCanceled(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		var freshAt time.Time
 		metadata := mock.Metadata{GetVideo: func(ctx context.Context, id string) (core.Video, error) {
 			if id == "first000000" {
+				freshAt = time.Now()
 				return publicVideo(id), nil
 			}
 			<-ctx.Done()
@@ -186,10 +188,9 @@ func TestUploadDeadlineKeepsResultsUnlessCallerCanceled(t *testing.T) {
 		if !errors.Is(err, context.DeadlineExceeded) || len(got) != 1 || time.Since(start) > 30*time.Second {
 			t.Fatalf("batch deadline: %v, %v, after %v", got, err, time.Since(start))
 		}
-		start = time.Now()
 		got, _, err = c.GetChannelUploads(t.Context(), "uploads", time.Time{}, 3, nil, []string{"stalled0000"})
-		if err != nil || len(got) != 1 || time.Since(start) > 5*time.Second {
-			t.Fatalf("rechecking restricted uploads held up new videos: %v, %v, after %v", got, err, time.Since(start))
+		if err != nil || len(got) != 1 || time.Since(freshAt) != 5*time.Second {
+			t.Fatalf("restricted recheck: %v, %v, after %v", got, err, time.Since(freshAt))
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
