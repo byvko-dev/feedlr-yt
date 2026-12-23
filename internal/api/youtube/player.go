@@ -59,12 +59,16 @@ func (c *Client) waitForPlayer(ctx context.Context) error {
 func (c *Client) video(ctx context.Context, id string) (core.Video, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	video, err := retryMetadata(ctx, 3, func(ctx context.Context) (core.Video, error) {
-		if err := c.waitForPlayer(ctx); err != nil {
-			return core.Video{}, err
-		}
-		return c.metadata.Video(ctx, id)
+	return retryMetadata(ctx, 3, func(ctx context.Context) (core.Video, error) {
+		return c.fetchVideo(ctx, id)
 	})
+}
+
+func (c *Client) fetchVideo(ctx context.Context, id string, parts ...string) (core.Video, error) {
+	if err := c.waitForPlayer(ctx); err != nil {
+		return core.Video{}, err
+	}
+	video, err := c.metadata.Video(ctx, id, parts...)
 	if err != nil {
 		return core.Video{}, err
 	}
@@ -91,10 +95,34 @@ func (c *Client) video(ctx context.Context, id string) (core.Video, error) {
 // GetVideoPlayerDetailsContext fetches player metadata without using Data API v3.
 func (c *Client) GetVideoPlayerDetailsContext(ctx context.Context, id string) (details *VideoDetails, err error) {
 	defer func() { c.recorder.ObserveYouTubeAPICall("player", "get_video_player_details", err) }()
-	v, err := c.video(ctx, id)
+	return videoDetails(c.video(ctx, id))
+}
+
+// GetVideoForImport can still open a video on a cached channel when the watch
+// page fails. Ask only for the player, never for an unproxied watch page.
+func (c *Client) GetVideoForImport(ctx context.Context, id string) (*VideoDetails, error) {
+	details, err := c.GetVideoPlayerDetailsContext(ctx, id)
+	if err == nil || ctx.Err() != nil {
+		return details, err
+	}
+	var failure *core.Error
+	outage := errors.Is(err, context.DeadlineExceeded)
+	if errors.As(err, &failure) {
+		outage = failure.Code == "network" || failure.Status != nil && (*failure.Status == 407 || *failure.Status >= 500)
+	}
+	if !outage {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	return videoDetails(c.fetchVideo(ctx, id, "player"))
+}
+
+func videoDetails(v core.Video, err error) (*VideoDetails, error) {
 	if err != nil {
 		return nil, err
 	}
+	id := v.ID
 	if v.IsPrivate {
 		return &VideoDetails{Video: Video{ID: id, Type: VideoTypePrivate}}, nil
 	}

@@ -16,7 +16,7 @@ import (
 )
 
 type Metadata interface {
-	Video(context.Context, string) (core.Video, error)
+	Video(context.Context, string, ...string) (core.Video, error)
 	Channel(context.Context, string) (core.Channel, error)
 }
 

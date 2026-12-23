@@ -189,7 +189,7 @@ func (l *Library) fetchVideo(ctx context.Context, id string) (*youtube.VideoDeta
 	if l.YouTube == nil {
 		return nil, nil, errors.New("youtube client is unavailable")
 	}
-	details, err := l.YouTube.GetVideoPlayerDetailsContext(ctx, id)
+	details, err := l.YouTube.GetVideoForImport(ctx, id)
 	if err != nil {
 		return nil, nil, fmt.Errorf("fetch video details: %w", err)
 	}

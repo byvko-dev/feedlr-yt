@@ -111,18 +111,31 @@ func TestPlayerRetryAndDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		refusal := &core.Error{Code: "request_failed", Status: new(http.StatusProxyAuthRequired)}
 		attempts := 0
-		proxy := playerClient(t, func(_ context.Context, id string) (core.Video, error) {
-			attempts++
-			if attempts == 3 {
-				return publicVideo(id), nil
-			}
-			return core.Video{}, refusal
-		})
+		proxy, err := NewClientWithHTTPClient("key", mock.Metadata{
+			GetVideo: func(_ context.Context, id string) (core.Video, error) {
+				attempts++
+				if attempts == 3 {
+					return publicVideo(id), nil
+				}
+				return core.Video{}, refusal
+			},
+			GetPlayerOnly: func(_ context.Context, id string) (core.Video, error) {
+				v := publicVideo(id)
+				v.ContentKind.Kind = "unknown"
+				return v, nil
+			},
+		}, &http.Client{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if got, err := proxy.GetVideoPlayerDetailsContext(t.Context(), "abcdefghijk"); err != nil || got == nil || attempts != 3 {
 			t.Fatalf("transient proxy refusal: %v, attempts=%d", err, attempts)
 		}
 		if _, err := proxy.GetVideoPlayerDetailsContext(t.Context(), "abcdefghijk"); !errors.Is(err, refusal) || attempts != 6 {
 			t.Fatalf("persistent proxy refusal: %v, attempts=%d", err, attempts)
+		}
+		if got, err := proxy.GetVideoForImport(t.Context(), "abcdefghijk"); err != nil || got == nil || got.Type != VideoTypeFailed || got.Title != "Video" || attempts != 9 {
+			t.Fatalf("an uncached video can use the player alone without entering the feed: %+v, %v, attempts=%d", got, err, attempts)
 		}
 
 		calls := 0
@@ -141,12 +154,12 @@ func TestPlayerRetryAndDeadline(t *testing.T) {
 				return core.Video{}, ctx.Err()
 			}
 		})
-		if got, err := c.GetVideoPlayerDetailsContext(t.Context(), "abcdefghijk"); got != nil || !errors.Is(err, ErrLoginRequired) || calls != 2 {
+		if got, err := c.GetVideoForImport(t.Context(), "abcdefghijk"); got != nil || !errors.Is(err, ErrLoginRequired) || calls != 2 {
 			t.Fatalf("retry network failure but not refusal: %+v, %v, calls=%d", got, err, calls)
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
-		if _, err := c.GetVideoPlayerDetailsContext(ctx, "abcdefghijk"); !errors.Is(err, context.DeadlineExceeded) || calls != 3 {
+		if _, err := c.GetVideoForImport(ctx, "abcdefghijk"); !errors.Is(err, context.DeadlineExceeded) || calls != 3 {
 			t.Fatalf("stalled player: %v, calls=%d", err, calls)
 		}
 	})

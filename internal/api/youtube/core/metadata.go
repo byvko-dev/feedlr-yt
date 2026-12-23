@@ -83,8 +83,12 @@ func (c *Client) metadataRequest(kind, id string) map[string]any {
 	return request
 }
 
-func (c *Client) Video(ctx context.Context, id string) (Video, error) {
-	return call[Video](ctx, c, c.metadataRequest("video", id))
+func (c *Client) Video(ctx context.Context, id string, parts ...string) (Video, error) {
+	request := c.metadataRequest("video", id)
+	if len(parts) != 0 {
+		request["parts"] = parts
+	}
+	return call[Video](ctx, c, request)
 }
 
 func (c *Client) Channel(ctx context.Context, id string) (Channel, error) {

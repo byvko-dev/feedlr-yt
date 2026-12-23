@@ -7,11 +7,15 @@ import (
 )
 
 type Metadata struct {
-	GetVideo   func(context.Context, string) (core.Video, error)
-	GetChannel func(context.Context, string) (core.Channel, error)
+	GetVideo      func(context.Context, string) (core.Video, error)
+	GetPlayerOnly func(context.Context, string) (core.Video, error)
+	GetChannel    func(context.Context, string) (core.Channel, error)
 }
 
-func (m Metadata) Video(ctx context.Context, id string) (core.Video, error) {
+func (m Metadata) Video(ctx context.Context, id string, parts ...string) (core.Video, error) {
+	if len(parts) == 1 && parts[0] == "player" {
+		return m.GetPlayerOnly(ctx, id)
+	}
 	return m.GetVideo(ctx, id)
 }
 
