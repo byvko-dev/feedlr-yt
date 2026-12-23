@@ -55,11 +55,17 @@ func (cache *chapterCache) get(ctx context.Context, id string, duration float64,
 		cache.mu.Unlock()
 		return entry.timeline
 	}
+	fallback := func() youtube.VideoTimeline {
+		if cached := cache.peek(id); cached.Storyboard != nil {
+			return cached
+		}
+		return youtube.VideoTimeline{Chapters: youtube.ChaptersFromDescription(id, description, duration)}
+	}
 	flight, ok := cache.flights[id]
 	if !ok {
 		if len(cache.flights) >= 8 {
 			cache.mu.Unlock()
-			return youtube.VideoTimeline{Chapters: youtube.ChaptersFromDescription(id, description, duration)}
+			return fallback()
 		}
 		flight = &chapterFlight{done: make(chan struct{})}
 		cache.flights[id] = flight
@@ -68,7 +74,7 @@ func (cache *chapterCache) get(ctx context.Context, id string, duration float64,
 	cache.mu.Unlock()
 	select {
 	case <-ctx.Done():
-		return youtube.VideoTimeline{Chapters: youtube.ChaptersFromDescription(id, description, duration)}
+		return fallback()
 	case <-flight.done:
 		return flight.timeline
 	}

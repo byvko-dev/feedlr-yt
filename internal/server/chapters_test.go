@@ -31,10 +31,17 @@ func TestChapterCacheSharesWorkAcrossCanceledRequests(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
+		cache.entries["partial"] = chapterCacheEntry{
+			timeline: youtube.VideoTimeline{Storyboard: &youtube.Storyboard{Count: 6}},
+			retryAt:  time.Now(), expires: time.Now().Add(time.Hour),
+		}
 		for i := range 8 {
 			cache.get(ctx, fmt.Sprint(i), 60, "")
 		}
 		synctest.Wait()
+		if cache.get(t.Context(), "partial", 60, "").Storyboard == nil {
+			t.Error("saturated cache dropped valid previews")
+		}
 		if got := cache.get(t.Context(), "ninth", 60, "0:00 Intro\n0:20 Middle\n0:40 End"); len(got.Chapters) != 3 {
 			t.Fatalf("saturated cache did not use description: %+v", got)
 		}

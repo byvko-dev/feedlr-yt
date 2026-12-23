@@ -3,6 +3,7 @@ package youtube
 import (
 	"cmp"
 	"context"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"time"
@@ -90,6 +91,8 @@ func (c *Client) GetChannelUploads(ctx context.Context, playlistId string, uploa
 	// Rechecks stay eligible regardless of the cutoff. Give new uploads priority.
 	fresh := len(videoDetails)
 	if len(retry) > 0 && fresh < limit && batch.Err() == nil {
+		// A short deadline must not always exclude the same tail of the playlist.
+		rand.Shuffle(len(res.Items), func(i, j int) { res.Items[i], res.Items[j] = res.Items[j], res.Items[i] })
 		recheck, cancel := context.WithTimeout(batch, 5*time.Second)
 		recheckErr := load(recheck, true)
 		cancel()
