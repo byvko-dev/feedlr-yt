@@ -3,7 +3,6 @@ package youtube
 import (
 	"context"
 	"errors"
-	"slices"
 	"strings"
 	"time"
 
@@ -133,8 +132,8 @@ func (c *Client) GetVideoPlayerDetailsContext(ctx context.Context, id string) (d
 		kind = VideoTypeStreamRecording
 	case v.ContentKind.Kind == "short":
 		kind = VideoTypeShort
-	case v.ContentKind.Kind == "unknown" && !slices.Contains(v.Sources, "watch_page"):
-		// A mismatched watch page can leave a Short with only its player data.
+	case v.ContentKind.Kind == "unknown":
+		// Even a matching watch page can omit the Shorts signal. Recheck it before publishing.
 		kind = VideoTypeFailed
 	}
 	var published time.Time
