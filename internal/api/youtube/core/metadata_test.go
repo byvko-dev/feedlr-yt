@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
@@ -10,6 +11,30 @@ import (
 
 	"github.com/cufee/feedlr-yt/internal/netproxy"
 )
+
+func TestMetadataAuthenticatesHTTPSProxyTunnel(t *testing.T) {
+	// The production proxy rejects lowercase "basic" on CONNECT with 407.
+	want := "Basic " + base64.StdEncoding.EncodeToString([]byte("test:test"))
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect || r.Header.Get("Proxy-Authorization") != want {
+			t.Error("expected CONNECT with canonical Basic proxy authorization")
+		}
+		w.WriteHeader(http.StatusProxyAuthRequired)
+	}))
+	defer proxy.Close()
+	pool, err := netproxy.NewProxyPool("http://test:test@"+proxy.Listener.Addr().String(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := NewClient(pool)
+	req := c.metadataRequest("channel", "UCYO_jab_esuFRV4b17AJtAw")
+	req["config"].(map[string]string)["auth_base_url"] = "https://example.invalid"
+	_, err = call[Channel](t.Context(), c, req)
+	var failure *Error
+	if !errors.As(err, &failure) || failure.Status == nil || *failure.Status != http.StatusProxyAuthRequired || failure.Retryable() {
+		t.Fatalf("expected a non-retryable 407 with a single proxy, got %v", err)
+	}
+}
 
 func TestMetadataKeepsPlayerDirectAfterProxiedBrowse(t *testing.T) {
 	const channel = "UCYO_jab_esuFRV4b17AJtAw"
