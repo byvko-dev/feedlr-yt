@@ -271,6 +271,7 @@ func TestMediaRefreshKeepsPrecisePublishTime(t *testing.T) {
 	metadata := mock.Metadata{GetVideo: func(_ context.Context, id string) (core.Video, error) {
 		v := core.Video{ID: id, Title: "New title", ChannelID: "UCYO_jab_esuFRV4b17AJtAw", PublishedDate: cached.PublishedAt.UTC().Format(time.DateOnly)}
 		v.Availability.Status = "OK"
+		v.ContentKind.Kind = "video"
 		return v, nil
 	}}
 	client, err := youtube.NewClientWithHTTPClient("test", metadata, &http.Client{}, nil)

@@ -119,6 +119,7 @@ func TestRestrictedMetadataStaysInPlaylistsAndHistoryOnly(t *testing.T) {
 			v.Availability.Status = "UNPLAYABLE"
 			if public {
 				v.Availability.Status = "OK"
+				v.ContentKind.Kind = "video"
 			} else if id == "members0001" {
 				v.Title, v.ChannelID = "", ""
 			}

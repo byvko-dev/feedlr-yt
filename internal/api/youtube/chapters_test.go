@@ -22,6 +22,11 @@ func TestTimelinePreservesPreviewsWithoutDuration(t *testing.T) {
 	}
 	v.Sources = append(v.Sources, "watch_page")
 	timeline, err = c.GetVideoTimeline(t.Context(), v.ID, 0)
+	if err == nil || timeline.Storyboard == nil {
+		t.Fatalf("an undated watch page must not suppress chapter retries: %+v, %v", timeline, err)
+	}
+	v.PublishedDate = "2026-01-02"
+	timeline, err = c.GetVideoTimeline(t.Context(), v.ID, 0)
 	if err != nil || len(timeline.Chapters) != 0 || timeline.Storyboard == nil || timeline.Storyboard.Interval != 10 || len(timeline.Storyboard.Sheets) != 1 {
 		t.Fatalf("missing scrub previews: %+v, %v", timeline, err)
 	}

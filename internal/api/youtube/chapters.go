@@ -57,9 +57,9 @@ func (c *Client) GetVideoTimeline(ctx context.Context, videoID string, duration 
 		}
 		timeline.Storyboard = &board
 	}
-	if len(timeline.Chapters) == 0 && !slices.Contains(v.Sources, "watch_page") {
-		// Serve the player's previews, but use the short cache TTL for missing chapters.
-		return timeline, fmt.Errorf("youtube timeline lacks a matching watch page")
+	// A partial watch page can omit both the date and chapters. Keep the previews while retrying.
+	if len(timeline.Chapters) == 0 && (!slices.Contains(v.Sources, "watch_page") || (v.PublishedAt == nil && v.PublishedDate == "")) {
+		return timeline, fmt.Errorf("youtube timeline lacks a complete watch page")
 	}
 	return timeline, nil
 }

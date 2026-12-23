@@ -241,9 +241,6 @@ func (a *API) refreshMediaMetadata(ctx context.Context, current *models.Video) {
 		}
 		updated := *details
 		updated.ChannelID = video.ChannelID
-		if updated.PublishedAt.IsZero() || (updated.PublishedDateOnly && !video.PublishedAt.IsZero()) {
-			updated.PublishedAt = video.PublishedAt
-		}
 		return nil, logic.UpdateVideoCache(ctx, a.db, &updated)
 	})
 	select {

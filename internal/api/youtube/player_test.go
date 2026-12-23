@@ -25,6 +25,7 @@ func playerClient(t *testing.T, fetch func(context.Context, string) (core.Video,
 func publicVideo(id string) core.Video {
 	v := core.Video{ID: id, Title: "Video", ChannelID: testPageChannelID}
 	v.Availability.Status = "OK"
+	v.ContentKind.Kind = "video"
 	return v
 }
 
@@ -39,6 +40,7 @@ func TestPlayerClassification(t *testing.T) {
 		{"recording without duration", func(v *core.Video) { v.IsLiveContent = true }, VideoTypeStreamRecording},
 		{"processing recording", func(v *core.Video) { v.IsLiveContent = true; v.Availability.Status = "LIVE_STREAM_OFFLINE" }, VideoTypeStreamRecording},
 		{"short", func(v *core.Video) { v.ContentKind.Kind = "short" }, VideoTypeShort},
+		{"missing kind", func(v *core.Video) { v.ContentKind.Kind = "" }, VideoTypeFailed},
 		{"watch page did not identify a Short", func(v *core.Video) {
 			v.ContentKind.Kind = "unknown"
 			v.Sources = []string{"player", "watch_page"}
@@ -63,6 +65,22 @@ func TestPlayerClassification(t *testing.T) {
 				t.Fatal("refusal exposed private metadata")
 			}
 		})
+	}
+}
+
+func TestPublicationDateDoesNotInventAnUploadTime(t *testing.T) {
+	v := publicVideo("abcdefghijk")
+	v.PublishedDate = "2026-01-02"
+	c := playerClient(t, func(context.Context, string) (core.Video, error) { return v, nil })
+	got, err := c.GetVideoPlayerDetailsContext(t.Context(), v.ID)
+	if err != nil || !got.PublishedAt.IsZero() {
+		t.Fatalf("a date alone would prevent channel sync from supplying the time: %+v, %v", got, err)
+	}
+	midnight := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	v.PublishedAt = new(midnight.Unix())
+	got, err = c.GetVideoPlayerDetailsContext(t.Context(), v.ID)
+	if err != nil || !got.PublishedAt.Equal(midnight) {
+		t.Fatalf("lost an explicit midnight timestamp: %+v, %v", got, err)
 	}
 }
 

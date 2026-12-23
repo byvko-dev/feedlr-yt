@@ -131,6 +131,7 @@ func TestCacheChannelVideosInterruptedRefreshRetriesFirstImport(t *testing.T) {
 	metadata := mock.Metadata{GetVideo: func(_ context.Context, id string) (core.Video, error) {
 		v := core.Video{ID: id, Title: "Video", ChannelID: cacheTestChannelID}
 		v.Availability.Status = "OK"
+		v.ContentKind.Kind = "video"
 		if id == "age00000000" {
 			v.Availability.Status = "LOGIN_REQUIRED"
 			v.Availability.Reason = "Sign in to confirm your age"

@@ -28,10 +28,9 @@ const (
 
 type VideoDetails struct {
 	Video
-	ChannelID         string `json:"channelId"`
-	ChannelTitle      string `json:"channelTitle"`
-	Duration          int    `json:"duration"`
-	PublishedDateOnly bool   `json:"-"`
+	ChannelID    string `json:"channelId"`
+	ChannelTitle string `json:"channelTitle"`
+	Duration     int    `json:"duration"`
 }
 
 // Pace starts, not in-flight requests. The per-client gate is idle when there
@@ -132,15 +131,14 @@ func (c *Client) GetVideoPlayerDetailsContext(ctx context.Context, id string) (d
 		kind = VideoTypeStreamRecording
 	case v.ContentKind.Kind == "short":
 		kind = VideoTypeShort
-	case v.ContentKind.Kind == "unknown":
+	case v.ContentKind.Kind == "" || v.ContentKind.Kind == "unknown":
 		// Even a matching watch page can omit the Shorts signal. Recheck it before publishing.
 		kind = VideoTypeFailed
 	}
+	// A date without a time must not replace or preempt the channel's exact timestamp.
 	var published time.Time
 	if v.PublishedAt != nil {
 		published = time.Unix(*v.PublishedAt, 0).UTC()
-	} else if v.PublishedDate != "" {
-		published, _ = time.Parse(time.DateOnly, v.PublishedDate)
 	}
 	// Feedlr uses zero for an unknown duration. Never use it to infer a kind.
 	var duration int
@@ -149,7 +147,6 @@ func (c *Client) GetVideoPlayerDetailsContext(ctx context.Context, id string) (d
 	}
 	return &VideoDetails{
 		ChannelID: v.ChannelID, ChannelTitle: v.ChannelTitle, Duration: duration,
-		PublishedDateOnly: v.PublishedAt == nil && !published.IsZero(),
 		Video: Video{
 			ID: id, Type: kind, Title: v.Title, Description: v.Description,
 			PublishedAt: published, Duration: duration,
