@@ -140,6 +140,9 @@ func TestCacheChannelVideosInterruptedRefreshRetriesFirstImport(t *testing.T) {
 			v.Availability.Status = "LOGIN_REQUIRED"
 			v.Availability.Messages = []string{"Sign in to confirm you’re not a bot"}
 		}
+		if id == "refused0000" {
+			v.Availability.Status, v.Title = "UNPLAYABLE", ""
+		}
 		return v, nil
 	}}
 	var err error
@@ -173,9 +176,15 @@ func TestCacheChannelVideosInterruptedRefreshRetriesFirstImport(t *testing.T) {
 	is.True(!channel.FeedUpdatedAt.IsZero())
 
 	// A TV import can arrive after the cutoff, with a date but no time.
-	is.NoErr(db.UpsertVideos(ctx, &models.Video{ID: "late0000000", ChannelID: cacheTestChannelID, Type: "video", Title: "TV"}))
+	is.NoErr(db.UpsertVideos(ctx,
+		&models.Video{ID: "late0000000", ChannelID: cacheTestChannelID, Type: "video", Title: "TV"},
+		&models.Video{ID: "refused0000", ChannelID: cacheTestChannelID, Type: "video", Title: "TV"},
+	))
 	httpClient.Transport = mock.Transport(func(*http.Request) (*http.Response, error) {
-		return mock.Response(http.StatusOK, `{"items":[{"snippet":{"publishedAt":"2019-11-01T12:34:56Z","resourceId":{"videoId":"late0000000"}}}]}`), nil
+		return mock.Response(http.StatusOK, `{"items":[
+			{"snippet":{"publishedAt":"2019-11-01T12:34:56Z","resourceId":{"videoId":"late0000000"}}},
+			{"snippet":{"publishedAt":"2019-10-01T01:23:45Z","resourceId":{"videoId":"refused0000"}}}
+		]}`), nil
 	})
 	l.YouTube, err = youtube.NewClientWithHTTPClient("key", metadata, httpClient, nil)
 	is.NoErr(err)
@@ -184,4 +193,9 @@ func TestCacheChannelVideosInterruptedRefreshRetriesFirstImport(t *testing.T) {
 	late, err := db.GetVideoByID(ctx, "late0000000")
 	is.NoErr(err)
 	is.Equal(late.PublishedAt.UTC().Format(time.RFC3339), "2019-11-01T12:34:56Z")
+	refused, err := db.GetVideoByID(ctx, "refused0000")
+	is.NoErr(err)
+	is.Equal(refused.PublishedAt.UTC().Format(time.RFC3339), "2019-10-01T01:23:45Z")
+	is.Equal(refused.Title, "TV")
+	is.Equal(refused.Type, "video")
 }

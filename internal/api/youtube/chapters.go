@@ -60,8 +60,10 @@ func (c *Client) GetVideoTimeline(ctx context.Context, videoID string, duration 
 		}
 		timeline.Storyboard = &board
 	}
-	// A partial watch page can omit both the date and chapters. Keep the previews while retrying.
-	if len(timeline.Chapters) == 0 && (!slices.Contains(v.Sources, "watch_page") || (v.PublishedAt == nil && v.PublishedDate == "")) {
+	// The WEB player can supply a date even when the watch page omitted chapters.
+	pageDated := (v.PublishedAt != nil || v.PublishedDate != "") &&
+		slices.Contains(v.Sources, "watch_page") && !slices.Contains(v.Sources, "web_microformat")
+	if len(timeline.Chapters) == 0 && !pageDated {
 		return timeline, fmt.Errorf("youtube timeline lacks a complete watch page")
 	}
 	return timeline, nil

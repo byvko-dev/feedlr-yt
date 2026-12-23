@@ -30,6 +30,12 @@ func TestTimelinePreservesPreviewsWithoutDuration(t *testing.T) {
 	if err != nil || len(timeline.Chapters) != 0 || timeline.Storyboard == nil || timeline.Storyboard.Interval != 10 || len(timeline.Storyboard.Sheets) != 1 {
 		t.Fatalf("missing scrub previews: %+v, %v", timeline, err)
 	}
+	v.Sources = append(v.Sources, "web_microformat")
+	v.PublishedAt = new(int64(1767355200))
+	timeline, err = c.GetVideoTimeline(t.Context(), v.ID, 0)
+	if err == nil || timeline.Storyboard == nil {
+		t.Fatalf("a player-supplied date cannot confirm that the page had no chapters: %+v, %v", timeline, err)
+	}
 	v.Chapters = []core.Chapter{
 		{Start: 0, End: 12.5, Title: "Intro"},
 		{Start: 12.5, End: 12.5, Title: "Next", Thumbnails: []core.Thumbnail{{URL: v.Storyboard.Sheets[0], Sprite: &core.Crop{X: 160, Width: 160, Height: 90}}}},

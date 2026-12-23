@@ -129,7 +129,7 @@ func TestRestrictedMetadataStaysInPlaylistsAndHistoryOnly(t *testing.T) {
 		}
 		return v, nil
 	}}
-	published := time.Now().Add(-7 * 24 * time.Hour).Format(time.RFC3339)
+	published := time.Now().UTC().Add(-7 * 24 * time.Hour).Format(time.RFC3339)
 	h := &http.Client{Transport: mock.Transport(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Query().Get("playlistId") == uploadsID {
 			return mock.Response(200, fmt.Sprintf(`{"items":[
@@ -168,6 +168,10 @@ func TestRestrictedMetadataStaysInPlaylistsAndHistoryOnly(t *testing.T) {
 	updated, err := l.RefreshChannelFeed(ctx, cacheTestChannelID)
 	is.NoErr(err)
 	is.True(!updated.IsZero())
+	rechecked, err := db.GetVideoByID(ctx, "members0000")
+	is.NoErr(err)
+	is.Equal(rechecked.PublishedAt.UTC().Format(time.RFC3339), published)
+	is.True(rechecked.UpdatedAt.Equal(views[0].Video.UpdatedAt))
 	incomplete, err := db.GetVideoByID(ctx, "missing0000")
 	is.NoErr(err)
 	is.Equal(incomplete.Type, "failed")

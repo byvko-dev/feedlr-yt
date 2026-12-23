@@ -59,9 +59,9 @@ func (c *Client) GetChannelUploads(ctx context.Context, playlistId string, uploa
 			group.Go(func() error {
 				details, err := c.GetVideoPlayerDetailsContext(ctx, id)
 				title := strings.TrimSpace(item.Snippet.Title)
-				if errors.Is(err, ErrUnavailable) || (errors.Is(err, errIncompleteVideo) && title != "") {
-					// A playlist title lets us recheck this upload without holding back the batch.
-					if title != "" && !recheck {
+				if errors.Is(err, ErrUnavailable) || (errors.Is(err, errIncompleteVideo) && (title != "" || recheck)) {
+					// A first import needs a title. An existing TV entry may only need the date.
+					if title != "" || (recheck && !publishedAt.IsZero()) {
 						cacheOnly <- Video{ID: id, Type: VideoTypeFailed, Title: title, PublishedAt: publishedAt}
 					}
 					return nil
@@ -69,7 +69,7 @@ func (c *Client) GetChannelUploads(ctx context.Context, playlistId string, uploa
 				if err != nil {
 					return err
 				}
-				if details.Type == VideoTypePrivate || (recheck && details.Type == VideoTypeFailed) {
+				if details.Type == VideoTypePrivate {
 					return nil
 				}
 				details.Description = cmp.Or(details.Description, item.Snippet.Description)

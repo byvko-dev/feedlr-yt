@@ -81,7 +81,7 @@ func (c *postgresClient) UpsertVideos(ctx context.Context, videos ...*models.Vid
 					THEN videos.published_at ELSE excluded.published_at END,
 				type = CASE WHEN videos.type = 'short' AND excluded.type = 'video' THEN 'short' ELSE excluded.type END,
 				private = excluded.private, media_url = excluded.media_url, channel_id = excluded.channel_id
-			WHERE excluded.type <> 'failed' OR videos.type = 'failed'
+			WHERE excluded.type <> 'failed'
 			RETURNING created_at, duration, published_at, type`, v.ID, v.CreatedAt, v.UpdatedAt, v.Title, v.Description,
 			v.Duration, v.PublishedAt, v.Private, v.Type, v.MediaURL, v.ChannelID, time.Time{})
 		if v.Type == "failed" && IsErrNotFound(err) {

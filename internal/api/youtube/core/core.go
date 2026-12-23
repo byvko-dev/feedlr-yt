@@ -82,12 +82,16 @@ func call[T any](ctx context.Context, c *Client, request map[string]any) (T, err
 		<-c.calls
 		return zero, err
 	}
-	alternateProxy := request["type"] != "player" && c.proxies.Len() > 1
+	proxied := request["type"] != "player" && c.proxies.Len() > 0
+	alternateProxy := proxied && c.proxies.Len() > 1
 	if deadline, ok := ctx.Deadline(); ok {
 		budget := time.Until(deadline)
-		if request["type"] == "video" && alternateProxy {
-			// Leave time to rotate away from a stalled watch-page proxy.
-			budget = min(budget/2, 5*time.Second)
+		if alternateProxy {
+			budget /= 2
+		}
+		if proxied {
+			// Even a single endpoint can recover on a fresh tunnel.
+			budget = min(budget, 5*time.Second)
 		}
 		request["timeout_ms"] = max(1, budget.Milliseconds())
 	}
