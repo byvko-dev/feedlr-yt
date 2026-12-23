@@ -94,7 +94,11 @@
   font-size: 0.875rem;
 }
 
-.playback-video:has(.feedlr-stage) .playback-toolbar {
+.playback-identity-copy .ui-skeleton {
+  background-color: rgb(255 255 255 / 10%);
+}
+
+.playback-video .playback-toolbar {
   position: absolute;
   inset: 0 0 auto;
   padding-top: max(0.5rem, env(safe-area-inset-top));
@@ -105,15 +109,16 @@
   pointer-events: none;
 }
 
-.playback-video:has(.feedlr-stage) .playback-toolbar :is(a, button) {
+.playback-video .playback-toolbar :is(a, button) {
   pointer-events: auto;
 }
 
-.playback-video:has(.feedlr-stage) .playback-channel {
+.playback-video .playback-channel {
   color: #fffd;
 }
 
-.playback-video:has(.fp-idle) .playback-toolbar:not(:has(:focus-visible, [aria-expanded="true"])) {
+.playback-video:has(.playback-video-engine:not([inert]) .fp-idle)
+  .playback-toolbar:not(:has(:focus-visible, [aria-expanded="true"])) {
   opacity: 0;
 
   & :is(a, button) {
@@ -130,23 +135,15 @@
   background: transparent;
 }
 
-.playback-video-body {
-  position: relative;
-  display: flex;
-  flex: 1;
-  min-height: 0;
-  background: #000;
-}
-
 /* Safari needs a scroll gesture to retract its bars. Leave one toolbar's
    worth of travel even at full height, keeping the picture in the viewport. */
 @supports (-webkit-touch-callout: none) {
   @media (orientation: landscape) and (pointer: coarse) and (display-mode: browser) {
-    .playback-video:has(.feedlr-stage) {
+    .playback-video {
       height: calc(200lvh - 100svh);
       overflow: visible;
 
-      & .playback-video-body {
+      & .playback-video-stage {
         position: sticky;
         top: 0;
         flex: none;
@@ -183,6 +180,15 @@
   object-fit: contain;
 }
 
+/* Embedded players have their own top controls. */
+.playback-video-engine:has(iframe) {
+  top: calc(4rem + env(safe-area-inset-top));
+}
+
+.playback-video-engine[inert] :is(.feedlr-controls, .fp-chip) {
+  visibility: hidden;
+}
+
 .playback-stage-loading {
   position: absolute;
   inset: 0;
@@ -193,11 +199,9 @@
   background: #000;
 }
 
-.playback-stage-loading > * {
-  grid-area: 1 / 1;
-}
-
 .playback-stage-loading img {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
   object-fit: contain;
@@ -205,6 +209,7 @@
 }
 
 .playback-stage-loading .ui-spinner {
+  position: relative;
   width: 2.5rem;
   height: 2.5rem;
   border-width: 3px;

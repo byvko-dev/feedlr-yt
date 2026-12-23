@@ -678,6 +678,7 @@
       on("play", () => { pending.playing = true; this.state.playing = true; this.tvHandedOff = false; this.blocked = false; this.checkRenewal(); this.publish(); });
       on("pause", () => { if (this.ready) { pending.playing = false; this.state.playing = false; this.saveProgress(); this.publish(); } });
       on("ended", () => { pending.playing = false; this.state.playing = false; this.saveProgress(); this.publish(); });
+      on("loadeddata", () => { this.showLoading(false); });
       on("playing", () => { this.showLoading(false); });
       on("volumechange", () => { this.saveVolume(); this.publish(); });
       on("seeked", () => { delete pending.position; });
@@ -729,7 +730,8 @@
       this.flushSeeks();
       timeline.setData(this.chapters, this.options.segments);
       this.installTimeline(this.adapter, current);
-      this.showLoading(false);
+      // The manifest enables controls before the first media sample arrives.
+      this.showLoading(video.readyState < 2);
       video.requestVideoFrameCallback?.(() => { if (current()) this.watchdog.firstFrame = true; });
       if (this.state.playing) await this.playNative(video, pending);
       this.snapshot();
@@ -753,6 +755,10 @@
     }
     async playNative(video, pending) {
       this.state.playing = true;
+      if (this.blocked) {
+        this.blocked = false;
+        this.showLoading(video.readyState < 2);
+      }
       try { await video.play(); }
       catch (error) {
         // A play promise can settle after renewal or navigation destroyed its

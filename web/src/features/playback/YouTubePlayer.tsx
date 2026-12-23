@@ -22,62 +22,81 @@ export function YouTubePlayerView({
 }) {
   usePlaybackNotifications(snapshot);
   return (
-    <div className="playback-video-body">
+    <>
       <h1 className="sr-only">{title}</h1>
-      <section
-        className="playback-video-stage"
-        aria-label="Video player"
-        aria-busy={snapshot.loading || undefined}
-      >
-        <fieldset
-          ref={rootRef}
-          className="playback-video-engine"
-          aria-label="Playback controls"
-          tabIndex={-1}
-        />
-        {snapshot.loading && !snapshot.ready && !snapshot.error && (
-          // Resolving a video takes a few seconds; show what is coming.
-          <div className="playback-stage-loading" role="status" aria-label="Loading video">
-            {artworkUrl && <img src={artworkUrl} alt="" />}
-            <span className="ui-spinner" aria-hidden="true" />
-          </div>
-        )}
-        {snapshot.blocked && !snapshot.loading && (
-          <div className="playback-stage-prompt">
-            <Button
-              variant="primary"
-              size="lg"
-              onClick={(event) => {
-                event.currentTarget
-                  .closest(".playback-video-stage")
-                  ?.querySelector<HTMLElement>(".playback-video-engine")
-                  ?.focus();
-                actions.play();
+      <VideoStage
+        artworkUrl={artworkUrl}
+        rootRef={rootRef}
+        loading={snapshot.loading}
+        error={snapshot.error}
+        onRetry={actions.retry}
+        onPlay={snapshot.blocked ? actions.play : undefined}
+      />
+    </>
+  );
+}
+
+export function VideoStage({
+  artworkUrl,
+  rootRef,
+  loading,
+  error,
+  onRetry,
+  onPlay,
+}: {
+  artworkUrl?: string;
+  rootRef?: Ref<HTMLFieldSetElement>;
+  loading: boolean;
+  error?: string;
+  onRetry: () => void;
+  onPlay?: () => void;
+}) {
+  const action = error ? onRetry : onPlay;
+  return (
+    <section
+      className="playback-video-stage"
+      aria-label="Video player"
+      aria-busy={loading || undefined}
+      tabIndex={-1}
+    >
+      <fieldset
+        ref={rootRef}
+        className="playback-video-engine"
+        aria-label="Playback controls"
+        tabIndex={-1}
+        inert={loading || !!action}
+      />
+      {(loading || onPlay) && !error && (
+        <div className="playback-stage-loading">
+          {artworkUrl && (
+            <img
+              src={artworkUrl}
+              alt=""
+              onError={(event) => {
+                event.currentTarget.hidden = true;
               }}
-            >
-              <PlayIcon aria-hidden="true" />
-              Play video
-            </Button>
-          </div>
-        )}
-        {snapshot.error && (
-          <div className="playback-stage-prompt">
-            <p role="alert">{snapshot.error}</p>
-            <Button
-              onClick={(event) => {
-                event.currentTarget
-                  .closest(".playback-video-stage")
-                  ?.querySelector<HTMLElement>(".playback-video-engine")
-                  ?.focus();
-                actions.retry();
-              }}
-            >
-              Try again
-            </Button>
-          </div>
-        )}
-      </section>
-    </div>
+            />
+          )}
+          {!action && <span className="ui-spinner" role="status" aria-label="Loading video" />}
+        </div>
+      )}
+      {action && (
+        <div className="playback-stage-prompt">
+          {error && <p role="alert">{error}</p>}
+          <Button
+            variant={error ? "secondary" : "primary"}
+            size="lg"
+            onClick={(event) => {
+              event.currentTarget.closest("section")?.focus({ preventScroll: true });
+              action();
+            }}
+          >
+            {!error && <PlayIcon aria-hidden="true" />}
+            {error ? "Try again" : "Play video"}
+          </Button>
+        </div>
+      )}
+    </section>
   );
 }
 

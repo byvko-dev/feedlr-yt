@@ -6,10 +6,10 @@ import {
   TvIcon,
 } from "@heroicons/react/24/outline";
 import { Link } from "@tanstack/react-router";
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { toast } from "sonner";
 import { PlaylistPicker } from "@/components/media/PlaylistPicker";
-import { Button, Dialog, Field, Input, Menu, type MenuAction } from "@/components/ui";
+import { Button, Dialog, Field, Input, Menu, type MenuAction, Skeleton } from "@/components/ui";
 import { safeReturn } from "@/features/auth/passkeys";
 import { useWatchLater } from "@/lib/api/queries";
 import type { MediaDetail } from "@/lib/api/types";
@@ -34,7 +34,7 @@ export interface PlayerToolbarProps extends PlayerProps {
 }
 export function PlayerToolbarView({
   detail,
-  returnTo = "/app",
+  returnTo,
   onClose,
   saved,
   saving = false,
@@ -78,6 +78,31 @@ export function PlayerToolbarView({
     });
   }
   return (
+    <PlayerHeader item={item} returnTo={returnTo} onClose={onClose}>
+      <Menu
+        label="Player actions"
+        items={items}
+        iconOnly
+        className="playback-actions"
+        buttonClassName="playback-menu-trigger"
+        portalTarget={portalTarget}
+      />
+    </PlayerHeader>
+  );
+}
+
+export function PlayerHeader({
+  item,
+  returnTo = "/app",
+  onClose,
+  loading,
+  children,
+}: Pick<PlayerProps, "returnTo" | "onClose"> & {
+  item?: MediaDetail["item"];
+  loading?: boolean;
+  children?: ReactNode;
+}) {
+  return (
     <header className="playback-toolbar">
       <div className="playback-identity">
         <Link
@@ -95,29 +120,30 @@ export function PlayerToolbarView({
           <ArrowLeftIcon aria-hidden="true" />
         </Link>
         <div className="playback-identity-copy">
-          {item.kind === "youtube" && (
+          {loading && (
+            <>
+              <Skeleton className="max-w-sm w-3/4 min-h-3.5" />
+              <Skeleton className="max-w-36 w-2/5 min-h-3 mt-1" />
+            </>
+          )}
+          {item?.kind === "youtube" && (
             <span className="playback-toolbar-title" title={item.title}>
               {item.title}
             </span>
           )}
-          <Link
-            className="playback-channel"
-            to="/channel/$channelId"
-            params={{ channelId: item.channel.id }}
-            title={item.channel.title}
-          >
-            {item.channel.title}
-          </Link>
+          {item && (
+            <Link
+              className="playback-channel"
+              to="/channel/$channelId"
+              params={{ channelId: item.channel.id }}
+              title={item.channel.title}
+            >
+              {item.channel.title}
+            </Link>
+          )}
         </div>
       </div>
-      <Menu
-        label="Player actions"
-        items={items}
-        iconOnly
-        className="playback-actions"
-        buttonClassName="playback-menu-trigger"
-        portalTarget={portalTarget}
-      />
+      {children}
     </header>
   );
 }

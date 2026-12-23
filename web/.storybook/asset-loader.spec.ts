@@ -61,11 +61,17 @@ test("a failed player stylesheet can be retried before the real native player mo
   await expect(page.getByRole("alert")).toHaveText("The player styles could not load. Try again.");
   await expect(page.locator("link[data-feedlr-player]")).toHaveCount(0);
   await expect(page.locator("video")).toHaveCount(0);
+  const stage = page.locator(".playback-video-stage");
+  const bounds = { x: 0, y: 0, ...page.viewportSize() };
+  expect(await stage.boundingBox()).toEqual(bounds);
+  const close = await page.locator(".playback-back").boundingBox();
   await page.getByRole("button", { name: "Try again", exact: true }).click();
   const video = page.locator("video");
   await expect
     .poll(() => video.evaluate((element: HTMLVideoElement) => element.readyState))
     .toBeGreaterThanOrEqual(2);
+  expect(await video.boundingBox()).toEqual(bounds);
+  expect(await page.locator(".playback-back").boundingBox()).toEqual(close);
   await expect(page.locator(".feedlr-controls")).toHaveCount(1);
   await expect(page.locator("link[data-feedlr-player]")).toHaveCount(1);
   await expect(page.locator("link[data-feedlr-player]")).toHaveAttribute(
@@ -91,6 +97,36 @@ test("a failed player stylesheet can be retried before the real native player mo
   await page.getByRole("link", { name: "Close player" }).click();
   await expect(page.getByRole("heading", { level: 2, name: "New releases" })).toBeVisible();
   await expect(page.locator("video")).toHaveCount(0);
+});
+
+test("the poster covers the stage until the first media sample arrives", async ({
+  page,
+  context,
+}, info) => {
+  let release: () => void = () => undefined;
+  const loading = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let requested = false;
+  await context.route(/\/video-(180|360)(-[\w-]+)?\.m4s$/, async (route) => {
+    requested = true;
+    await loading;
+    await route.continue();
+  });
+  const viewport = info.project.name === "phone" ? "mobile" : "desktop";
+  await page.goto(`/iframe.html?id=playback-screens--video-${viewport}&viewMode=story`);
+  await expect.poll(() => requested).toBe(true);
+  const video = page.locator("video");
+  const poster = page.locator(".playback-stage-loading img");
+  const bounds = { x: 0, y: 0, ...page.viewportSize() };
+  await expect(video).toHaveJSProperty("readyState", 0);
+  await expect(poster).toBeVisible();
+  expect(await poster.boundingBox()).toEqual(bounds);
+  await expect(page.locator(".feedlr-controls")).toBeHidden();
+  release();
+  await expect(poster).toHaveCount(0);
+  await expect(page.locator(".feedlr-controls")).toBeVisible();
+  expect(await video.boundingBox()).toEqual(bounds);
 });
 
 test("native controls wait for their stylesheet and preserve cleanup while it loads", async ({

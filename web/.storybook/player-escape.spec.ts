@@ -47,6 +47,17 @@ test("Escape replaces a direct player entry and retains the return search", asyn
   await expect(page.locator("audio")).toHaveCount(0);
 });
 
+test("only an open player panel blocks the video shortcut", async ({ page }) => {
+  await ready(page, "video", "playback-screens--video-desktop");
+  await page.getByRole("button", { name: "More settings" }).click();
+  const input = page.getByRole("textbox", { name: "YouTube link" });
+  await page.keyboard.press("Control+k");
+  await expect(input).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Control+k");
+  await expect(input).toBeVisible();
+});
+
 test("opening another video by shortcut keeps the original return page", async ({ page }) => {
   await ready(page, "podcast", "playback-screens--podcast-return-to-history");
   await page.keyboard.press("Control+k");

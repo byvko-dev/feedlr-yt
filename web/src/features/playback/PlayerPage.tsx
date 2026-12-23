@@ -1,12 +1,13 @@
 import { useRouter } from "@tanstack/react-router";
 import { useRef } from "react";
 import { Metadata } from "@/app/Metadata";
-import { Button, EmptyState, Skeleton } from "@/components/ui";
 import { safeReturn } from "@/features/auth/passkeys";
+import { ApiError } from "@/lib/api/client";
 import { useMediaDetail } from "@/lib/api/queries";
 import { usePlayerEscape } from "@/lib/browser/usePlayerEscape";
+import { PlayerHeader } from "./PlayerToolbar";
 import { PodcastPlayer } from "./PodcastPlayer";
-import { YouTubePlayer } from "./YouTubePlayer";
+import { VideoStage, YouTubePlayer } from "./YouTubePlayer";
 
 export function PlayerPage({ mediaId, returnTo = "/app" }: { mediaId: string; returnTo?: string }) {
   const detail = useMediaDetail(mediaId);
@@ -25,29 +26,22 @@ export function PlayerPage({ mediaId, returnTo = "/app" }: { mediaId: string; re
     }
   }
   usePlayerEscape(close);
-  if (detail.isPending) {
-    return (
-      <div className="playback-page" role="status" aria-label="Loading player">
-        <Skeleton className="h-16" />
-        <Skeleton className="min-h-96" />
-      </div>
-    );
-  }
   if (!detail.data) {
+    const error =
+      detail.error instanceof ApiError && detail.error.code !== "request_failed"
+        ? detail.error.message
+        : "This item could not load.";
     return (
-      <EmptyState
-        title="This item could not load"
-        description={detail.error?.message ?? "Try loading this item again."}
-        action={
-          <Button
-            onClick={() => {
-              void detail.refetch();
-            }}
-          >
-            Try again
-          </Button>
-        }
-      />
+      <article className="playback-page playback-video">
+        <PlayerHeader returnTo={returnTo} onClose={close} loading={detail.isPending} />
+        <VideoStage
+          loading={detail.isPending}
+          error={detail.isError ? error : undefined}
+          onRetry={() => {
+            void detail.refetch();
+          }}
+        />
+      </article>
     );
   }
   const { item } = detail.data;

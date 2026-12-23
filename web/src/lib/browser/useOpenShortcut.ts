@@ -23,7 +23,7 @@ export function useOpenShortcut(onOpen: () => void) {
         ) {
           return;
         }
-        if (document.querySelector('[role="dialog"], dialog[open]')) {
+        if (document.querySelector('[role="dialog"]:not([hidden]), dialog[open]')) {
           return;
         }
         event.preventDefault();

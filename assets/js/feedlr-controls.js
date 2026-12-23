@@ -57,6 +57,7 @@
     panel.setAttribute("role", "dialog");
     panel.hidden = true;
     const chip = element(box, "div", "fp-chip");
+    chip.setAttribute("role", "status");
     chip.hidden = true;
     chip.textContent = "Buffering…";
     box.classList.toggle("fp-touch", mobile);
