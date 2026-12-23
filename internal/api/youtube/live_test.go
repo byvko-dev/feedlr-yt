@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/cufee/feedlr-yt/internal/api/youtube/core"
+	"github.com/cufee/feedlr-yt/internal/netproxy"
 )
 
 func TestLiveYouTube(t *testing.T) {
@@ -40,7 +41,11 @@ func TestLiveAnonymousMetadata(t *testing.T) {
 	if os.Getenv("FEEDLR_INTEGRATION_TESTS") != "1" {
 		t.Skip("set FEEDLR_INTEGRATION_TESTS=1 to run integration tests against live services")
 	}
-	client := &Client{metadata: core.NewClient(nil), playerGate: make(chan struct{}, 1)}
+	proxies, err := netproxy.NewProxyPool(os.Getenv("YOUTUBE_PROXY_URLS"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &Client{metadata: core.NewClient(proxies), playerGate: make(chan struct{}, 1)}
 	for id, want := range map[string]VideoType{
 		"EktGMkJeTlM": VideoTypeVideo, "aPqG5OIbiJo": VideoTypeVideo,
 		"GODPh96F0M0": VideoTypeStreamRecording, "aARsNGL-Xwc": VideoTypeVideo,
@@ -53,6 +58,9 @@ func TestLiveAnonymousMetadata(t *testing.T) {
 			}
 			if details.Type != want {
 				t.Errorf("got %s, want %s", details.Type, want)
+			}
+			if details.PublishedAt.IsZero() {
+				t.Error("missing publication date for a published upload")
 			}
 		})
 	}

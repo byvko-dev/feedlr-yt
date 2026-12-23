@@ -21,8 +21,7 @@ type tvMetadataStore interface {
 	database.TVProgressClient
 }
 
-// TV imports deliberately bypass GetVideoByID and CacheChannel: those helpers
-// can call Data API v3. Jobs also keep network requests off the lounge event loop.
+// Keep metadata requests off the lounge event loop and independent of Data API quota.
 type tvMetadataImporter struct {
 	db           tvMetadataStore
 	fetchVideo   func(context.Context, string) (*youtube.VideoDetails, error)

@@ -29,7 +29,6 @@ type Video struct {
 		Reason   string   `json:"reason"`
 		Messages []string `json:"messages"`
 	} `json:"availability"`
-	Thumbnails []Thumbnail `json:"thumbnails"`
 	Chapters   []Chapter   `json:"chapters"`
 	Storyboard *Storyboard `json:"storyboard"`
 }
