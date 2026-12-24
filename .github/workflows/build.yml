@@ -18,3 +18,6 @@ jobs:
   migrate:
     uses: byvko-dev/.github/.github/workflows/build-image.yml@main
     with: {image: feedlr-yt-migrate, dockerfile: Dockerfile.migrate}
+  release:
+    needs: [service, migrate]
+    uses: byvko-dev/.github/.github/workflows/publish-release.yml@main
