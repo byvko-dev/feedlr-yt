@@ -51,6 +51,7 @@ func (s *SettingsPageProps) Encode() ([]byte, error) {
 
 type SponsorBlockSettingsProps struct {
 	SponsorBlockEnabled             bool
+	TVSkipDisabled                  bool // Negative so records saved before this preference keep skipping.
 	SelectedSponsorBlockCategories  []string
 	AvailableSponsorBlockCategories []sponsorblock.Category
 }

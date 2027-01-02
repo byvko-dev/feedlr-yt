@@ -60,6 +60,7 @@ func (a *API) settings(r *web.Request) (*web.Response, error) {
 			LastDisconnectAt: stamp(s.LastDisconnectAt), LastUserActivityAt: stamp(s.LastUserActivityAt),
 		}
 	}
+	settings.TVSync.SkipSegments = !p.SponsorBlock.TVSkipDisabled
 	keys, err := a.db.GetUserPasskeys(r, userID)
 	if err != nil {
 		return nil, err
@@ -100,6 +101,9 @@ func (a *API) patchSettings(r *web.Request) (*web.Response, error) {
 	var req struct {
 		SponsorBlock    *segmentPatch `json:"sponsorBlock"`
 		PodcastSegments *segmentPatch `json:"podcastSegments"`
+		TVSync          *struct {
+			SkipSegments *bool `json:"skipSegments"`
+		} `json:"tvSync"`
 	}
 	if err := body(r, &req); err != nil {
 		return nil, err
@@ -119,7 +123,10 @@ func (a *API) patchSettings(r *web.Request) (*web.Response, error) {
 		patch.PodcastEnabled = req.PodcastSegments.Enabled
 		patch.PodcastCategories = req.PodcastSegments.Categories
 	}
-	if patch.SponsorEnabled == nil && patch.SponsorCategories == nil && patch.PodcastEnabled == nil && patch.PodcastCategories == nil {
+	if req.TVSync != nil && req.TVSync.SkipSegments != nil {
+		patch.TVSkipDisabled = new(!*req.TVSync.SkipSegments)
+	}
+	if patch == (database.SettingsPatch{}) {
 		return nil, invalid("settings", "Submit a preference change")
 	}
 	userID := viewer(r)

@@ -98,6 +98,7 @@ type tvSyncVideoRuntime struct {
 	resumeStartedAt      time.Time
 	lastResumeAttempt    time.Time
 	sponsorLoaded        bool
+	sponsorCategories    []sponsorblock.Category
 	sponsorSegments      []tvSyncSegment
 	skippedSegments      map[int]bool
 	lastSponsorSkipAt    time.Time
@@ -118,17 +119,13 @@ type tvSyncRuntime struct {
 	lastPlaybackTime     float64
 	hasPlaybackTime      bool
 
-	sponsorEnabled    bool
-	sponsorCategories []sponsorblock.Category
-	videoState        map[string]*tvSyncVideoRuntime
+	videoState map[string]*tvSyncVideoRuntime
 }
 
-func newTVSyncRuntime(sponsorEnabled bool, sponsorCategories []sponsorblock.Category) *tvSyncRuntime {
+func newTVSyncRuntime() *tvSyncRuntime {
 	return &tvSyncRuntime{
-		lastEventAt:       time.Now().UTC(),
-		sponsorEnabled:    sponsorEnabled,
-		sponsorCategories: sponsorCategories,
-		videoState:        map[string]*tvSyncVideoRuntime{},
+		lastEventAt: time.Now().UTC(),
+		videoState:  map[string]*tvSyncVideoRuntime{},
 	}
 }
 
@@ -807,8 +804,7 @@ func (s *YouTubeTVSyncService) connectAndRun(ctx context.Context, account *datab
 		return err
 	}
 
-	sponsorEnabled, sponsorCategories := s.loadSponsorPreferences(ctx, account.UserID)
-	runtime := newTVSyncRuntime(sponsorEnabled, sponsorCategories)
+	runtime := newTVSyncRuntime()
 
 	now := time.Now().UTC()
 	_ = s.db.UpdateYouTubeTVSyncState(ctx, account.UserID, database.YouTubeTVSyncStateUpdate{
@@ -1171,8 +1167,12 @@ func (s *YouTubeTVSyncService) processEvent(ctx context.Context, account *databa
 	// Zero is also emitted during player teardown. A deliberate restart is saved
 	// once playback advances above zero; positive backward seeks remain valid.
 	videoRuntime.observeProgress(second)
-	if second > 0 && state == "1" && runtime.sponsorEnabled {
-		s.processSponsorSkip(ctx, account.UserID, videoID, videoRuntime, playback, session, now, runtime.sponsorCategories)
+	if second > 0 && state == "1" {
+		// Read preferences on every playing snapshot: a session can outlive many
+		// edits, and another replica may have handled them.
+		if enabled, categories := s.loadSponsorPreferences(ctx, account.UserID); enabled {
+			s.processSponsorSkip(ctx, account.UserID, videoID, videoRuntime, playback, session, now, categories)
+		}
 	}
 	s.writeTVProgress(ctx, account.UserID, videoID, videoRuntime, now, state == "2")
 	return nil
@@ -1348,8 +1348,10 @@ func (s *YouTubeTVSyncService) getStoredProgress(ctx context.Context, userID, vi
 }
 
 func (s *YouTubeTVSyncService) processSponsorSkip(ctx context.Context, userID, videoID string, state *tvSyncVideoRuntime, playback lounge.PlaybackEvent, session *lounge.Session, now time.Time, categories []sponsorblock.Category) {
-	if !state.sponsorLoaded {
+	if !state.sponsorLoaded || !slices.Equal(state.sponsorCategories, categories) {
 		state.sponsorLoaded = true
+		state.sponsorCategories = categories
+		state.skippedSegments = map[int]bool{}
 		state.sponsorSegments = s.loadSponsorSegments(ctx, videoID, categories)
 	}
 	if len(state.sponsorSegments) == 0 {
@@ -1443,7 +1445,7 @@ func (s *YouTubeTVSyncService) loadSponsorPreferences(ctx context.Context, userI
 		log.Debug().Err(err).Str("userID", userID).Msg("failed to load settings for sponsor preferences")
 		return false, nil
 	}
-	if !settings.SponsorBlock.SponsorBlockEnabled {
+	if !settings.SponsorBlock.SponsorBlockEnabled || settings.SponsorBlock.TVSkipDisabled {
 		return false, nil
 	}
 

@@ -2515,6 +2515,9 @@
           },
           "lastUserActivityAt": {
             "type": "string"
+          },
+          "skipSegments": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -2528,7 +2531,8 @@
           "lastConnectedAt",
           "lastEventAt",
           "lastDisconnectAt",
-          "lastUserActivityAt"
+          "lastUserActivityAt",
+          "skipSegments"
         ],
         "additionalProperties": false
       },
@@ -2901,6 +2905,16 @@
         "required": [],
         "additionalProperties": false
       },
+      "TVSettingsPatch": {
+        "type": "object",
+        "properties": {
+          "skipSegments": {
+            "type": "boolean"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
       "SettingsPatch": {
         "type": "object",
         "properties": {
@@ -2909,6 +2923,9 @@
           },
           "podcastSegments": {
             "$ref": "#/components/schemas/SegmentSettingsPatch"
+          },
+          "tvSync": {
+            "$ref": "#/components/schemas/TVSettingsPatch"
           }
         },
         "required": [],

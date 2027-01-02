@@ -121,6 +121,9 @@ function YouTubeSettings({ settings }: { settings: Settings }) {
     onSuccess: () => setCode(""),
   });
   const toggleTV = useAction((enabled: boolean) => api.put("/settings/tv", { enabled }));
+  const toggleTVSkip = useAction((skipSegments: boolean) =>
+    api.patch("/settings", { tvSync: { skipSegments } }),
+  );
   const disconnectTV = useAction(() => api.delete("/settings/tv"), { success: "TV disconnected" });
   return (
     <>
@@ -193,6 +196,17 @@ function YouTubeSettings({ settings }: { settings: Settings }) {
               checked={tv.enabled}
               disabled={toggleTV.isPending}
               onChange={(enabled) => toggleTV.mutate(enabled)}
+            />
+            <Switch
+              label="Skip SponsorBlock segments on TV"
+              description={
+                settings.sponsorBlock.enabled
+                  ? "Turn this off if your TV already skips sponsors. Feedlr’s own player keeps skipping."
+                  : "Enable SponsorBlock below to skip segments on your TV."
+              }
+              checked={settings.sponsorBlock.enabled && tv.skipSegments}
+              disabled={!settings.sponsorBlock.enabled || toggleTVSkip.isPending}
+              onChange={(skipSegments) => toggleTVSkip.mutate(skipSegments)}
             />
             <Button pending={disconnectTV.isPending} onClick={() => disconnectTV.mutate()}>
               Disconnect TV

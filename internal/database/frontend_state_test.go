@@ -102,7 +102,7 @@ func TestSettingsPatchPreservesUnrelatedAndConcurrentFields(t *testing.T) {
 	is.Equal(initial[0].ID, initial[1].ID)
 	patches := []SettingsPatch{
 		{Volume: new(0), SponsorEnabled: new(false), TogglePodcastEnabled: true},
-		{SponsorCategories: &[]string{"selfpromo"}, PodcastCategories: &[]string{}},
+		{SponsorCategories: &[]string{"selfpromo"}, TVSkipDisabled: new(true), PodcastCategories: &[]string{}},
 	}
 	concurrently(t, 2, func(i int) (struct{}, error) {
 		return struct{}{}, clients[i].PatchUserSettings(ctx, "viewer", patches[i])
@@ -113,7 +113,7 @@ func TestSettingsPatchPreservesUnrelatedAndConcurrentFields(t *testing.T) {
 	is.True(got.CreatedAt.Equal(initial[0].CreatedAt) && got.UpdatedAt.Equal(initial[0].UpdatedAt))
 	const want = `{
 		"PlayerVolume":0, "FuturePreference":"preserved",
-		"SponsorBlock":{"SponsorBlockEnabled":false,"SelectedSponsorBlockCategories":["selfpromo"],"FutureID":9007199254740993},
+		"SponsorBlock":{"SponsorBlockEnabled":false,"SelectedSponsorBlockCategories":["selfpromo"],"TVSkipDisabled":true,"FutureID":9007199254740993},
 		"PodcastSegments":{"Enabled":false,"SelectedCategories":[],"FutureField":null}
 	}`
 	var matches bool

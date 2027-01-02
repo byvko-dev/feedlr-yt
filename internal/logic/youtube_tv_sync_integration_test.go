@@ -1,6 +1,7 @@
 package logic
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -24,6 +25,7 @@ type mockTVSyncStore struct {
 	mu      sync.Mutex
 	account *database.YouTubeTVSyncAccount
 	readErr error
+	prefs   string // Saved settings JSON; empty disables SponsorBlock.
 }
 
 func (m *mockTVSyncStore) GetYouTubeTVSyncAccountByUserID(_ context.Context, userID string) (*database.YouTubeTVSyncAccount, error) {
@@ -67,7 +69,7 @@ func (m *mockTVSyncStore) UpdateYouTubeTVSyncState(_ context.Context, userID str
 }
 
 func (m *mockTVSyncStore) GetUserSettings(_ context.Context, userID string) (*models.Setting, error) {
-	return &models.Setting{UserID: userID, Data: []byte(`{}`)}, nil
+	return &models.Setting{UserID: userID, Data: []byte(cmp.Or(m.prefs, `{}`))}, nil
 }
 
 func newTVSession(t *testing.T, client *http.Client, url string) (*YouTubeTVSyncService, *tvMetadataTestStore) {

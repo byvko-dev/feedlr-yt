@@ -825,6 +825,7 @@ export interface components {
             lastEventAt: string;
             lastDisconnectAt: string;
             lastUserActivityAt: string;
+            skipSegments: boolean;
         };
         Passkey: {
             id: string;
@@ -912,9 +913,13 @@ export interface components {
             enabled?: boolean;
             categories?: string[];
         };
+        TVSettingsPatch: {
+            skipSegments?: boolean;
+        };
         SettingsPatch: {
             sponsorBlock?: components["schemas"]["SegmentSettingsPatch"];
             podcastSegments?: components["schemas"]["SegmentSettingsPatch"];
+            tvSync?: components["schemas"]["TVSettingsPatch"];
         };
         EnabledIntent: {
             enabled: boolean;

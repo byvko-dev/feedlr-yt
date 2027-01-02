@@ -144,6 +144,7 @@ const initialSettings: Settings = {
     lastEventAt: "2026-10-22T15:35:00Z",
     lastDisconnectAt: "",
     lastUserActivityAt: "2026-10-22T15:35:00Z",
+    skipSegments: true,
   },
   sponsorBlock: {
     enabled: true,
@@ -625,6 +626,10 @@ export function createPreviewAPI(options: PreviewOptions = {}) {
             if (patch) {
               settings = { ...settings, [provider]: { ...settings[provider], ...patch } };
             }
+          }
+          const tvPatch = body.tvSync as { skipSegments?: boolean } | undefined;
+          if (tvPatch) {
+            settings = { ...settings, tvSync: { ...settings.tvSync, ...tvPatch } };
           }
           return new HttpResponse(null, { status: 204 });
         }

@@ -102,7 +102,7 @@ func TestTVConnectionCleanupPreservesReplacement(t *testing.T) {
 		<-started
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		replacement := &tvSyncConnection{ctx: ctx, cancel: cancel, session: &lounge.Session{ScreenID: "screen", SID: "new", GSessionID: "gsid"}, runtime: newTVSyncRuntime(false, nil)}
+		replacement := &tvSyncConnection{ctx: ctx, cancel: cancel, session: &lounge.Session{ScreenID: "screen", SID: "new", GSessionID: "gsid"}, runtime: newTVSyncRuntime()}
 		replacement.runtime.screenOnline = true
 		s.registerTVConnection("user", replacement)
 		is.True(errors.Is(h.ctx.Err(), context.Canceled))

@@ -386,6 +386,16 @@ func TestAPIExplicitIntentVisibilityCompletionAndSettings(t *testing.T) {
 	if res.StatusCode != 204 {
 		t.Fatalf("muted volume: %#v", v)
 	}
+	for _, skip := range []bool{true, false} { // Skipping on TV is on until the viewer turns it off.
+		_, v = f.request(t, "GET", "/settings", "", f.session, "")
+		if got := v.(map[string]any)["tvSync"].(map[string]any)["skipSegments"]; got != skip {
+			t.Fatalf("TV skipping = %v, want %v", got, skip)
+		}
+		res, v = f.request(t, "PATCH", "/settings", `{"tvSync":{"skipSegments":false}}`, f.session, "")
+		if res.StatusCode != 204 {
+			t.Fatalf("TV skip preference: %d %#v", res.StatusCode, v)
+		}
+	}
 	_, v = f.request(t, "GET", "/settings", "", f.session, "")
 	f.check(t, v, "Settings")
 	settings := v.(map[string]any)

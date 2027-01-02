@@ -292,7 +292,7 @@ func TestTVSendVideoReachesTheReplicaHoldingTheConnection(t *testing.T) {
 	}
 	connCtx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	connection := &tvSyncConnection{ctx: connCtx, cancel: cancel, session: &lounge.Session{ScreenID: "screen", SID: "sid", GSessionID: "gsid"}, runtime: newTVSyncRuntime(false, nil)}
+	connection := &tvSyncConnection{ctx: connCtx, cancel: cancel, session: &lounge.Session{ScreenID: "screen", SID: "sid", GSessionID: "gsid"}, runtime: newTVSyncRuntime()}
 	connection.runtime.screenOnline = true
 	connection.runtime.lastEventAt = time.Now()
 	owner.registerTVConnection("viewer", connection)

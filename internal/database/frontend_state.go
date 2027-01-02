@@ -37,6 +37,7 @@ type ViewState struct {
 type SettingsPatch struct {
 	SponsorEnabled       *bool
 	SponsorCategories    *[]string
+	TVSkipDisabled       *bool
 	PodcastEnabled       *bool
 	PodcastCategories    *[]string
 	Volume               *int
@@ -90,7 +91,7 @@ func (c *postgresClient) PatchUserSettings(ctx context.Context, userID string, p
 		if patch.Volume != nil {
 			prefs["PlayerVolume"] = *patch.Volume
 		}
-		if patch.SponsorEnabled != nil || patch.SponsorCategories != nil {
+		if patch.SponsorEnabled != nil || patch.SponsorCategories != nil || patch.TVSkipDisabled != nil {
 			sponsor, err := group("SponsorBlock")
 			if err != nil {
 				return err
@@ -100,6 +101,9 @@ func (c *postgresClient) PatchUserSettings(ctx context.Context, userID string, p
 			}
 			if patch.SponsorCategories != nil {
 				sponsor["SelectedSponsorBlockCategories"] = *patch.SponsorCategories
+			}
+			if patch.TVSkipDisabled != nil {
+				sponsor["TVSkipDisabled"] = *patch.TVSkipDisabled
 			}
 		}
 		if patch.PodcastEnabled != nil || patch.PodcastCategories != nil || patch.TogglePodcastEnabled {

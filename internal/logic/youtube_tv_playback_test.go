@@ -3,6 +3,7 @@ package logic
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"slices"
@@ -46,7 +47,7 @@ func newTVPlaybackHarness(t *testing.T, saved int64) *tvPlaybackHarness {
 	h.store.views["user:"+tvVideo] = &models.View{UserID: "user", VideoID: tvVideo, Progress: saved}
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
-	h.tvSyncConnection = &tvSyncConnection{ctx: ctx, cancel: cancel, session: &lounge.Session{ScreenID: "screen", SID: "sid", GSessionID: "gsid"}, runtime: newTVSyncRuntime(false, nil)}
+	h.tvSyncConnection = &tvSyncConnection{ctx: ctx, cancel: cancel, session: &lounge.Session{ScreenID: "screen", SID: "sid", GSessionID: "gsid"}, runtime: newTVSyncRuntime()}
 	h.runtime.screenOnline = true
 	h.service.registerTVConnection("user", h.tvSyncConnection)
 	return h
@@ -91,7 +92,7 @@ func TestTVPlaybackSponsorSkipsAndProgressThrottle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		is := is.New(t)
 		h := newTVPlaybackHarness(t, 0)
-		h.runtime = newTVSyncRuntime(true, []sponsorblock.Category{sponsorblock.Sponsor})
+		h.store.prefs = `{"SponsorBlock":{"SponsorBlockEnabled":true,"SelectedSponsorBlockCategories":["sponsor"]}}`
 		loads := 0
 		h.service.sponsor = sponsorblock.NewClient("https://sb.invalid", youtubeTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			loads++
@@ -124,6 +125,30 @@ func TestTVPlaybackSponsorSkipsAndProgressThrottle(t *testing.T) {
 		h.playing(45) // A fresh playback still saves progress during an outage.
 		is.Equal(loads, 2)
 		h.expectProgress(45)
+	})
+}
+
+func TestTVPlaybackSkipPreferencesApplyDuringPlayback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newTVPlaybackHarness(t, 0)
+		segments := map[string]string{"sponsor": `[{"segment":[10,20]}]`, "intro": `[{"segment":[40,50]}]`}
+		h.service.sponsor = sponsorblock.NewClient("https://sb.invalid", youtubeTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Write([]byte(segments[r.URL.Query().Get("category")]))
+		})})
+		prefs := func(category string, tvSkipDisabled bool) {
+			h.store.prefs = fmt.Sprintf(`{"SponsorBlock":{"SponsorBlockEnabled":true,"SelectedSponsorBlockCategories":[%q],"TVSkipDisabled":%t}}`, category, tvSkipDisabled)
+		}
+		prefs("sponsor", true)
+		h.playing(12)
+		h.expectCommands()
+		h.expectProgress(12) // Progress still syncs while the TV does its own skipping.
+		prefs("sponsor", false)
+		h.playing(13)
+		h.expectCommands("seekTo 20.000")
+		time.Sleep(2 * time.Second)
+		prefs("intro", false)
+		h.playing(42)
+		h.expectCommands("seekTo 20.000", "seekTo 50.000")
 	})
 }
 

@@ -570,6 +570,22 @@ export const SaveSkippingPreferences: Story = {
   },
 };
 
+export const SaveTVSkippingPreference: Story = {
+  ...screen("/app/settings/youtube", "Settings", "phone"),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const tv = await canvas.findByRole("switch", { name: "Skip SponsorBlock segments on TV" });
+    const main = canvas.getByRole("switch", { name: "Enable SponsorBlock" });
+    await expect(tv).toBeChecked();
+    await userEvent.click(tv);
+    await waitFor(() => expect(tv).not.toBeChecked());
+    await waitFor(() => expect(tv).not.toBeDisabled());
+    await expect(main).toBeChecked();
+    await userEvent.click(main);
+    await waitFor(() => expect(tv).toBeDisabled());
+  },
+};
+
 export const RetryRead: Story = {
   ...screen("/app", "Couldn’t load this page", "desktop", { failFirstRead: true }),
   play: async ({ canvasElement }) => {

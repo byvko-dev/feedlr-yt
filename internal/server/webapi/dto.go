@@ -128,6 +128,7 @@ type TVStatus struct {
 	LastEventAt        string `json:"lastEventAt"`
 	LastDisconnectAt   string `json:"lastDisconnectAt"`
 	LastUserActivityAt string `json:"lastUserActivityAt"`
+	SkipSegments       bool   `json:"skipSegments"`
 }
 type Passkey struct {
 	ID        string `json:"id"`
